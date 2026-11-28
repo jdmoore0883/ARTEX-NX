@@ -1,0 +1,18 @@
+/* ARTEX-NX theme: light
+ * See dark.css / docs/THEMING.md for what each variable controls.
+ */
+:root {
+  --bg:         #f6f5fb;
+  --panel:      #ffffff;
+  --line:       #e2ddf0;
+  --txt:        #1a1726;
+  --muted:      #6b6385;
+  --accent:     #6b34db;
+  --accent-txt: #ffffff;
+  --input-bg:   #ffffff;
+  --ghost:      #efecf8;
+  --flash-bg:   #efe8fc;
+  --ok:         #1f9d6b;
+  --hi:         #d6336c;
+  --warn:       #c76a12;
+}

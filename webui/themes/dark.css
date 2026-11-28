@@ -1,0 +1,22 @@
+/* ARTEX-NX theme: dark (default)
+ *
+ * A theme ONLY defines palette variables on :root. Structural CSS (layout) lives
+ * in the app and references these — so you never touch layout to make a theme.
+ * Copy this file to <yourname>.css, change the values, and it appears in the
+ * WebUI theme selector automatically. See docs/THEMING.md for the full list.
+ */
+:root {
+  --bg:         #0e0b16;   /* page background */
+  --panel:      #171222;   /* cards, header, inputs' container surfaces */
+  --line:       #2c2340;   /* borders / dividers */
+  --txt:        #e7e2f3;   /* primary text */
+  --muted:      #9a8fc0;   /* secondary / label text */
+  --accent:     #6b34db;   /* links, primary buttons, highlights */
+  --accent-txt: #ffffff;   /* text ON an accent button */
+  --input-bg:   #0c0a14;   /* text input background */
+  --ghost:      #241b38;   /* secondary ("ghost") button background */
+  --flash-bg:   #241b38;   /* flash/notice background */
+  --ok:         #2ec28a;   /* success / healthy */
+  --hi:         #ff6b6b;   /* high/critical severity */
+  --warn:       #ffb454;   /* medium severity / warnings */
+}

@@ -1,0 +1,310 @@
+# ARTEX-NX — Usage
+
+## Data segregation, export, import, delete
+
+Every target/engagement is **segregated** on disk, organized **per task** (like
+AutoRecon's results tree):
+
+```
+data/targets/<target-id>/
+  uploads/                 client logo
+  export/                  export bundles
+  tasks/<task-id>/
+    scans/
+      _commands.log        every command the engine ran for this task
+      _errors.log          failed commands (if any)
+      NNN_<tool>_<host>.txt  the raw output of each command
+    evidence/<id>.txt      captured request/response exchanges
+    reports/               reports generated for this task
+```
+
+On the **Targets** page you can:
+
+- **Export** — download a **navigable** `.tar.gz`: a folder per target with
+  `target.json`, one folder per task (`task.json` + `scans/` + `evidence/` +
+  `reports/`), `uploads/`, and a `README.txt`. Easy to browse; good for
+  backup/handover.
+- **Import** — upload a bundle; it's recreated as a **new, separate** target with
+  all IDs remapped, and every scan/evidence/report file restored into the new
+  task folders (your existing targets are never touched).
+- **Delete** — permanently remove a target and all of its data (confirm by typing
+  the target name). Cascades the database and deletes the folder.
+
+Generated reports are also listed on the **Reports** tab, grouped by target and
+task, so you can re-open any report you've made.
+
+## Concepts (same as ARTEX)
+
+- **Target / engagement** = a *company* with **scope** rules and seed **assets**.
+- **Scope** = `include` / `exclude` rules. A target is testable only if it matches
+  an include and no exclude. **No include rules = nothing is explored.** Rules are
+  classified automatically:
+  - `acme.test` / `*.acme.test` → **host** (matches the host and subdomains)
+  - `10.0.0.0/24` → **cidr**, `1.2.3.4` → **ip**
+  - `https://admin.acme.test/login` → **url** — an *exclusion* here blocks only
+    that URL and its sub-paths, **not** the whole host. Excluding the host instead
+    (`admin.acme.test`) blocks everything on it.
+
+  When a tool supports an exclude flag, only the **suitable** exclusion types are
+  passed to it (e.g. `nmap --exclude` and `nuclei -exclude-hosts` get host/IP
+  exclusions; a URL exclusion is never sent to a host/IP tool). The scope gate
+  still refuses any out-of-scope target before a tool runs.
+- **Task** = a goal against a target, with a **budget** (turns/tokens). Running a
+  task starts the engine loop.
+- **Intent** = a testing direction the planner dispatches; a **worker** claims and
+  executes it.
+- **Fact** = a durable observation. **Finding** = a vulnerability, ideally with a
+  verbatim **evidence** quote and a captured request/response.
+
+## Live updates, the queue, and Help
+
+- **Live updates:** the task, tasks-list, findings, and target pages refresh
+  themselves in place (no full reload, no manual refresh) — a small JSON poll
+  every few seconds patches the tables as the engine works. A green **● live**
+  indicator shows it's active.
+- **Create/run tasks any time; runs are queued:** you can add and start tasks
+  whenever you like. To avoid two runs fighting over the tool agent, a start
+  while another run is in progress **queues** the task (status shows `queued`
+  with its position) and it begins automatically when the current run finishes.
+- **Stall detection & restart/continue:** each task shows its last activity; a run
+  with no progress past `ARTEXNX_STALL_SECONDS` (default 300) is flagged
+  "⚠ possibly stalled" and logged. If the service restarts mid-run, the task is
+  recovered to `interrupted`. **Restart / continue** re-queues any in-flight
+  intents and resumes from where it left off (topping up the budget if it was
+  spent) — it does not start over from scratch.
+- **Tooltips + Help:** hover the small `?` hints for a one-line explanation
+  (what "Turns" means, scope rules, severity, etc.); the **Help** link in the nav
+  opens a full glossary.
+
+## Option 1 — WebUI
+
+```bash
+ARTEXNX_CONFIG=config.json python3 webui/app.py
+# open http://127.0.0.1:8787
+```
+
+1. **Targets** → *New target* → name it (this is target **creation**).
+2. Open the target. **Rename** at the top (target **editing**). Add **client
+   details** (client name + logo), **contacts** (each with a name, role, and one
+   or more contact methods — mark one preferred), **scope** include/exclude rows,
+   and seed **assets**. Each seed asset has an **exclude** button that adds its
+   exact value to the exclusions. Clicking a target is target **selection**.
+3. Create a task with a goal + budget — on the target, or from the **Tasks** tab
+   (which has a target picker). Open it and press **Run engine**. Pages update
+   live; no need to refresh.
+4. **Findings** lists everything across tasks; **Reports** generates a report for
+   any task; **Logs** shows the app log.
+
+Bind elsewhere with `ARTEXNX_WEB_BIND` / `ARTEXNX_WEB_PORT`. To reach it from
+another machine safely, prefer an SSH tunnel over binding `0.0.0.0`.
+
+## Option 2 — CLI
+
+```bash
+# target creation / editing / selection are all here too
+python3 scripts/run_task.py company add "Acme"
+python3 scripts/run_task.py scope  add Acme include "*.acme.test"
+python3 scripts/run_task.py scope  add Acme exclude "admin.acme.test"
+python3 scripts/run_task.py asset  add Acme root_domain acme.test
+python3 scripts/run_task.py asset  list Acme
+
+# create + run a task
+TID=$(python3 scripts/run_task.py task add Acme "External recon" \
+      "Enumerate acme.test and prove one web vulnerability with evidence")
+python3 scripts/run_task.py task run "$TID"
+
+# review
+python3 scripts/run_task.py task list
+python3 scripts/run_task.py findings "$TID"
+
+# retest a finding after a claimed fix (runs the retester agent)
+python3 scripts/run_task.py retest <finding_id> "patched in release 1.4"
+```
+
+## What a run does
+
+1. The **planner** reads the graph + scope and dispatches intents only where
+   there's an uncovered direction (most wake-ups dispatch zero).
+2. Each intent is claimed by a **worker**, which calls real tools on the tools host
+   agent, one tool per turn, reacting to output. Scope is checked on every target
+   before the call leaves the harness.
+3. Workers write **assets / facts / findings** back into the graph. Tool I/O is
+   stored as a **trace**; curl requests/responses are stored as **traffic**
+   evidence bound to the task.
+4. The loop repeats until the planner calls `prove_goal`, there's nothing left to
+   test, or the **budget** runs out (forced wrap-up).
+
+## Reporting
+
+ARTEX-NX turns a task's findings + evidence into a shareable report from an
+**editable template**.
+
+**WebUI:** open a task → the **Report** card → pick a template and format →
+*Generate*. HTML opens in the browser; Markdown downloads.
+
+**CLI:**
+
+```bash
+python3 scripts/run_task.py templates                 # list templates
+python3 scripts/run_task.py report <task_id>                     # technical, Markdown -> reports/
+python3 scripts/run_task.py report <task_id> executive --html    # HTML
+python3 scripts/run_task.py report <task_id> bug-bounty          # one block per finding
+```
+
+Built-in templates:
+
+| Template | For |
+|----------|-----|
+| `technical` | full report: scope, severity table, per-finding detail with evidence + captured request/response |
+| `executive` | non-technical summary: risk-at-a-glance table and key issues |
+| `bug-bounty` | one copy-pasteable submission block per finding (summary / repro / evidence / impact) |
+
+Generate reports from the **Reports** tab (pick any task + template + format), from
+a task's own **Report** card, or from the CLI. Formats: **HTML** (opens in a new
+tab), **PDF** (download), and **Markdown** (download). Reports include the client's
+name and logo, the client contacts, and your organization's name and logo (set
+under **Settings → Your organization**).
+
+> PDF rendering uses `wkhtmltopdf` (installed by the all-in-one installer), or
+> `weasyprint`, or a headless Chromium — whichever is present. If none is
+> installed, the UI tells you and you can still use HTML/Markdown.
+
+The Reports tab has a **Template editor** sub-tab: list every template, create a
+new one, clone an existing one, edit its Markdown, and delete — all in the browser,
+with the full variable reference shown on the page.
+
+**Editing / adding templates:** they're plain Markdown in
+`harness/report_templates/*.md` (on an all-in-one box:
+`/opt/artexnx/harness/report_templates/`). Drop a new `.md` file and it appears in
+the CLI and the WebUI dropdowns automatically. Every variable a template can use —
+and what it maps to — is documented in
+`harness/report_templates/_variables.md` (files starting with `_` are reference
+docs, not selectable templates). Template syntax:
+
+- `{{ var }}` — insert a value
+- `{{# findings }} … {{/ findings }}` — repeat per finding (or show once if truthy)
+- `{{^ has_findings }} … {{/ has_findings }}` — show when empty/false
+
+Available context keys (company_name, task_goal, counts, findings[], assets[],
+scope_includes[], …) are built in `harness/reports.py build_context()` — add keys
+there if a new template needs more.
+
+## Safety controls
+
+- **Scope gate** (`harness/scope.py`): every targeted tool call is checked; out of
+  scope → refused before execution.
+- **On-box allowlist** (`tool-agent/agent_server.py`): the agent only runs known
+  tools; the optional `bash` tool is off by default and, when on, restricted to an
+  allowlisted set of binaries with deny rules.
+- **Budgets**: set per task (`budget_turns`). The loop stops and wraps up when
+  exhausted.
+- **Untrusted-output boundary**: tool output is wrapped in nonce-tagged markers so
+  the model treats it as data. Disable by setting `untrusted_boundary: false` in
+  config (not recommended).
+- **WebUI authentication**: HTTP Basic Auth gates the UI whenever credentials are
+  set or it binds off loopback. Manage them in **Settings** or with
+  `scripts/reset-auth.py` (stored as a salted hash in `web_auth.json`); env vars
+  are a fallback. Binding to `0.0.0.0` with no credentials is refused at startup.
+  See [Managing WebUI access](#managing-webui-access-login) and
+  [INSTALL.md](INSTALL.md#webui-binding-and-authentication).
+
+## Theming the WebUI
+
+The UI ships **dark** and **light** themes with a toggle (◐) and a selector in the
+header; your pick is remembered per browser. Themes are plain CSS palette files in
+`webui/themes/` — drop a `<name>.css` in and it appears in the selector, no restart.
+Set the default with `ARTEXNX_WEB_THEME=<name>`. Full guide, including the variable
+list for building your own: [THEMING.md](THEMING.md).
+
+## Logs & diagnostics
+
+ARTEX-NX writes a local application log (`<install>/logs/artexnx.log`) with
+structured, grep-friendly entries — ISO timestamps, level, and `key=value`
+context, with a `hint=` and a full traceback on errors — so a problem and its fix
+are easy to read off the log (handy to paste to Claude when something breaks).
+
+Open **Logs** in the nav to:
+
+- **Set the level** — `none` / `error` / `debug` (takes effect immediately;
+  persisted). Use `debug` while diagnosing; it records planner/worker/tool activity.
+- **View** the log — the viewer shows the last 300 lines and is **static by
+  default** (so you can select/copy text). Hit **Refresh** to update, or tick
+  **Live** for auto-refresh (which won't disturb an active text selection).
+- **Download** the current log or any rotated file (compressed `.gz` files are
+  decompressed for you).
+- **Set retention** — how many daily rotated files to keep (default 14).
+- **Force rotation now** — rotate + compress immediately. The time of the last
+  forced rotation is shown on the page and written into the logrotate config
+  header.
+
+**Rotation** is handled by Linux **logrotate**: daily, compressed, keeping the
+retention you set. The installer sets up a per-user `artexnx-logrotate.timer` that
+runs ARTEX-NX's own `logrotate.conf`, so changing retention in the WebUI takes
+effect at the next daily rotation — no root needed. Force a rotation now with
+`sudo systemctl start artexnx-logrotate.service` (or
+`logrotate -f <install>/logrotate.conf` as the run user).
+
+The tool agent is a separate service; its request log is in journald
+(`journalctl -u artexnx-agent -f`). The harness/engine activity (the useful part
+for diagnosing a run) is in `artexnx.log`.
+
+## Managing WebUI access (login)
+
+The WebUI gates on a username + password (HTTP Basic). Credentials are stored as a
+salted PBKDF2 hash in `web_auth.json` (next to the database by default, mode 600),
+read on every request — so changes take effect immediately, no restart.
+
+**From the UI:** open **Settings** → set a new username/password. Your browser
+re-authenticates with the new credentials on the next action.
+
+**From the command line** (`scripts/reset-auth.py`):
+
+```bash
+# one-liner
+python3 scripts/reset-auth.py --user operator --password 'new-strong-pass'
+# interactive (prompts, hidden input, confirmation) when flags are omitted
+python3 scripts/reset-auth.py
+python3 scripts/reset-auth.py --user alice          # prompt only for the password
+# inspect current state
+python3 scripts/reset-auth.py --show
+# point at a specific install's config (locates its creds file)
+python3 scripts/reset-auth.py --config /opt/artexnx/config.json --user op --password '...'
+```
+
+Resolution order: the creds file wins; if absent, `ARTEXNX_WEB_USER` /
+`ARTEXNX_WEB_PASSWORD` env vars are used; on loopback with neither, auth is off.
+Binding off-loopback (`0.0.0.0`) with no credentials is refused at startup.
+
+## Reasoning backend
+
+Each reasoning turn runs one command that returns a JSON decision. By default it's
+the Claude Code CLI (`claude -p`, no API key). Override via environment:
+
+| Variable | Meaning |
+|----------|---------|
+| `ARTEXNX_CLAUDE_BIN` | path to the `claude` binary (default `claude`) |
+| `ARTEXNX_MODEL` / config `model` | model name passed to `claude --model` |
+| `ARTEXNX_LLM_CMD` | **replace** the reasoning command entirely, e.g. `"ollama run llama3"`, for a fully local model. Reads the prompt on stdin, prints the model's text to stdout. |
+
+On an all-in-one systemd install, the `artexnx-web` service runs as the user who
+signed into `claude`. To use a local model instead, add an `Environment=ARTEXNX_LLM_CMD=...`
+line to `/etc/systemd/system/artexnx-web.service` and `systemctl daemon-reload && systemctl restart artexnx-web`.
+
+## Tuning
+
+| Config key | Effect |
+|------------|--------|
+| `max_planner_rounds` | hard cap on planner wake-ups per task |
+| `max_worker_turns` | max tool/reasoning turns per intent |
+| `model` | model passed to the `claude` CLI |
+
+## Troubleshooting
+
+- **`could not find reasoning command 'claude'`** — install Claude Code and run
+  `claude` once to sign in, or set `ARTEXNX_LLM_CMD`.
+- **`tool-agent unreachable`** — check the service (`systemctl status
+  artexnx-agent`), the firewall, and that `agent_url`/`agent_token` match.
+- **Everything is `SCOPE DENIED`** — you have no `include` rule, or the target
+  doesn't match it.
+- **`<tool> not installed on this tools host`** — run `install-tools.sh` and restart
+  the agent.

@@ -1,0 +1,2801 @@
+#!/usr/bin/env python3
+"""
+ARTEX-NX stripped-down WebUI.
+
+Covers:
+  * Target (engagement) creation, editing, selection
+  * Scope include/exclude rules + seed assets
+  * Task creation + running any time; concurrent runs are queued (serialized
+    through one background worker thread)
+  * Findings and task state views that update LIVE (JSON polling, no full reload)
+  * Reports, tooltips + a Help page, a Settings page to change the login, and
+    themes
+
+Single-file Flask app. It reads/writes the same SQLite dual-graph the harness
+uses, and launches the engine in-process so "Run" works from the browser.
+
+  pip install flask
+  ARTEXNX_DB=../data/artexnx.db \
+  ARTEXNX_AGENT_URL=http://<host>:8799 ARTEXNX_AGENT_TOKEN=... \
+  python app.py        # -> http://127.0.0.1:8787
+"""
+
+from __future__ import annotations
+
+import html as _html
+import json
+import os
+import queue
+import sys
+import threading
+
+
+def _html_escape(s: str) -> str:
+    return _html.escape(s or "")
+
+from flask import (Flask, jsonify, redirect, render_template_string, request,
+                   url_for, flash, Response)
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, os.path.join(ROOT, "harness"))
+
+from config import load_config          # noqa: E402
+from graph import Graph                  # noqa: E402
+from orchestrator import Engine, EngineConfig  # noqa: E402
+import reports                           # noqa: E402
+import webauth                           # noqa: E402
+import logkit                            # noqa: E402
+import uisettings                        # noqa: E402
+import branding                          # noqa: E402
+import playbooks                         # noqa: E402
+import learning                          # noqa: E402
+from version import get_version          # noqa: E402
+
+CFG = load_config()
+_ui = uisettings.load_settings(CFG)
+logkit.setup_logging(CFG, _ui["log_level"])
+LOG = logkit.get_logger()
+app = Flask(__name__)
+app.secret_key = os.environ.get("ARTEXNX_SECRET", os.urandom(16).hex())
+
+
+@app.errorhandler(Exception)
+def _log_errors(e):
+    # Log any unhandled error with a full traceback for diagnosis, then re-raise
+    # so Flask's normal handling (and HTTP status) still applies.
+    from werkzeug.exceptions import HTTPException
+    if not isinstance(e, HTTPException):
+        LOG.error("unhandled WebUI error — %s", logkit.kv(
+            path=request.path, method=request.method, error=str(e)), exc_info=True)
+    return e
+
+# ---- Authentication (HTTP Basic) --------------------------------------------
+# The UI can launch live offensive tasks, so it gates on a username + password.
+# Credentials resolve from (1) the creds file managed by Settings / reset-auth.py,
+# then (2) ARTEXNX_WEB_USER / ARTEXNX_WEB_PASSWORD env vars. On loopback with
+# neither, auth is off (dev convenience). Off loopback with neither, the app
+# refuses to start (see __main__).
+import hmac as _hmac  # noqa: E402
+
+WEB_USER = os.environ.get("ARTEXNX_WEB_USER", "operator")
+WEB_PASSWORD = os.environ.get("ARTEXNX_WEB_PASSWORD", "")
+AUTH_FILE = webauth.auth_file_path(CFG)
+_BIND = os.environ.get("ARTEXNX_WEB_BIND", "127.0.0.1")
+_LOOPBACK = _BIND in ("127.0.0.1", "::1", "localhost")
+
+
+def _auth_required() -> bool:
+    # Required when any credential source exists, or when listening off loopback.
+    return webauth.auth_is_configured(AUTH_FILE, WEB_PASSWORD) or not _LOOPBACK
+
+
+def _display_user() -> str:
+    return webauth.current_user(AUTH_FILE, WEB_USER)
+
+
+@app.before_request
+def _check_auth():
+    if not _auth_required():
+        return None
+    auth = request.authorization
+    ok = (auth is not None and auth.type == "basic"
+          and webauth.verify(AUTH_FILE, auth.username or "", auth.password or "",
+                             env_user=WEB_USER, env_password=WEB_PASSWORD))
+    if not ok:
+        return Response(
+            "Authentication required.", 401,
+            {"WWW-Authenticate": 'Basic realm="ARTEX-NX"'})
+    return None
+
+
+# ---- Task run queue ---------------------------------------------------------
+# Tasks can be created and started at any time. To avoid two engine runs
+# competing for the single tool agent, runs are SERIALIZED: a start enqueues the
+# task and one background worker thread processes the queue in order. RUN_STATE
+# tracks live status; QUEUE_ORDER gives each queued task a position.
+RUN_STATE: dict[str, str] = {}          # task_id -> queued|running|done|failed:...
+_RUN_QUEUE: "queue.Queue[str]" = queue.Queue()
+_QUEUED: list[str] = []                  # ordered list of queued task_ids
+_QLOCK = threading.Lock()
+_worker_started = False
+
+
+def g() -> Graph:
+    return Graph(CFG["db_path"])
+
+
+def _engine() -> Engine:
+    ec = EngineConfig(db_path=CFG["db_path"], agent_url=CFG["agent_url"],
+                      agent_token=CFG["agent_token"], model=CFG.get("model", ""),
+                      max_planner_rounds=CFG["max_planner_rounds"],
+                      max_worker_turns=CFG["max_worker_turns"],
+                      untrusted_boundary=CFG["untrusted_boundary"])
+    return Engine(ec)
+
+
+def _queue_position(task_id: str) -> int:
+    """1-based position in the queue, or 0 if running/not queued."""
+    with _QLOCK:
+        return (_QUEUED.index(task_id) + 1) if task_id in _QUEUED else 0
+
+
+def reorder_queue(order: list) -> list:
+    """Set the queued-task order to `order` (task ids). Only ids currently queued
+    are honoured; any queued id missing from `order` keeps its relative place at
+    the end. Returns the new queue order."""
+    with _QLOCK:
+        current = set(_QUEUED)
+        newq = [t for t in order if t in current]
+        newq += [t for t in _QUEUED if t not in newq]
+        _QUEUED[:] = newq
+        return list(_QUEUED)
+
+
+def enqueue_task(task_id: str) -> str:
+    """Enqueue a run. Returns the resulting state for this task."""
+    with _QLOCK:
+        if RUN_STATE.get(task_id) in ("queued", "running"):
+            return RUN_STATE[task_id]
+        RUN_STATE[task_id] = "queued"
+        _QUEUED.append(task_id)
+    _RUN_QUEUE.put(task_id)
+    return "queued"
+
+
+def _run_worker_loop():
+    while True:
+        _RUN_QUEUE.get()   # a token signals there is work; the actual next task is
+        # taken from the HEAD of _QUEUED so drag-and-drop reordering takes effect.
+        with _QLOCK:
+            if not _QUEUED:
+                _RUN_QUEUE.task_done()
+                continue
+            task_id = _QUEUED.pop(0)
+            RUN_STATE[task_id] = "running"
+        try:
+            LOG.info("task run starting — %s", logkit.kv(task=task_id[:8]))
+            _engine().run_task(task_id)
+            RUN_STATE[task_id] = "done"
+            LOG.info("task run finished — %s", logkit.kv(task=task_id[:8]))
+        except Exception as e:  # noqa: BLE001
+            RUN_STATE[task_id] = f"failed: {e}"
+            LOG.error("task run crashed — %s", logkit.kv(
+                task=task_id[:8], error=str(e)), exc_info=True)
+        finally:
+            _stall_warned.discard(task_id)
+            _RUN_QUEUE.task_done()
+
+
+def _ensure_worker():
+    global _worker_started
+    if not _worker_started:
+        _worker_started = True
+        threading.Thread(target=_run_worker_loop, daemon=True).start()
+
+
+def _start_or_queue_new(tid: str) -> None:
+    """Auto-start a freshly created task: if nothing is running it begins
+    immediately, otherwise it's queued (runs are serialized through one worker).
+    Flashes a message saying which happened."""
+    _ensure_worker(); _ensure_watchdog()
+    other_running = any(k != tid and v == "running" for k, v in RUN_STATE.items())
+    enqueue_task(tid)
+    pos = _queue_position(tid)
+    if not other_running and pos <= 1:
+        flash("Task created and started.")
+    else:
+        flash(f"Task created and queued (position {pos}); it starts when the "
+              f"current run finishes.")
+
+
+def _task_state(t: dict) -> str:
+    """Best status for a task: live RUN_STATE if present, else DB status."""
+    return RUN_STATE.get(t["id"], t["status"])
+
+
+import datetime as _dt  # noqa: E402
+_TERMINAL_STATES = ("done", "failed", "stopped", "interrupted")
+_TERMINAL_LABEL = {"done": "Completed", "failed": "Failed",
+                   "stopped": "Stopped", "interrupted": "Interrupted"}
+
+
+def _finished_info(t: dict, state: str) -> tuple[bool, str]:
+    """For a finished task, (True, 'Completed 2026-11-28 15:42'); else (False, '').
+    The completion time is the task's last-updated timestamp (set when it finished)."""
+    base = str(state).split(":", 1)[0]
+    if base not in _TERMINAL_STATES:
+        return False, ""
+    when = t.get("updated_at") or 0
+    ts = _dt.datetime.fromtimestamp(when).strftime("%Y-%m-%d %H:%M") if when else "?"
+    return True, f"{_TERMINAL_LABEL[base]} {ts}"
+
+
+def _task_sort_key(t: dict):
+    """Order tasks: running first, then queued (queue order), then everything
+    else (completed/failed/…) most-recently-finished first."""
+    state = _task_state(t)
+    base = str(state).split(":", 1)[0]
+    if base == "running":
+        return (0, 0, 0)
+    pos = _queue_position(t["id"])
+    if pos > 0:
+        return (1, pos, 0)
+    return (2, 0, -(t.get("updated_at") or 0))
+
+
+def _queue_items(db) -> list[dict]:
+    """Running + queued tasks, in run order, for the drag-and-drop queue card."""
+    tasks = {t["id"]: t for t in db.list_tasks()}
+    items = []
+    for tid, s in list(RUN_STATE.items()):
+        if s == "running" and tid in tasks:
+            items.append({"id": tid, "title": tasks[tid]["title"], "state": "running"})
+    with _QLOCK:
+        queued = list(_QUEUED)
+    for i, tid in enumerate(queued, 1):
+        if tid in tasks:
+            items.append({"id": tid, "title": tasks[tid]["title"],
+                          "state": "queued", "pos": i})
+    return items
+
+
+_STATUS_LABEL = {
+    "created": "created", "queued": "● queued", "running": "● running",
+    "wrapup": "wrapping up", "done": "✓ completed", "interrupted": "⚠ interrupted",
+}
+
+
+def status_badge(state: str) -> str:
+    """Colored status pill for a task state (handles 'failed: ...' too)."""
+    base = "failed" if str(state).startswith("failed") else str(state)
+    cls = {"done": "st-done", "failed": "st-failed", "running": "st-running",
+           "queued": "st-queued", "wrapup": "st-wrapup",
+           "interrupted": "st-interrupted"}.get(base, "st")
+    label = _STATUS_LABEL.get(base, "✕ error" if base == "failed" else base)
+    return f"<span class='st {cls}'>{label}</span>"
+
+
+# ---- Task health / stall detection ------------------------------------------
+import time as _time
+
+STALL_SECONDS = int(os.environ.get("ARTEXNX_STALL_SECONDS", "300"))  # no progress -> suspect
+_watch_started = False
+_stall_warned: set[str] = set()
+
+
+def _task_health(t: dict) -> dict:
+    """Live state + activity age + whether it looks stalled."""
+    state = _task_state(t)
+    age = max(0, int(_time.time() - (t.get("updated_at") or 0)))
+    stalled = state == "running" and age > STALL_SECONDS
+    return {"state": state, "last_activity_age": age, "stalled": stalled}
+
+
+def _reconcile_orphans():
+    """On startup, any task the DB still thinks is running/wrapup but which this
+    process is not actually running (e.g. after a crash/restart) is marked
+    'interrupted' so it can be restarted and continued."""
+    try:
+        db = g()
+        for t in db.tasks_by_status(["running", "wrapup"]):
+            if RUN_STATE.get(t["id"]) not in ("running", "queued"):
+                db.set_task_status(t["id"], "interrupted")
+                LOG.warning("recovered orphaned task — %s", logkit.kv(
+                    task=t["id"][:8], title=t["title"],
+                    note="was 'running' in DB but not active; marked interrupted — "
+                         "restart to continue where it left off"))
+    except Exception as e:  # noqa: BLE001
+        LOG.error("orphan reconcile failed — %s", logkit.kv(error=str(e)), exc_info=True)
+
+
+def _watchdog_loop():
+    while True:
+        _time.sleep(60)
+        try:
+            db = g()
+            for t in db.list_tasks():
+                if RUN_STATE.get(t["id"]) == "running":
+                    age = int(_time.time() - (t.get("updated_at") or 0))
+                    if age > STALL_SECONDS and t["id"] not in _stall_warned:
+                        _stall_warned.add(t["id"])
+                        LOG.warning("task may be stalled — %s", logkit.kv(
+                            task=t["id"][:8], title=t["title"], idle_seconds=age,
+                            hint="no progress recently; a slow tool/LLM call or a hang. "
+                                 "You can restart it to continue where it left off."))
+                else:
+                    _stall_warned.discard(t["id"])
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _ensure_watchdog():
+    global _watch_started
+    if not _watch_started:
+        _watch_started = True
+        _reconcile_orphans()
+        threading.Thread(target=_watchdog_loop, daemon=True).start()
+
+
+# ---- Tooltip help (summaries; full detail on /help) -------------------------
+TIP = {
+    "turns": ("A 'turn' is one reasoning step — a planner decision or a worker "
+              "tool-and-think cycle. 'Budget turns' caps the total for the whole "
+              "task so it can't run forever. Default 40 covers a few "
+              "recon→test cycles; raise it for deeper engagements."),
+    "budget_turns": ("Max reasoning steps (planner + workers) for this task. "
+                     "The run wraps up when it's reached. Default 40."),
+    "goal": ("What the task should achieve or prove, in plain language. The "
+             "planner decomposes this into intents."),
+    "scope": ("Rules that bound what may be tested. A host must match an INCLUDE "
+              "and no EXCLUDE. No includes = nothing is tested."),
+    "scope_import": ("Bulk-add scope rules from a text file — one entry per line "
+                     "(domains, *.wildcards, CIDRs, IPs, or URLs), or comma/space "
+                     "separated. '#' lines are comments. Prefix a line or token with "
+                     "+ / include or - / exclude to override the default kind. "
+                     "Duplicates are skipped."),
+    "assets": ("Known starting points (domains, IPs, services, endpoints) the "
+               "planner explores from. Workers add more as they discover them."),
+    "intents": ("A concrete testing direction the planner dispatched. A worker "
+                "claims one, runs real tools, and writes results back."),
+    "facts": ("Durable observations workers recorded during the run "
+              "(e.g. an open port, a discovered endpoint)."),
+    "findings": ("Potential security issues. Severity = impact; status = "
+                 "open/verified/fixed/false_positive; evidence = the captured proof."),
+    "status": ("created → queued → running → done. 'queued' means another run is "
+               "in progress; this one starts when it finishes."),
+    "queue": ("Tasks run one at a time. The running task is on top; queued tasks "
+              "run top-to-bottom. Drag a queued task to move it earlier or later."),
+    "auth": ("WebUI login. Stored as a salted hash in a credentials file; "
+             "changing it here takes effect immediately (no restart)."),
+    "auth_user": "The username required to sign in to this WebUI.",
+    "auth_pass": "The new password. Stored hashed; the plaintext is never saved.",
+    "report": ("Generate a shareable report of this task's findings from an "
+               "editable template (technical / executive / bug-bounty)."),
+    "log_level": ("none = log nothing; error = errors and warnings only; "
+                  "debug = everything (planner/worker/tool activity). Takes effect "
+                  "immediately. Use debug when diagnosing a problem."),
+    "log_retention": ("How many daily rotated log files to keep. logrotate "
+                      "compresses and rotates daily; older files past this count "
+                      "are deleted. Default 14 days."),
+    "logs": ("Local application log. Errors include context and a hint so a "
+             "problem and its fix are easy to spot. Download any file for sharing."),
+    # ----- Playbooks engine -----
+    "pb_mode": ("How much authority playbook rules have over a run. "
+                "off = rules disabled, pure LLM. "
+                "suggest = rules only observe and propose (shadow mode); the LLM "
+                "still drives everything, so you see what you'd save without "
+                "changing the run. "
+                "assist = a matched rule runs the tool deterministically with NO "
+                "model turn (this is where tokens actually drop); the LLM handles "
+                "only what no rule covers. "
+                "auto = assist plus candidates self-promote within your thresholds."),
+    "pb_packs": ("Packs are shareable files of rules in the playbooks/ folder "
+                 "(TOML or JSON). Leave all enabled to also pick up future packs; "
+                 "uncheck one to disable it for matched engagements."),
+    "pb_candidate": ("A recurring decision the LLM made that no rule covered yet. "
+                     "Promote it to turn it into a deterministic rule (added to the "
+                     "editable 'learned' pack), or dismiss it. Each shows how many "
+                     "tokens it would save."),
+    "pb_tokens_saved": ("Estimated model tokens NOT spent because a rule handled the "
+                        "decision locally instead of the LLM — the whole point of the "
+                        "engine. 'Would save' is the projected saving from decisions a "
+                        "rule matched while in suggest/shadow mode."),
+    "pb_recurrence": ("Auto-promote (auto mode only): minimum number of times a "
+                      "candidate must have been seen before it can self-promote."),
+    "pb_targets": ("Auto-promote (auto mode only): minimum number of DISTINCT "
+                   "engagements a candidate must appear across before it can "
+                   "self-promote."),
+    "pb_scope_blocks": ("Auto-promote (auto mode only): the most scope-denied runs a "
+                        "candidate may have before it is disqualified (default 0 = "
+                        "never denied)."),
+    "pb_allowlisted": ("Auto-promote (auto mode only): only self-promote candidates "
+                       "that use catalogued tools. Turning it off doesn't let unknown "
+                       "tools run — the tool agent still rejects any non-allowlisted "
+                       "binary at exec time — it only stops pre-filtering noisy "
+                       "candidates."),
+    "pb_exec_budget": ("Per-task cap on how many tools rules may run deterministically, "
+                       "so a chain can't run away."),
+    "pb_chain_depth": ("Per-intent cap on chained rule runs before the model gets a "
+                       "turn to interpret results. Also bounds how deep a chain goes."),
+    "pb_automation": ("Per-engagement automation. Inherits the global defaults "
+                      "(Playbooks page) unless you override them here."),
+}
+
+HELP_BODY = f"""
+<div class="card"><h2>Help &amp; glossary</h2>
+<p class="muted">ARTEX-NX runs autonomous, scope-bound security tests. A
+<b>planner</b> breaks your goal into <b>intents</b>; <b>workers</b> run real tools
+on the tools host and record <b>facts</b> and <b>findings</b>; a <b>retester</b>
+re-checks findings. Everything stays within the <b>scope</b> you define and inside
+a <b>turn budget</b>.</p>
+</div>
+
+<div class="card"><h2>Concepts</h2>
+<table>
+<tr><th>Term</th><th>What it means</th></tr>
+<tr><td><b>Target / engagement</b></td><td>A company you're testing, with its scope and seed assets.</td></tr>
+<tr><td><b>Scope</b></td><td>{TIP['scope']}</td></tr>
+<tr><td><b>Seed assets</b></td><td>{TIP['assets']}</td></tr>
+<tr><td><b>Task</b></td><td>A goal against a target, with a turn budget. Running it starts the engine.</td></tr>
+<tr><td><b>Goal</b></td><td>{TIP['goal']}</td></tr>
+<tr><td><b>Intent</b></td><td>{TIP['intents']}</td></tr>
+<tr><td><b>Fact</b></td><td>{TIP['facts']}</td></tr>
+<tr><td><b>Finding</b></td><td>{TIP['findings']}</td></tr>
+</table></div>
+
+<div class="card"><h2>Turns &amp; budgets</h2>
+<p>{TIP['turns']}</p>
+<p>You'll see <code>turns 7/40</code> on a task — that's spent / budget. When the
+budget is hit the task enters a forced wrap-up rather than stopping abruptly.
+There's also a token budget (total model tokens) that works the same way. Set the
+turn budget when you create a task; raise it for broader targets, lower it to keep
+runs short and cheap.</p></div>
+
+<div class="card"><h2>Running tasks &amp; the queue</h2>
+<p>You can create and start tasks at any time. To keep results clean and avoid two
+runs fighting over the tool agent, runs are <b>serialized</b>: starting a task while
+another is running <b>queues</b> it, and it begins automatically when the current
+run finishes. A task's status moves <code>queued → running → done</code> (or
+<code>failed</code>). Pages update <b>live</b> — you don't need to refresh.</p></div>
+
+<div class="card" id="findings"><h2>Finding workflow: open → verified → fixed / false positive</h2>
+<p>Every finding moves through a small lifecycle. You change status from the
+dropdown on the <b>Findings</b> page. Here's who does what:</p>
+<table>
+<tr><th>Status</th><th>Meaning</th><th>Set by</th></tr>
+<tr><td><b>open</b></td>
+    <td>A worker recorded a potential issue. Not yet confirmed by a human.</td>
+    <td><b>Automatic</b> — set when the engine records the finding.</td></tr>
+<tr><td><b>verified</b></td>
+    <td>You (the analyst) confirmed it's a real, reproducible issue — ideally
+        backed by the captured request/response evidence on the finding.</td>
+    <td><b>You</b> — review the evidence, then mark it verified. (Manual.)</td></tr>
+<tr><td><b>fixed</b></td>
+    <td>The issue no longer reproduces after remediation.</td>
+    <td><b>Automatic or you</b> — the <b>retester</b> agent sets this when a
+        re-test no longer reproduces the finding; you can also set it by hand once
+        you've confirmed the fix.</td></tr>
+<tr><td><b>false_positive</b></td>
+    <td>On review it isn't a real issue (noise, intended behavior, out of scope).</td>
+    <td><b>You</b> — mark it manually. (Manual.)</td></tr>
+</table>
+<p><b>Typical flow:</b> the engine creates findings as <b>open</b> → you triage on
+the Findings page, marking each <b>verified</b> or <b>false_positive</b> → after the
+client remediates, run the <b>retester</b> (CLI:
+<code>run_task.py retest &lt;finding_id&gt; "patched in v1.4"</code>), which records
+the result and flips a no-longer-reproducing finding to <b>fixed</b> automatically;
+or set <b>fixed</b> yourself.</p>
+<p class="muted">Automatic steps: creating findings (open) and the retester marking
+<b>fixed</b> when a re-test passes. Everything else — verifying, marking false
+positives, and deciding when to re-test — is your call.</p></div>
+
+<div class="card"><h2>Severity &amp; proof</h2>
+<p>Findings carry a <b>severity</b> (info / low / medium / high / critical) and a
+proof-of-exploitation level (<b>asserted</b> → <b>observed</b> → <b>proven</b>). A
+finding is strongest when backed by a captured request/response.</p></div>
+
+<div class="card"><h2>Authentication</h2>
+<p>{TIP['auth']} Change the username/password under <b>Settings</b>, or from the
+command line with <code>python3 scripts/reset-auth.py</code> (use
+<code>--user</code>/<code>--password</code> for a one-liner, or run it with no flags
+to be prompted). Binding the UI to <code>0.0.0.0</code> requires a password.</p></div>
+
+<div class="card" id="playbooks"><h2>Playbooks: the token-reduction engine</h2>
+<p><b>Playbooks</b> let deterministic rules handle the mechanical recon fan-out
+(service discovered → run the usual tools) with <b>no model turn</b>, so your
+Claude token spend goes to judgement calls, not routine scanning. Rules live in
+shareable <b>packs</b> (TOML or JSON files in the <code>playbooks/</code> folder).
+A rule is simply: <i>when</i> an asset looks a certain way (a service, a port, a
+parameterized endpoint…), <i>then</i> run one tool. The engine consults rules
+<b>before</b> the model and only falls back to Claude for what no rule covers.</p>
+<table>
+<tr><th>Mode</th><th>What happens</th><th>Tokens saved</th></tr>
+<tr><td><b>off</b></td><td>Rules disabled — pure LLM, the original behaviour.</td><td>none</td></tr>
+<tr><td><b>suggest</b></td>
+    <td><b>Shadow mode.</b> Rules only observe and propose; the LLM still drives the
+        whole run. Nothing about the engagement changes — you just see what rules
+        <i>would</i> do and accumulate candidates. The trust-building dry run.</td>
+    <td>none yet — but it shows what you'd save</td></tr>
+<tr><td><b>assist</b></td>
+    <td>A matched rule runs the tool deterministically with no model call; the LLM
+        is consulted only for decisions no rule covers. This is where tokens
+        actually drop.</td>
+    <td><b>yes</b></td></tr>
+<tr><td><b>auto</b></td>
+    <td>Assist, plus recurring uncovered decisions self-promote into rules within
+        your guardrails.</td>
+    <td><b>yes, and grows</b></td></tr>
+</table>
+<p class="muted">The learner runs in suggest, assist and auto alike — it always
+watches the model's real choices and distils recurring ones into
+<b>candidates</b>. Only <b>off</b> disables everything.</p>
+<p><b>Candidates &amp; promotion.</b> A candidate is a decision the LLM kept making
+that no rule covered. On the Playbooks page you <b>promote</b> it (it becomes a rule
+in the editable <code>learned</code> pack) or <b>dismiss</b> it — the same
+propose-then-confirm shape as the finding lifecycle. In <b>auto</b> mode a candidate
+self-promotes only when it clears your thresholds: minimum times seen
+(<b>N</b>), minimum distinct engagements (<b>M</b>), no more than a set number of
+scope-blocks, and (by default) only catalogued tools. Every threshold is editable
+globally and <b>per engagement</b>.</p>
+<p><b>Packs are yours.</b> There are no read-only packs — the shipped defaults are
+seeded as ordinary, editable packs. Edit them in the browser, create or clone new
+ones, and <b>export</b>/<b>import</b> a pack file to share it. Packs are anonymous
+by construction (a rule is <i>http → whatweb</i>, never a real host), so they're
+safe to hand to a colleague or commit to a shared repo.</p>
+<p class="muted">Per engagement, set the mode and thresholds on the target page; the
+global defaults live on the Playbooks page and are inherited unless overridden.</p>
+</div>
+
+<div class="card"><h2>More</h2>
+<p class="muted">Full docs ship in <code>docs/</code>: INSTALL, USAGE, ARCHITECTURE,
+THEMING. Reports are generated from editable templates in
+<code>harness/report_templates/</code>. Playbook packs live in
+<code>playbooks/</code> next to the database.</p></div>
+"""
+
+
+# ---- Theming -----------------------------------------------------------------
+# A theme is just a CSS file in webui/themes/ that defines the palette variables
+# on :root. Structural CSS (below) only references those variables, so a theme
+# never touches layout. Drop a new <name>.css in webui/themes/ and it appears in
+# the selector automatically. See docs/THEMING.md.
+THEME_DIR = os.path.join(HERE, "themes")
+DEFAULT_THEME = os.environ.get("ARTEXNX_WEB_THEME", "dark")
+
+
+def list_themes() -> list[str]:
+    if not os.path.isdir(THEME_DIR):
+        return []
+    return sorted(f[:-4] for f in os.listdir(THEME_DIR) if f.endswith(".css"))
+
+
+# Structural CSS — palette-agnostic; every color comes from a var(--…).
+STRUCTURAL_CSS = """
+ *{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--txt);font:14px/1.5 system-ui,Segoe UI,Roboto,sans-serif}
+ header{background:var(--panel);border-bottom:1px solid var(--line);padding:12px 20px;display:flex;gap:16px;align-items:center;position:sticky;top:0;z-index:50}
+ header b{color:var(--accent);font-size:17px;letter-spacing:.5px}
+ a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+ header a{padding:4px 2px} header a.navactive{color:var(--txt);font-weight:600;
+   border-bottom:2px solid var(--accent);text-decoration:none}
+ .wrap{max-width:1000px;margin:0 auto;padding:20px}
+ .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:18px}
+ h2{margin:.2em 0 .6em;font-size:16px} h3{font-size:14px;color:var(--muted);margin:.4em 0}
+ input,select,textarea{background:var(--input-bg);border:1px solid var(--line);color:var(--txt);border-radius:6px;padding:7px 9px;font:inherit;width:100%}
+ label{display:block;color:var(--muted);font-size:12px;margin:8px 0 3px}
+ button,.btn{background:var(--accent);color:var(--accent-txt);border:0;border-radius:6px;padding:8px 14px;cursor:pointer;font:inherit}
+ .btn.sm{padding:4px 9px;font-size:12px} .btn.ghost{background:var(--ghost);color:var(--txt)}
+ table{width:100%;border-collapse:collapse} td,th{padding:6px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+ .row{display:flex;gap:12px;flex-wrap:wrap} .row>div{flex:1;min-width:160px}
+ .pill{display:inline-block;padding:1px 8px;border-radius:20px;font-size:11px;border:1px solid var(--line)}
+ .sev-critical,.sev-high{color:var(--hi);border-color:var(--hi)} .sev-medium{color:var(--warn);border-color:var(--warn)}
+ .sev-low,.sev-info{color:var(--muted)} .muted{color:var(--muted)}
+ .flash{background:var(--flash-bg);border:1px solid var(--accent);padding:8px 12px;border-radius:6px;margin-bottom:12px}
+ .inline{display:flex;gap:8px;align-items:end}
+ header select{width:auto;padding:4px 6px} .themebtn{width:auto;padding:4px 10px}
+ .st{display:inline-block;padding:1px 9px;border-radius:20px;font-size:11px;border:1px solid var(--line);white-space:nowrap}
+ .st-done{color:var(--ok);border-color:var(--ok)}
+ .st-failed{color:var(--hi);border-color:var(--hi)}
+ .st-running{color:var(--accent);border-color:var(--accent)}
+ .st-queued,.st-wrapup{color:var(--warn);border-color:var(--warn)}
+ .st-interrupted{color:var(--warn);border-color:var(--warn)}
+ .hint{display:inline-block;width:15px;height:15px;line-height:15px;text-align:center;
+   border-radius:50%;background:var(--ghost);color:var(--muted);font-size:10px;
+   cursor:help;border:1px solid var(--line);vertical-align:middle;margin-left:4px}
+ label .hint{margin-left:3px}
+ .live{font-size:11px;color:var(--muted)} .live .dot{color:var(--ok)}
+ ul.queue{list-style:none;margin:0 0 8px;padding:0}
+ ul.queue li.qrow{display:flex;align-items:center;gap:10px;padding:8px 10px;margin:6px 0;
+   border:1px solid var(--line);border-radius:8px;background:var(--input-bg)}
+ ul.queue li.queued{cursor:grab} ul.queue li.queued:active{cursor:grabbing}
+ ul.queue li.running{border-color:var(--accent)}
+ ul.queue li.qdragover{border-color:var(--accent);border-style:dashed}
+ ul.queue li.qdragging{opacity:.5}
+ ul.queue .qgrip{color:var(--muted);cursor:grab} ul.queue .qpos{font-size:12px}
+ .pager{display:flex;gap:4px;align-items:center;flex-wrap:wrap;margin-top:10px}
+ .pager button{background:var(--ghost);color:var(--txt);border:1px solid var(--line);
+   border-radius:6px;padding:3px 9px;font-size:12px;cursor:pointer;min-width:30px}
+ .pager button.cur{background:var(--accent);color:var(--accent-txt);border-color:var(--accent)}
+ .pager button:disabled{opacity:.4;cursor:default}
+ .pager .pinfo{color:var(--muted);font-size:12px;margin-left:auto}
+"""
+
+BASE = """
+<!doctype html><html lang="en" data-theme="{{ default_theme }}"><head><meta charset="utf-8">
+<title>ARTEX-NX</title><meta name="viewport" content="width=device-width,initial-scale=1">
+<link id="theme-css" rel="stylesheet" href="{{ url_for('theme_css', name=default_theme) }}">
+<script>
+ // Apply the saved theme before first paint to avoid a flash of the default.
+ (function(){try{var t=localStorage.getItem('artexnx_theme');
+   if(t){document.getElementById('theme-css').href='/themes/'+t+'.css';
+   document.documentElement.setAttribute('data-theme',t);}}catch(e){}})();
+</script>
+<style>{{ structural_css }}</style></head><body>
+<header><b>ARTEX-NX</b> <span class="muted" style="font-size:11px">v{{ version }}</span>
+ <a href="{{ url_for('index') }}" class="{{ 'navactive' if active=='targets' }}">Targets</a>
+ <a href="{{ url_for('tasks') }}" class="{{ 'navactive' if active=='tasks' }}">Tasks</a>
+ <a href="{{ url_for('findings_all') }}" class="{{ 'navactive' if active=='findings' }}">Findings</a>
+ <a href="{{ url_for('reports_page') }}" class="{{ 'navactive' if active=='reports' }}">Reports</a>
+ <a href="{{ url_for('playbooks_page') }}" class="{{ 'navactive' if active=='playbooks' }}">Playbooks</a>
+ <a href="{{ url_for('logs_page') }}" class="{{ 'navactive' if active=='logs' }}">Logs</a>
+ <a href="{{ url_for('help_page') }}" class="{{ 'navactive' if active=='help' }}">Help</a>
+ <a href="{{ url_for('settings') }}" class="{{ 'navactive' if active=='settings' }}">Settings</a>
+ <span class="muted" style="margin-left:auto">agent: {{ agent }}</span>
+ <select id="themeSel" title="Theme" onchange="applyTheme(this.value)"></select>
+ <button class="btn sm ghost themebtn" title="Toggle dark / light"
+   onclick="toggleMode()">◐</button>
+</header>
+<div class="wrap">
+ {% with msgs = get_flashed_messages() %}{% for m in msgs %}<div class="flash">{{ m }}</div>{% endfor %}{% endwith %}
+ {{ body|safe }}
+</div>
+<script>
+ var THEMES = {{ themes_json|safe }};
+ var DEFAULT_THEME = "{{ default_theme }}";
+ function currentTheme(){try{return localStorage.getItem('artexnx_theme')||DEFAULT_THEME;}catch(e){return DEFAULT_THEME;}}
+ function applyTheme(name){
+   if(THEMES.indexOf(name)<0) name=DEFAULT_THEME;
+   document.getElementById('theme-css').href='/themes/'+name+'.css';
+   document.documentElement.setAttribute('data-theme',name);
+   try{localStorage.setItem('artexnx_theme',name);}catch(e){}
+   var sel=document.getElementById('themeSel'); if(sel) sel.value=name;
+ }
+ function toggleMode(){
+   // Flip between the two mode themes if present, else cycle the whole list.
+   var c=currentTheme();
+   if(THEMES.indexOf('light')>=0 && THEMES.indexOf('dark')>=0 && (c==='light'||c==='dark')){
+     applyTheme(c==='light'?'dark':'light'); return;
+   }
+   applyTheme(THEMES[(THEMES.indexOf(c)+1)%THEMES.length]);
+ }
+ (function(){
+   var sel=document.getElementById('themeSel');
+   THEMES.forEach(function(n){var o=document.createElement('option');o.value=n;
+     o.textContent=n.charAt(0).toUpperCase()+n.slice(1);sel.appendChild(o);});
+   applyTheme(currentTheme());
+ })();
+</script>
+<script>
+ // ---- Live updates: poll a JSON endpoint and patch the DOM in place ----
+ var POLL = {{ poll_json|safe }};   // {type, id} or null
+ function esc(s){var d=document.createElement('div');d.textContent=(s==null?'':s);return d.innerHTML;}
+ function pill(txt,cls){return '<span class="pill '+(cls||'')+'">'+esc(txt)+'</span>';}
+ function setHTML(id,html){var el=document.getElementById(id); if(el) el.innerHTML=html;}
+ function markLive(){var el=document.getElementById('live-dot');
+   if(el) el.innerHTML='<span class="dot">●</span> live';}
+ function renderTask(d){
+   setHTML('task-status', esc(d.state));
+   var pos = d.queue_position>0 ? ' (queue position '+d.queue_position+')' : '';
+   setHTML('task-queuepos', pos);
+   setHTML('task-turns', d.spent_turns+'/'+d.budget_turns);
+   setHTML('task-stall', d.stalled ? ' ⚠ possibly stalled' : '');
+   if(d.terminal) setHTML('task-activity', esc(d.finished_label));
+   else if(d.last_activity_age!=null) setHTML('task-activity','last activity '+d.last_activity_age+'s ago');
+   // run button area
+   var ra=document.getElementById('run-area');
+   if(ra){
+     if(d.state==='running') ra.innerHTML='<span class="pill">running…</span>';
+     else if(d.state==='queued') ra.innerHTML='<span class="pill">queued'+pos+'</span>';
+     else ra.innerHTML=runBtnHTML;
+   }
+   var ir=(d.intents.length?d.intents.map(function(i){
+     return '<tr><td>'+esc(i.summary)+'</td><td>'+pill(i.status)+'</td></tr>';}).join('')
+     :'<tr><td colspan=2 class="muted">none yet</td></tr>');
+   setHTML('intents-body','<tr><th>Summary</th><th>Status</th></tr>'+ir);
+   var fr=(d.findings.length?d.findings.map(function(f){
+     return '<tr><td>'+pill(f.severity,'sev-'+f.severity)+'</td><td>'+esc(f.title)+'</td><td>'
+       +pill(f.status)+'</td><td class="muted">'+esc(f.evidence)+'</td></tr>';}).join('')
+     :'<tr><td colspan=4 class="muted">none yet</td></tr>');
+   setHTML('findings-body','<tr><th>Sev</th><th>Title</th><th>Status</th><th>Evidence</th></tr>'+fr);
+   var facts=(d.facts.length?d.facts.map(function(s){return '<li>'+esc(s)+'</li>';}).join('')
+     :'<li class="muted">none yet</li>');
+   setHTML('facts-list',facts);
+   markLive();
+ }
+ var STATUS_LABEL={created:'created',queued:'● queued',running:'● running',
+   wrapup:'wrapping up',done:'✓ completed',interrupted:'⚠ interrupted'};
+ function stBadge(state){
+   var base=(''+state).indexOf('failed')===0?'failed':(''+state);
+   var cls={done:'st-done',failed:'st-failed',running:'st-running',queued:'st-queued',
+     wrapup:'st-wrapup',interrupted:'st-interrupted'}[base]||'st';
+   var label=STATUS_LABEL[base]||(base==='failed'?'✕ error':base);
+   return '<span class="st '+cls+'">'+esc(label)+'</span>';
+ }
+ function taskRank(t){
+   if((''+t.state).indexOf('running')===0) return 0;
+   if(t.queue_position>0) return 1;
+   return 2;
+ }
+ function renderTaskRows(list, bodyId, filterCompany){
+   var items=list.filter(function(t){return !filterCompany||t.company_id===filterCompany;});
+   // order by the run queue: running first, then queued by position, then the rest
+   // (stable sort keeps the server's newest-first order within the last bucket).
+   items.sort(function(a,b){return taskRank(a)-taskRank(b) || (a.queue_position-b.queue_position);});
+   var rows=items.map(function(t){
+       return '<tr><td><a href="/task/'+t.id+'">'+esc(t.title)+'</a></td><td>'+stBadge(t.state)
+         +(t.queue_position>0?' <span class="muted">#'+t.queue_position+'</span>':'')
+         +'</td><td class="muted">'+esc(t.goal)+'</td></tr>';}).join('');
+   setHTML(bodyId,'<tr><th>Title</th><th>Status</th><th>Goal</th></tr>'
+     +(rows||'<tr><td colspan=3 class="muted">No tasks.</td></tr>'));
+   markLive();
+ }
+ // ---- Run queue: drag-and-drop reordering of queued tasks ----
+ var qDragging=false, qSuppressUntil=0, qSrc=null;
+ function markQLive(){var el=document.getElementById('q-live');
+   if(el) el.innerHTML='<span class="dot">●</span> live';}
+ function queueSave(){
+   var ul=document.getElementById('queue-list'); if(!ul) return;
+   var order=[].map.call(ul.querySelectorAll('li.queued'),function(li){return li.getAttribute('data-tid');});
+   fetch('/api/queue/reorder',{method:'POST',headers:{'Content-Type':'application/json'},
+     body:JSON.stringify({order:order})}).catch(function(){});
+ }
+ function queueAttach(){
+   var ul=document.getElementById('queue-list'); if(!ul) return;
+   [].forEach.call(ul.querySelectorAll('li.queued'), function(li){
+     li.addEventListener('dragstart', function(e){ qDragging=true; qSrc=li; li.classList.add('qdragging');
+       if(e.dataTransfer){e.dataTransfer.effectAllowed='move';
+         try{e.dataTransfer.setData('text/plain',li.getAttribute('data-tid'));}catch(_){}}});
+     li.addEventListener('dragend', function(){ li.classList.remove('qdragging');
+       [].forEach.call(ul.querySelectorAll('.qdragover'),function(x){x.classList.remove('qdragover');});
+       qDragging=false; qSuppressUntil=Date.now()+2500; qSrc=null; queueSave(); });
+     li.addEventListener('dragover', function(e){ e.preventDefault();
+       if(!qSrc||li===qSrc||!li.classList.contains('queued')) return;
+       var r=li.getBoundingClientRect(); var after=(e.clientY-r.top)/r.height>0.5;
+       li.classList.add('qdragover');
+       ul.insertBefore(qSrc, after?li.nextSibling:li); });
+     li.addEventListener('dragleave', function(){ li.classList.remove('qdragover'); });
+   });
+ }
+ function renderQueue(list){
+   var ul=document.getElementById('queue-list'); if(!ul) return;
+   if(qDragging || Date.now()<qSuppressUntil){ markQLive(); return; }
+   var items=list.filter(function(t){var s=''+t.state;
+     return s.indexOf('running')===0 || s==='queued';});
+   items.sort(function(a,b){
+     var ar=(''+a.state).indexOf('running')===0?0:1, br=(''+b.state).indexOf('running')===0?0:1;
+     return ar-br || (a.queue_position-b.queue_position);});
+   var html=items.map(function(t){
+     if((''+t.state).indexOf('running')===0)
+       return '<li class="qrow running" data-tid="'+t.id+'"><span class="qgrip" style="visibility:hidden">⠿</span>'
+         +'<a href="/task/'+t.id+'">'+esc(t.title)+'</a>'
+         +'<span class="st st-running" style="margin-left:auto">● running</span></li>';
+     return '<li class="qrow queued" draggable="true" data-tid="'+t.id+'"><span class="qgrip" title="Drag to reorder">⠿</span>'
+       +'<a href="/task/'+t.id+'">'+esc(t.title)+'</a>'
+       +'<span class="muted qpos" style="margin-left:auto">#'+t.queue_position+'</span></li>';
+   }).join('');
+   ul.innerHTML = html || '<li class="muted" style="border:0">Nothing running or queued.</li>';
+   queueAttach(); markQLive();
+ }
+ // ---- Tasks table: ordering + pagination ----
+ var tasksAll=[], tasksPage=1, tasksPageSize=10;
+ try{var _ps=localStorage.getItem('artexnx_tasks_pagesize');
+   if(_ps) tasksPageSize=(_ps==='All'?'All':parseInt(_ps,10));}catch(e){}
+ function sortTasks(list){
+   return list.slice().sort(function(a,b){
+     var ra=taskRank(a), rb=taskRank(b);
+     if(ra!==rb) return ra-rb;
+     if(ra===1) return a.queue_position-b.queue_position;      // queued: by position
+     if(ra===2) return (b.updated_at||0)-(a.updated_at||0);    // done/etc: most recent first
+     return 0;                                                 // running
+   });
+ }
+ function taskRowHTML(t){
+   return '<tr><td><a href="/task/'+t.id+'">'+esc(t.title)+'</a></td><td>'+stBadge(t.state)
+     +(t.queue_position>0?' <span class="muted">#'+t.queue_position+'</span>':'')
+     +'</td><td class="muted">'+esc(t.goal)+'</td></tr>';
+ }
+ function renderTasksPaged(list){
+   tasksAll=sortTasks(list);
+   var total=tasksAll.length;
+   var size=(tasksPageSize==='All')?total:tasksPageSize;
+   var pages=(size<=0)?1:Math.max(1, Math.ceil(total/size));
+   if(tasksPage>pages) tasksPage=pages;
+   if(tasksPage<1) tasksPage=1;
+   var slice=(tasksPageSize==='All')?tasksAll:tasksAll.slice((tasksPage-1)*size, tasksPage*size);
+   var rows=slice.map(taskRowHTML).join('');
+   setHTML('tasks-body','<tr><th>Title</th><th>Status</th><th>Goal</th></tr>'
+     +(rows||'<tr><td colspan=3 class="muted">No tasks.</td></tr>'));
+   renderPager(pages, total);
+   markLive();
+ }
+ function renderPager(pages, total){
+   var el=document.getElementById('tasks-pagination'); if(!el) return;
+   if(total===0){ el.innerHTML=''; return; }
+   var h='<button '+(tasksPage<=1?'disabled':'')+' onclick="gotoTasksPage('+(tasksPage-1)+')">‹ Prev</button>';
+   // windowed page numbers (max ~9 buttons)
+   var win=4, from=Math.max(1,tasksPage-win), to=Math.min(pages,tasksPage+win);
+   if(from>1){ h+='<button onclick="gotoTasksPage(1)">1</button>'; if(from>2) h+='<span class="muted">…</span>'; }
+   for(var p=from;p<=to;p++) h+='<button class="'+(p===tasksPage?'cur':'')+'" onclick="gotoTasksPage('+p+')">'+p+'</button>';
+   if(to<pages){ if(to<pages-1) h+='<span class="muted">…</span>'; h+='<button onclick="gotoTasksPage('+pages+')">'+pages+'</button>'; }
+   h+='<button '+(tasksPage>=pages?'disabled':'')+' onclick="gotoTasksPage('+(tasksPage+1)+')">Next ›</button>';
+   h+='<span class="pinfo">'+total+' task'+(total===1?'':'s')+' · page '+tasksPage+' of '+pages+'</span>';
+   el.innerHTML=h;
+ }
+ function gotoTasksPage(p){ tasksPage=p; renderTasksPaged(tasksAll); }
+ function setTasksPageSize(v){ tasksPageSize=(v==='All')?'All':parseInt(v,10); tasksPage=1;
+   try{localStorage.setItem('artexnx_tasks_pagesize', v);}catch(e){}
+   renderTasksPaged(tasksAll); }
+ function syncPageSizeSelect(){ var sel=document.getElementById('tasks-pagesize');
+   if(sel) sel.value=(tasksPageSize==='All')?'All':String(tasksPageSize); }
+ // ---- Playbooks candidates: list, pagination, checkboxes, AJAX mass actions ----
+ var candAll=[], candPage=1, candPageSize=10, candSel={};
+ try{var _cps=localStorage.getItem('artexnx_cand_pagesize');
+   if(_cps) candPageSize=(_cps==='All'?'All':parseInt(_cps,10));}catch(e){}
+ function nfmt(n){try{return (n||0).toLocaleString();}catch(e){return ''+(n||0);}}
+ function candKey(c){return c.signature+'\u0001'+c.tool+'\u0001'+c.args_sig;}
+ function markCandLive(){var el=document.getElementById('cand-live');
+   if(el) el.innerHTML='<span class="dot">●</span> live';}
+ function loadCandidates(){
+   if(!document.getElementById('cand-body')) return;
+   fetch('/api/playbooks/candidates',{headers:{'Accept':'application/json'}})
+     .then(function(r){return r.json();})
+     .then(function(d){candAll=d.candidates||[]; renderCandidates();}).catch(function(){});
+ }
+ function candCurrentSlice(){
+   var total=candAll.length;
+   var size=(candPageSize==='All')?Math.max(total,1):candPageSize;
+   var pages=Math.max(1,Math.ceil(total/size));
+   if(candPage>pages) candPage=pages; if(candPage<1) candPage=1;
+   var slice=(candPageSize==='All')?candAll:candAll.slice((candPage-1)*size,candPage*size);
+   return {slice:slice,pages:pages,total:total};
+ }
+ function renderCandidates(){
+   var body=document.getElementById('cand-body'); if(!body) return;
+   var r=candCurrentSlice();
+   if(r.total===0){
+     body.innerHTML='<tr><td colspan=8 class="muted">No candidates yet. Run tasks in '
+       +'suggest, assist or auto mode and recurring LLM decisions that no rule covers '
+       +'will appear here.</td></tr>';
+   } else {
+     body.innerHTML=r.slice.map(function(c,i){
+       return '<tr data-idx="'+i+'">'
+         +'<td><input type="checkbox" class="cand-cb" style="width:auto"></td>'
+         +'<td><code>'+esc(c.signature)+'</code> → <b>'+esc(c.tool)+'</b>'
+           +'<br><span class="muted" style="font-size:11px">'+esc(c.args_sig)+'</span></td>'
+         +'<td>'+c.times_seen+'</td><td>'+c.distinct_targets+'</td>'
+         +'<td>'+nfmt(c.avg_tokens)+'</td><td>'+nfmt(c.total_tokens)+'</td>'
+         +'<td>'+c.yield_count+'× <span class="muted" style="font-size:11px">'+c.scope_blocks+' blocked</span></td>'
+         +'<td><button class="btn sm cand-promote">promote</button> '
+           +'<button class="btn sm ghost cand-dismiss">dismiss</button></td></tr>';
+     }).join('');
+     [].forEach.call(body.querySelectorAll('tr[data-idx]'), function(tr){
+       var c=r.slice[parseInt(tr.getAttribute('data-idx'),10)];
+       var cb=tr.querySelector('.cand-cb');
+       if(cb){ cb.checked=!!candSel[candKey(c)];
+         cb.addEventListener('change',function(){
+           if(cb.checked) candSel[candKey(c)]=true; else delete candSel[candKey(c)];
+           updateCandSelUI();});}
+       var pb=tr.querySelector('.cand-promote');
+       if(pb) pb.addEventListener('click',function(){candAction('promote',[c]);});
+       var db2=tr.querySelector('.cand-dismiss');
+       if(db2) db2.addEventListener('click',function(){candAction('dismiss',[c]);});
+     });
+   }
+   renderCandPager(r.pages,r.total);
+   updateCandSelUI();
+   markCandLive();
+ }
+ function renderCandPager(pages,total){
+   var el=document.getElementById('cand-pager'); if(!el) return;
+   if(total===0){el.innerHTML='';return;}
+   var h='<button '+(candPage<=1?'disabled':'')+' onclick="gotoCandPage('+(candPage-1)+')">‹ Prev</button>';
+   var win=4, from=Math.max(1,candPage-win), to=Math.min(pages,candPage+win);
+   if(from>1){h+='<button onclick="gotoCandPage(1)">1</button>'; if(from>2) h+='<span class="muted">…</span>';}
+   for(var p=from;p<=to;p++) h+='<button class="'+(p===candPage?'cur':'')+'" onclick="gotoCandPage('+p+')">'+p+'</button>';
+   if(to<pages){ if(to<pages-1) h+='<span class="muted">…</span>'; h+='<button onclick="gotoCandPage('+pages+')">'+pages+'</button>';}
+   h+='<button '+(candPage>=pages?'disabled':'')+' onclick="gotoCandPage('+(candPage+1)+')">Next ›</button>';
+   h+='<span class="pinfo">'+total+' candidate'+(total===1?'':'s')+' · page '+candPage+' of '+pages+'</span>';
+   el.innerHTML=h;
+ }
+ function gotoCandPage(p){candPage=p; renderCandidates();}
+ function setCandPageSize(v){candPageSize=(v==='All')?'All':parseInt(v,10); candPage=1;
+   try{localStorage.setItem('artexnx_cand_pagesize',v);}catch(e){} renderCandidates();}
+ function syncCandPageSizeSelect(){var sel=document.getElementById('cand-pagesize');
+   if(sel) sel.value=(candPageSize==='All')?'All':String(candPageSize);}
+ function candSelectAllPage(on){
+   var r=candCurrentSlice();
+   r.slice.forEach(function(c){ if(on) candSel[candKey(c)]=true; else delete candSel[candKey(c)]; });
+   renderCandidates();
+ }
+ function updateCandSelUI(){
+   var n=Object.keys(candSel).length;
+   var pb=document.getElementById('cand-promote-sel'), db2=document.getElementById('cand-dismiss-sel');
+   if(pb) pb.disabled=(n===0); if(db2) db2.disabled=(n===0);
+   var info=document.getElementById('cand-selinfo'); if(info) info.textContent=n?(n+' selected'):'';
+   var r=candCurrentSlice(), sa=document.getElementById('cand-selall');
+   if(sa) sa.checked=(r.slice.length>0 && r.slice.every(function(c){return candSel[candKey(c)];}));
+ }
+ function candAction(action, items){
+   if(!items||!items.length) return;
+   fetch('/api/playbooks/candidates/action',{method:'POST',
+     headers:{'Content-Type':'application/json'},
+     body:JSON.stringify({action:action, items:items.map(function(c){
+       return {signature:c.signature, tool:c.tool, args_sig:c.args_sig};})})})
+     .then(function(r){return r.json();})
+     .then(function(){ items.forEach(function(c){delete candSel[candKey(c)];}); loadCandidates(); })
+     .catch(function(){});
+ }
+ function candActionSelected(action){
+   var keys={}; Object.keys(candSel).forEach(function(k){keys[k]=true;});
+   candAction(action, candAll.filter(function(c){return keys[candKey(c)];}));
+ }
+ function renderFindings(list){
+   var rows=list.map(function(f){
+     return '<tr><td>'+pill(f.severity,'sev-'+f.severity)+'</td><td>'+esc(f.title)+'</td><td>'
+       +pill(f.status)+'</td><td class="muted">'+esc(f.evidence)+'</td></tr>';}).join('');
+   setHTML('findings-body','<tr><th>Sev</th><th>Title</th><th>Status</th><th>Evidence</th></tr>'
+     +(rows||'<tr><td colspan=4 class="muted">none</td></tr>'));
+   markLive();
+ }
+ function renderLogs(d){
+   var pre=document.getElementById('log-view');
+   if(pre){
+     var atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 30;
+     pre.textContent = d.tail || '(log is empty)';
+     if(atBottom) pre.scrollTop = pre.scrollHeight;  // follow the tail
+   }
+   markLive();
+ }
+ function pollOnce(){
+   if(!POLL) return;
+   var url = POLL.type==='task' ? '/api/task/'+POLL.id
+           : POLL.type==='findings' ? '/api/findings'
+           : POLL.type==='logs' ? '/api/logs' : '/api/tasks';
+   fetch(url,{headers:{'Accept':'application/json'}}).then(function(r){
+     if(!r.ok) throw 0; return r.json();
+   }).then(function(d){
+     if(POLL.type==='task') renderTask(d);
+     else if(POLL.type==='findings') renderFindings(d);
+     else if(POLL.type==='logs') renderLogs(d);
+     else if(POLL.type==='tasks'){ renderTasksPaged(d); renderQueue(d); }
+     else if(POLL.type==='target') renderTaskRows(d,'target-tasks-body',POLL.id);
+   }).catch(function(){});
+ }
+ syncPageSizeSelect();   // reflect the saved page size in the selector
+ syncCandPageSizeSelect(); loadCandidates();   // Playbooks page: load suggestions (no-op elsewhere)
+ queueAttach();   // wire drag handlers on the server-rendered queue before first poll
+ if(POLL){ pollOnce(); setInterval(pollOnce, 3000); }
+</script>
+</body></html>
+"""
+
+
+def _active_tab() -> str:
+    p = request.path
+    if p.startswith("/tasks") or p.startswith("/task/") or p == "/task/create":
+        return "tasks"
+    if p.startswith("/findings") or p.startswith("/finding/"):
+        return "findings"
+    if p.startswith("/reports"):
+        return "reports"
+    if p.startswith("/playbooks"):
+        return "playbooks"
+    if p.startswith("/logs") or p.startswith("/api/logs"):
+        return "logs"
+    if p.startswith("/help"):
+        return "help"
+    if p.startswith("/settings"):
+        return "settings"
+    if p == "/" or p.startswith("/target"):
+        return "targets"
+    return ""
+
+
+def page(body, poll=None):
+    """poll: None, or a dict like {"type":"task","id":tid} / {"type":"tasks"} /
+    {"type":"findings"} / {"type":"target","id":company_id}."""
+    import json as _json
+    return render_template_string(
+        BASE, body=body, agent=CFG["agent_url"], version=get_version(),
+        active=_active_tab(),
+        structural_css=STRUCTURAL_CSS,
+        default_theme=(DEFAULT_THEME if DEFAULT_THEME in list_themes() else
+                       (list_themes()[0] if list_themes() else "dark")),
+        themes_json=_json.dumps(list_themes()),
+        poll_json=_json.dumps(poll))
+
+
+@app.route("/themes/<name>.css")
+def theme_css(name):
+    # name is validated against the listed themes, so no path traversal.
+    if name not in list_themes():
+        return Response("/* unknown theme */", status=404, mimetype="text/css")
+    with open(os.path.join(THEME_DIR, name + ".css")) as f:
+        return Response(f.read(), mimetype="text/css",
+                        headers={"Cache-Control": "no-cache"})
+
+
+@app.route("/")
+def index():
+    db = g()
+    companies = db.list_companies()
+    rows = "".join(
+        f"<tr><td><a href='{url_for('target', cid=c['id'])}'>{_html_escape(c['name'])}</a></td>"
+        f"<td class='muted'>{c['id'][:8]}</td>"
+        f"<td><a class='btn sm ghost' href='{url_for('export_target', cid=c['id'])}'"
+        f" title='Download a full plaintext export of this target'>export</a>"
+        f" <form method='post' action='{url_for('delete_target', cid=c['id'])}' "
+        f"style='display:inline' onsubmit=\"return confirm('Delete target &quot;{_html_escape(c['name'])}&quot; and ALL its data? This cannot be undone.');\">"
+        f"<button class='btn sm ghost' title='Delete this target and all its data'>delete</button>"
+        f"</form></td></tr>" for c in companies) or \
+        "<tr><td colspan=3 class='muted'>No targets yet.</td></tr>"
+    body = f"""
+    <div class="card"><h2>Targets / Engagements</h2>
+      <table><tr><th>Name</th><th>ID</th><th></th></tr>{rows}</table>
+      <div class="muted" style="margin-top:6px">Each target's data, scans, scan
+        logs, evidence and reports are stored in its own segregated folder.
+        <b>Export</b> downloads a complete plaintext bundle; <b>delete</b> removes
+        the target and all of its data.</div>
+    </div>
+    <div class="card"><h2>New target</h2>
+      <form method="post" action="{url_for('create_target')}" class="inline">
+        <div style="flex:1"><label>Name</label><input name="name" required placeholder="Acme Corp"></div>
+        <button>Create</button>
+      </form>
+    </div>
+    <div class="card"><h2>Import target</h2>
+      <form method="post" action="{url_for('import_target')}" enctype="multipart/form-data" class="inline">
+        <div style="flex:1"><label>Export bundle (.tar.gz or data.json)</label>
+          <input type="file" name="bundle" accept=".gz,.tgz,.json" required></div>
+        <button class="btn ghost">Import</button>
+      </form>
+      <div class="muted" style="margin-top:6px">Imported as a new, separate target
+        (IDs are remapped; the original is never touched).</div>
+    </div>"""
+    return page(body)
+
+
+@app.route("/target/create", methods=["POST"])
+def create_target():
+    import storage
+    db = g()
+    cid = db.create_company(request.form["name"].strip())
+    storage.ensure(CFG, cid)
+    flash("Target created.")
+    return redirect(url_for("target", cid=cid))
+
+
+@app.route("/target/<cid>/export")
+def export_target(cid):
+    import storage
+    db = g()
+    if not db.get_company(cid):
+        flash("No such target."); return redirect(url_for("index"))
+    try:
+        data = db.export_target(cid)
+        path = storage.export_bundle(CFG, data, cid)
+        with open(path, "rb") as f:
+            blob = f.read()
+        name = f"{data['company'].get('name','target')}-{os.path.basename(path)}"
+        name = "".join(c if c.isalnum() or c in "-._" else "_" for c in name)
+        LOG.info("target exported — %s", logkit.kv(target=cid[:8], bytes=len(blob)))
+        return Response(blob, mimetype="application/gzip",
+                        headers={"Content-Disposition": f"attachment; filename={name}"})
+    except Exception as e:  # noqa: BLE001
+        LOG.error("target export failed — %s", logkit.kv(target=cid[:8], error=str(e)),
+                  exc_info=True)
+        flash(f"Export failed: {e}")
+        return redirect(url_for("target", cid=cid))
+
+
+@app.route("/target/import", methods=["POST"])
+def import_target():
+    import storage
+    f = request.files.get("bundle")
+    if not f or not f.filename:
+        flash("No file selected."); return redirect(url_for("index"))
+    try:
+        data, extracted, task_folders = storage.read_bundle(f.read())
+        uploads_src = data.pop("_uploads_dir", "")
+        db = g()
+        new_cid, idmap = db.import_target(data)
+        # copy per-task scans/evidence/reports into the new target's task folders
+        old_to_new_task = {old: idmap.get(old) for old in task_folders}
+        storage.install_task_files(CFG, new_cid, old_to_new_task, task_folders)
+        logo = storage.install_uploads(CFG, new_cid, uploads_src)
+        if logo:
+            import branding
+            mime = branding.MIME.get(os.path.splitext(logo)[1].lower(), "")
+            db.set_company_details(new_cid, logo_path=logo, logo_mime=mime)
+        import shutil as _sh
+        _sh.rmtree(extracted, ignore_errors=True)
+        flash("Target imported (data, scans, evidence and reports).")
+        return redirect(url_for("target", cid=new_cid))
+    except Exception as e:  # noqa: BLE001
+        LOG.error("target import failed — %s", logkit.kv(error=str(e)), exc_info=True)
+        flash(f"Import failed: {e}")
+        return redirect(url_for("index"))
+
+
+@app.route("/target/<cid>/delete", methods=["POST"])
+def delete_target(cid):
+    import storage
+    db = g()
+    comp = db.get_company(cid)
+    if not comp:
+        flash("No such target."); return redirect(url_for("index"))
+    # Confirmation is handled by the browser's confirm() dialog on the delete button.
+    db.delete_company(cid)
+    storage.remove(CFG, cid)
+    LOG.warning("target deleted — %s", logkit.kv(target=cid[:8], name=comp["name"]))
+    flash(f"Target '{comp['name']}' and all its data were deleted.")
+    return redirect(url_for("index"))
+
+
+@app.route("/target/<cid>")
+def target(cid):
+    db = g()
+    company = next((c for c in db.list_companies() if c["id"] == cid), None)
+    if not company:
+        flash("No such target."); return redirect(url_for("index"))
+    scope = db.list_scope(cid)
+    assets = db.list_assets(cid)
+    tasks = db.list_tasks(cid)
+
+    import scope as _scope
+    scope_rows = "".join(
+        f"<tr><td><span class='pill'>{s['kind']}</span></td>"
+        f"<td>{_html_escape(s['value'])} "
+        f"<span class='muted' style='font-size:11px'>({_scope.classify(s['value'])})</span></td>"
+        f"<td><form method='post' action='{url_for('del_scope', sid=s['id'], cid=cid)}'>"
+        f"<button class='btn sm ghost'>x</button></form></td></tr>" for s in scope) or \
+        "<tr><td colspan=3 class='muted'>No scope rules — nothing will be explored until you add an include.</td></tr>"
+
+    asset_rows = "".join(
+        f"<tr><td class='muted'>{a['kind']}</td><td>{a['value']}</td>"
+        f"<td><form method='post' action='{url_for('exclude_asset', cid=cid)}'>"
+        f"<input type='hidden' name='value' value=\"{_html_escape(a['value'])}\">"
+        f"<button class='btn sm ghost' title='Add this asset's host to the scope "
+        f"exclusions'>exclude</button></form></td></tr>" for a in assets) or \
+        "<tr><td colspan=3 class='muted'>No seed assets.</td></tr>"
+
+    task_rows = "".join(
+        f"<tr><td><a href='{url_for('task_view', tid=t['id'])}'>{_html_escape(t['title'])}</a></td>"
+        f"<td>{status_badge(_task_state(t))}</td>"
+        f"<td class='muted'>{_html_escape(t['goal'][:60])}</td></tr>" for t in tasks) or \
+        "<tr><td colspan=3 class='muted'>No tasks.</td></tr>"
+
+    comp = db.get_company(cid)
+    contacts = db.list_contacts(cid)
+    logo_uri = branding.data_uri(comp.get("logo_path", ""), comp.get("logo_mime", ""))
+    logo_html = (f"<img src='{url_for('company_logo', cid=cid)}' alt='logo' "
+                 f"style='max-height:48px;max-width:160px;border-radius:6px'>"
+                 if logo_uri else "<span class='muted'>no logo</span>")
+
+    contact_cards = ""
+    for ct in contacts:
+        method_rows = "".join(
+            f"<tr><td class='muted'>{_html_escape(m['kind'])}</td>"
+            f"<td>{_html_escape(m['value'])}</td>"
+            f"<td>{'<span class=pill>preferred</span>' if m['preferred'] else ''}</td>"
+            f"<td>"
+            + ("" if m['preferred'] else
+               f"<form method='post' action='{url_for('method_preferred', mid=m['id'], cid=cid)}' style='display:inline'>"
+               f"<button class='btn sm ghost' title='Make preferred'>★</button></form> ")
+            + f"<form method='post' action='{url_for('method_del', mid=m['id'], cid=cid)}' style='display:inline'>"
+              f"<button class='btn sm ghost'>x</button></form></td></tr>"
+            for m in ct["methods"]) or "<tr><td colspan=4 class='muted'>no contact methods yet</td></tr>"
+        primary_badge = " <span class='pill'>primary</span>" if ct["is_primary"] else ""
+        contact_cards += f"""
+      <div class="card" style="background:var(--input-bg)">
+        <div class="inline" style="justify-content:space-between">
+          <div><b>{_html_escape(ct['name'])}</b>{primary_badge}
+            {f"<span class='muted'> — {_html_escape(ct['role'])}</span>" if ct['role'] else ""}</div>
+          <form method="post" action="{url_for('contact_del', contact_id=ct['id'], cid=cid)}">
+            <button class="btn sm ghost">remove contact</button></form>
+        </div>
+        <form method="post" action="{url_for('contact_edit', contact_id=ct['id'], cid=cid)}"
+              class="inline" style="margin-top:8px">
+          <div><label>Name</label><input name="name" value="{_html_escape(ct['name'])}"></div>
+          <div><label>Role</label><input name="role" value="{_html_escape(ct['role'])}"></div>
+          <div style="max-width:120px"><label>Primary</label>
+            <select name="is_primary"><option value="0"{'' if ct['is_primary'] else ' selected'}>no</option>
+              <option value="1"{' selected' if ct['is_primary'] else ''}>yes</option></select></div>
+          <button class="btn ghost sm">Save</button>
+        </form>
+        <table style="margin-top:8px"><tr><th>Method</th><th>Value</th><th></th><th></th></tr>
+          {method_rows}</table>
+        <form method="post" action="{url_for('method_add', contact_id=ct['id'], cid=cid)}"
+              class="inline" style="margin-top:6px">
+          <div style="max-width:140px"><label>Method</label>
+            <select name="kind"><option>email</option><option>phone</option>
+              <option>slack</option><option>signal</option><option>teams</option>
+              <option>other</option></select></div>
+          <div><label>Value</label><input name="value" required placeholder="jane@client.test"></div>
+          <div style="max-width:120px"><label>Preferred</label>
+            <select name="preferred"><option value="0">no</option><option value="1">yes</option></select></div>
+          <button class="btn sm">Add method</button>
+        </form>
+      </div>"""
+
+    eff_auto = uisettings.resolve_automation(
+        uisettings.load_settings(CFG), db.get_playbook_overrides(cid))
+    has_override = bool(db.get_playbook_overrides(cid))
+    all_packs = playbooks.list_pack_names(CFG)
+    inherit_note = ("<span class='pill'>overriding global</span>" if has_override
+                    else "<span class='muted'>inheriting global defaults</span>")
+    automation_card = f"""
+    <div class="card"><h2>Automation / Playbooks
+      <span class="hint" title="{TIP['pb_automation']}">?</span> {inherit_note}</h2>
+      <div class="muted">Controls how much the deterministic playbook engine drives
+        this engagement's runs. Inherits the <a href="{url_for('playbooks_page')}">global
+        defaults</a> unless you save an override here.</div>
+      <form method="post" action="{url_for('target_automation', cid=cid)}" style="margin-top:8px">
+        {_automation_fields(eff_auto, all_packs)}
+        <div style="margin-top:12px"><button name="action" value="save">Save override</button>
+          <button class="btn ghost sm" name="action" value="reset" style="margin-left:8px"
+            onclick="return confirm('Clear this target\\'s override and inherit global defaults?')"
+            >Reset to global</button></div>
+      </form>
+    </div>"""
+
+    body = f"""
+    <div class="card inline" style="justify-content:space-between">
+      <h2 style="margin:0">{company['name']}</h2>
+      <form method="post" action="{url_for('rename_target', cid=cid)}" class="inline">
+        <div><label>Rename</label><input name="name" value="{company['name']}"></div>
+        <button class="btn ghost sm">Save</button>
+      </form>
+    </div>
+
+    <div class="card"><h2>Client details</h2>
+      <div class="inline" style="gap:20px;align-items:center;margin-bottom:10px">
+        <div>{logo_html}</div>
+        <form method="post" action="{url_for('upload_logo', cid=cid)}"
+              enctype="multipart/form-data" class="inline">
+          <div><label>Client logo (PNG/JPG/SVG, ≤2 MB)</label>
+            <input type="file" name="logo" accept="image/*" required></div>
+          <button class="btn ghost sm">Upload</button>
+        </form>
+      </div>
+      <form method="post" action="{url_for('set_client', cid=cid)}" class="inline">
+        <div><label>Client name (appears on reports)</label>
+          <input name="client_name" value="{_html_escape(comp.get('client_name',''))}"
+            placeholder="Acme Corporation"></div>
+        <button class="btn ghost sm">Save</button>
+      </form>
+    </div>
+
+    <div class="card"><h2>Contacts</h2>
+      {contact_cards or "<div class='muted'>No contacts yet.</div>"}
+      <form method="post" action="{url_for('contact_add', cid=cid)}" class="inline" style="margin-top:10px">
+        <div><label>Name</label><input name="name" required placeholder="Jane Doe"></div>
+        <div><label>Role</label><input name="role" placeholder="Security Lead"></div>
+        <div style="max-width:120px"><label>Primary</label>
+          <select name="is_primary"><option value="0">no</option><option value="1">yes</option></select></div>
+        <button>Add contact</button>
+      </form>
+    </div>
+
+    <div class="card"><h2>Scope <span class="hint" title="{TIP['scope']}">?</span></h2>
+      <table><tr><th>Kind</th><th>Value</th><th></th></tr>{scope_rows}</table>
+      <form method="post" action="{url_for('add_scope', cid=cid)}" class="inline" style="margin-top:10px">
+        <div style="max-width:140px"><label>Kind</label>
+          <select name="kind"><option value="include">include</option><option value="exclude">exclude</option></select></div>
+        <div><label>Value (domain / *.wildcard / CIDR)</label><input name="value" required placeholder="*.acme.test"></div>
+        <button>Add</button>
+      </form>
+      <form method="post" action="{url_for('import_scope', cid=cid)}" enctype="multipart/form-data"
+            class="inline" style="margin-top:10px;border-top:1px solid var(--line);padding-top:10px">
+        <div style="max-width:160px"><label>Import a list <span class="hint" title="{TIP['scope_import']}">?</span></label>
+          <input type="file" name="file" accept=".txt,.csv,.list,text/plain" required></div>
+        <div style="max-width:160px"><label>Default kind</label>
+          <select name="kind"><option value="include">include</option><option value="exclude">exclude</option></select></div>
+        <button class="btn ghost">Import list</button>
+      </form>
+      <div class="muted" style="margin-top:4px;font-size:12px">One entry per line (or
+        comma/space separated). Blank lines and <code>#</code> comments are ignored.
+        A line or token may start with <code>+</code>/<code>include</code> or
+        <code>-</code>/<code>exclude</code> to override the default kind.</div>
+    </div>
+
+    <div class="card"><h2>Seed assets <span class="hint" title="{TIP['assets']}">?</span></h2>
+      <table><tr><th>Kind</th><th>Value</th><th></th></tr>{asset_rows}</table>
+      <form method="post" action="{url_for('add_asset', cid=cid)}" class="inline" style="margin-top:10px">
+        <div style="max-width:160px"><label>Kind</label>
+          <select name="kind">
+            <option>root_domain</option><option>subdomain</option><option>ip</option>
+            <option>service</option><option>app</option><option>endpoint</option></select></div>
+        <div><label>Value</label><input name="value" required placeholder="acme.test"></div>
+        <button>Add</button>
+      </form>
+    </div>
+
+    <div class="card"><h2>Tasks
+      <span class="hint" title="{TIP['status']}">?</span>
+      <span id="live-dot" class="live" style="margin-left:10px"></span></h2>
+      <table id="target-tasks-body"><tr><th>Title</th><th>Status</th><th>Goal</th></tr>{task_rows}</table>
+      <form method="post" action="{url_for('add_task', cid=cid)}" style="margin-top:10px">
+        <div class="row">
+          <div><label>Title</label><input name="title" required placeholder="External recon"></div>
+          <div style="max-width:140px"><label>Budget turns
+            <span class="hint" title="{TIP['budget_turns']}">?</span></label>
+            <input name="budget_turns" value="40"></div>
+        </div>
+        <label>Goal <span class="hint" title="{TIP['goal']}">?</span></label>
+        <input name="goal" required placeholder="Find and prove one web vulnerability on acme.test">
+        <div style="margin-top:10px"><button>Create task</button></div>
+        <div class="muted" style="margin-top:6px">You can create and start tasks any
+          time — if a run is already in progress, new ones are queued.</div>
+      </form>
+    </div>
+    {automation_card}
+    <p><a href="{url_for('index')}">&larr; all targets</a></p>
+    """
+    return page(body, poll={"type": "target", "id": cid})
+
+
+@app.route("/target/<cid>/automation", methods=["POST"])
+def target_automation(cid):
+    db = g()
+    if not db.get_company(cid):
+        flash("No such target."); return redirect(url_for("index"))
+    if request.form.get("action") == "reset":
+        db.set_playbook_overrides(cid, {})
+        flash("Automation reset to global defaults.")
+    else:
+        overrides = _parse_automation_form(request.form, playbooks.list_pack_names(CFG))
+        db.set_playbook_overrides(cid, overrides)
+        flash("Automation override saved for this target.")
+    return redirect(url_for("target", cid=cid))
+
+
+@app.route("/target/<cid>/rename", methods=["POST"])
+def rename_target(cid):
+    db = g()
+    with db.tx() as c:
+        c.execute("UPDATE companies SET name=? WHERE id=?",
+                  (request.form["name"].strip(), cid))
+    flash("Renamed.")
+    return redirect(url_for("target", cid=cid))
+
+
+@app.route("/target/<cid>/scope/add", methods=["POST"])
+def add_scope(cid):
+    g().add_scope(cid, request.form["kind"], request.form["value"])
+    return redirect(url_for("target", cid=cid))
+
+
+def _parse_scope_list(text: str, default_kind: str):
+    """Parse an uploaded scope list into [(kind, value), ...].
+
+    One entry per line, or comma/space separated. Blank lines and '#' comments
+    are ignored. A line or token may start with + / include (→ include) or
+    - / exclude (→ exclude) to override the default kind."""
+    import re as _re
+    out = []
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        line_kind = default_kind
+        low = line.lower()
+        if low.startswith("include ") or low.startswith("include\t"):
+            line_kind, line = "include", line.split(None, 1)[1]
+        elif low.startswith("exclude ") or low.startswith("exclude\t"):
+            line_kind, line = "exclude", line.split(None, 1)[1]
+        for tok in _re.split(r"[\s,]+", line):
+            tok = tok.strip()
+            if not tok:
+                continue
+            kind = line_kind
+            if tok[0] == "+":
+                kind, tok = "include", tok[1:]
+            elif tok[0] == "-":
+                kind, tok = "exclude", tok[1:]
+            tok = tok.strip()
+            if tok:
+                out.append((kind, tok))
+    return out
+
+
+@app.route("/target/<cid>/scope/import", methods=["POST"])
+def import_scope(cid):
+    db = g()
+    if not db.get_company(cid):
+        flash("No such target."); return redirect(url_for("index"))
+    f = request.files.get("file")
+    if not f or not f.filename:
+        flash("No file selected."); return redirect(url_for("target", cid=cid))
+    default_kind = "exclude" if request.form.get("kind") == "exclude" else "include"
+    try:
+        text = f.read(2_000_000).decode("utf-8", errors="replace")   # cap ~2 MB
+    except Exception:  # noqa: BLE001
+        flash("Could not read the file."); return redirect(url_for("target", cid=cid))
+    entries = _parse_scope_list(text, default_kind)
+    if not entries:
+        flash("No scope entries found in the file.")
+        return redirect(url_for("target", cid=cid))
+    existing = {(r["kind"], r["value"]) for r in db.list_scope(cid)}
+    added = skipped = 0
+    for kind, value in entries[:5000]:        # sane upper bound
+        if (kind, value) in existing:
+            skipped += 1
+            continue
+        db.add_scope(cid, kind, value)
+        existing.add((kind, value))
+        added += 1
+    msg = f"Imported {added} scope rule{'s' if added != 1 else ''}"
+    if skipped:
+        msg += f" ({skipped} duplicate{'s' if skipped != 1 else ''} skipped)"
+    if len(entries) > 5000:
+        msg += f"; stopped at 5000 of {len(entries)} entries"
+    flash(msg + ".")
+    return redirect(url_for("target", cid=cid))
+
+
+@app.route("/scope/<sid>/del/<cid>", methods=["POST"])
+def del_scope(sid, cid):
+    g().delete_scope(sid)
+    return redirect(url_for("target", cid=cid))
+
+
+@app.route("/target/<cid>/asset/add", methods=["POST"])
+def add_asset(cid):
+    g().upsert_asset(cid, request.form["kind"], request.form["value"])
+    return redirect(url_for("target", cid=cid))
+
+
+@app.route("/target/<cid>/asset/exclude", methods=["POST"])
+def exclude_asset(cid):
+    import scope as _scope
+    raw = (request.form.get("value") or "").strip()
+    # Store the asset value EXACTLY. A URL asset becomes a URL exclusion (only
+    # that URL/sub-path is blocked); a host/ip/cidr becomes a host-level one.
+    if raw:
+        g().add_scope(cid, "exclude", raw)
+        flash(f"Excluded '{raw}' ({_scope.classify(raw)}-level) from scope.")
+    return redirect(url_for("target", cid=cid))
+
+
+@app.route("/target/<cid>/client", methods=["POST"])
+def set_client(cid):
+    g().set_company_details(cid, client_name=(request.form.get("client_name") or "").strip())
+    flash("Client details saved.")
+    return redirect(url_for("target", cid=cid))
+
+
+@app.route("/target/<cid>/logo", methods=["POST"])
+def upload_logo(cid):
+    f = request.files.get("logo")
+    if not f or not f.filename:
+        flash("No file selected."); return redirect(url_for("target", cid=cid))
+    try:
+        import storage
+        path, mime = branding.save_image_to(storage.target_uploads(CFG, cid),
+                                             "logo", f.filename, f.read())
+        g().set_company_details(cid, logo_path=path, logo_mime=mime)
+        flash("Logo uploaded.")
+    except ValueError as e:
+        flash(f"Logo rejected: {e}")
+    return redirect(url_for("target", cid=cid))
+
+
+@app.route("/target/<cid>/logo.img")
+def company_logo(cid):
+    comp = g().get_company(cid)
+    if not comp or not comp.get("logo_path") or not os.path.exists(comp["logo_path"]):
+        return Response(status=404)
+    with open(comp["logo_path"], "rb") as fh:
+        return Response(fh.read(), mimetype=comp.get("logo_mime") or "image/png")
+
+
+@app.route("/target/<cid>/contact/add", methods=["POST"])
+def contact_add(cid):
+    name = (request.form.get("name") or "").strip()
+    if name:
+        g().add_contact(cid, name, (request.form.get("role") or "").strip(),
+                        request.form.get("is_primary") == "1")
+        flash("Contact added.")
+    return redirect(url_for("target", cid=cid))
+
+
+@app.route("/contact/<contact_id>/edit/<cid>", methods=["POST"])
+def contact_edit(contact_id, cid):
+    g().update_contact(contact_id, name=(request.form.get("name") or "").strip(),
+                       role=(request.form.get("role") or "").strip(),
+                       is_primary=request.form.get("is_primary") == "1")
+    flash("Contact updated.")
+    return redirect(url_for("target", cid=cid))
+
+
+@app.route("/contact/<contact_id>/del/<cid>", methods=["POST"])
+def contact_del(contact_id, cid):
+    g().delete_contact(contact_id)
+    flash("Contact removed.")
+    return redirect(url_for("target", cid=cid))
+
+
+@app.route("/contact/<contact_id>/method/add/<cid>", methods=["POST"])
+def method_add(contact_id, cid):
+    value = (request.form.get("value") or "").strip()
+    if value:
+        g().add_contact_method(contact_id, (request.form.get("kind") or "other").strip(),
+                               value, request.form.get("preferred") == "1")
+    return redirect(url_for("target", cid=cid))
+
+
+@app.route("/method/<mid>/preferred/<cid>", methods=["POST"])
+def method_preferred(mid, cid):
+    g().set_preferred_method(mid)
+    return redirect(url_for("target", cid=cid))
+
+
+@app.route("/method/<mid>/del/<cid>", methods=["POST"])
+def method_del(mid, cid):
+    g().delete_contact_method(mid)
+    return redirect(url_for("target", cid=cid))
+
+
+@app.route("/target/<cid>/task/add", methods=["POST"])
+def add_task(cid):
+    db = g()
+    try:
+        bt = int(request.form.get("budget_turns", "40"))
+    except ValueError:
+        bt = 40
+    tid = db.create_task(cid, request.form["title"].strip(),
+                         request.form["goal"].strip(), budget_turns=bt)
+    _start_or_queue_new(tid)
+    return redirect(url_for("task_view", tid=tid))
+
+
+def _queue_li(item: dict) -> str:
+    if item["state"] == "running":
+        return (f"<li class='qrow running' data-tid='{item['id']}'>"
+                f"<span class='qgrip' style='visibility:hidden'>⠿</span>"
+                f"<a href='{url_for('task_view', tid=item['id'])}'>{_html_escape(item['title'])}</a>"
+                f"<span class='st st-running' style='margin-left:auto'>● running</span></li>")
+    return (f"<li class='qrow queued' draggable='true' data-tid='{item['id']}'>"
+            f"<span class='qgrip' title='Drag to reorder'>⠿</span>"
+            f"<a href='{url_for('task_view', tid=item['id'])}'>{_html_escape(item['title'])}</a>"
+            f"<span class='muted qpos' style='margin-left:auto'>#{item['pos']}</span></li>")
+
+
+def _render_queue_card(db) -> str:
+    items = _queue_items(db)
+    inner = "".join(_queue_li(i) for i in items) or \
+        "<li class='muted' style='border:0'>Nothing running or queued.</li>"
+    return (f"<div class='card'><h2>Run queue "
+            f"<span class='hint' title=\"{TIP['queue']}\">?</span>"
+            f"<span id='q-live' class='live' style='margin-left:10px'></span></h2>"
+            f"<ul id='queue-list' class='queue'>{inner}</ul>"
+            f"<div class='muted' style='font-size:12px'>Runs are serialized — one at a "
+            f"time. Drag a queued task to move it forward or back in line.</div></div>")
+
+
+@app.route("/tasks")
+def tasks():
+    db = g()
+    rows = "".join(
+        f"<tr><td><a href='{url_for('task_view', tid=t['id'])}'>{_html_escape(t['title'])}</a></td>"
+        f"<td>{status_badge(_task_state(t))}</td>"
+        f"<td class='muted'>{_html_escape(t['goal'][:70])}</td></tr>"
+        for t in sorted(db.list_tasks(), key=_task_sort_key)) or \
+        "<tr><td colspan=3 class='muted'>No tasks.</td></tr>"
+
+    companies = db.list_companies()
+    if companies:
+        opts = "".join(f"<option value='{c['id']}'>{_html_escape(c['name'])}</option>"
+                       for c in companies)
+        new_form = f"""
+      <form method="post" action="{url_for('create_task')}" style="margin-top:12px">
+        <div class="row">
+          <div style="max-width:220px"><label>Target</label>
+            <select name="company_id">{opts}</select></div>
+          <div><label>Title</label><input name="title" required placeholder="External recon"></div>
+          <div style="max-width:140px"><label>Budget turns
+            <span class="hint" title="{TIP['budget_turns']}">?</span></label>
+            <input name="budget_turns" value="40"></div>
+        </div>
+        <label>Goal <span class="hint" title="{TIP['goal']}">?</span></label>
+        <input name="goal" required placeholder="Find and prove one web vulnerability">
+        <div style="margin-top:10px"><button>Create task</button></div>
+      </form>"""
+    else:
+        new_form = (f"<div class='muted' style='margin-top:10px'>Create a "
+                    f"<a href='{url_for('index')}'>target</a> first, then you can add tasks here.</div>")
+
+    size_opts = "".join(
+        f"<option value='{v}'{' selected' if v == '10' else ''}>{v}</option>"
+        for v in ("5", "10", "15", "20", "25", "50", "100", "All"))
+    return page(_render_queue_card(db)
+                + f"<div class='card'><h2>All tasks "
+                f"<span class='hint' title=\"{TIP['status']}\">?</span>"
+                f"<span id='live-dot' class='live' style='margin-left:10px'></span>"
+                f"<span style='float:right;font-size:12px;font-weight:400' class='muted'>"
+                f"Show <select id='tasks-pagesize' onchange='setTasksPageSize(this.value)' "
+                f"style='width:auto;padding:2px 6px;display:inline-block'>{size_opts}</select> per page</span></h2>"
+                f"<table id='tasks-body'><tr><th>Title</th><th>Status</th><th>Goal</th></tr>"
+                f"{rows}</table>"
+                f"<div id='tasks-pagination' class='pager'></div></div>"
+                f"<div class='card'><h2>New task</h2>{new_form}</div>",
+                poll={"type": "tasks"})
+
+
+@app.route("/task/create", methods=["POST"])
+def create_task():
+    db = g()
+    cid = request.form.get("company_id", "")
+    if not any(c["id"] == cid for c in db.list_companies()):
+        flash("Choose a valid target."); return redirect(url_for("tasks"))
+    try:
+        bt = int(request.form.get("budget_turns", "40"))
+    except ValueError:
+        bt = 40
+    tid = db.create_task(cid, (request.form.get("title") or "task").strip(),
+                         (request.form.get("goal") or "explore").strip(), budget_turns=bt)
+    _start_or_queue_new(tid)
+    return redirect(url_for("task_view", tid=tid))
+
+
+@app.route("/task/<tid>")
+def task_view(tid):
+    db = g()
+    t = db.get_task(tid)
+    if not t:
+        flash("No such task."); return redirect(url_for("tasks"))
+    state = RUN_STATE.get(tid, t["status"])
+    intents = db.list_intents(tid)
+    facts = db.list_facts(tid)
+    findings = db.list_findings(tid)
+
+    intent_rows = "".join(
+        f"<tr><td>{i['summary']}</td><td><span class='pill'>{i['status']}</span></td></tr>"
+        for i in intents) or "<tr><td colspan=2 class='muted'>none yet</td></tr>"
+    fact_rows = "".join(f"<li>{f['summary']}</li>" for f in facts[-30:]) or \
+        "<li class='muted'>none yet</li>"
+    find_rows = "".join(
+        f"<tr><td><span class='pill sev-{f['severity']}'>{f['severity']}</span></td>"
+        f"<td>{f['title']}</td><td><span class='pill'>{f['status']}</span></td>"
+        f"<td class='muted'>{(f['evidence'] or '')[:60]}</td></tr>" for f in findings) or \
+        "<tr><td colspan=4 class='muted'>none yet</td></tr>"
+
+    health = _task_health(t)
+    has_progress = (t["status"] in ("done", "failed", "interrupted", "wrapup")
+                    or bool(intents) or bool(facts))
+    if has_progress:
+        # Restart = continue where it left off (re-queues in-flight intents).
+        run_form = (f"<form method='post' action='{url_for('restart_task', tid=tid)}'>"
+                    f"<button title='Re-queues any in-flight intents and continues "
+                    f"from the current graph state'>Restart / continue</button></form>")
+    else:
+        run_form = (f"<form method='post' action='{url_for('run_task', tid=tid)}'>"
+                    f"<button>Run engine</button></form>")
+    if state == "running":
+        run_area = "<span class='pill'>running…</span>"
+    elif state == "queued":
+        run_area = f"<span class='pill'>queued (position {_queue_position(tid)})</span>"
+    else:
+        run_area = run_form
+
+    tmpl_opts = "".join(f"<option value='{t}'>{t}</option>" for t in reports.list_templates())
+    report_card = f"""
+    <div class="card"><h2>Report
+      <span class="hint" title="{TIP['report']}">?</span></h2>
+      <form method="get" action="{url_for('report', tid=tid)}" class="inline" target="_blank">
+        <div style="max-width:220px"><label>Template</label>
+          <select name="template">{tmpl_opts}</select></div>
+        <div style="max-width:140px"><label>Format</label>
+          <select name="fmt"><option value="html">HTML (view)</option>
+            <option value="pdf">PDF (download)</option>
+            <option value="md">Markdown (download)</option></select></div>
+        <button class="btn">Generate</button>
+      </form>
+      <div class="muted" style="margin-top:6px">Edit templates in
+        <code>harness/report_templates/</code>.</div>
+    </div>"""
+
+    # runBtnHTML is used by the live poller to restore the Run button when idle.
+    run_btn_js = json.dumps(run_form)
+
+    body = f"""
+    <script>var runBtnHTML = {run_btn_js};</script>
+    <div class="card inline" style="justify-content:space-between">
+      <div><h2 style="margin:0">{t['title']}</h2>
+        <div class="muted">{t['goal']}</div></div>
+      <div style="text-align:right"><div id="run-area">{run_area}</div>
+        <div class="muted" style="margin-top:6px">status: <b id="task-status">{state}</b>
+        <span id="task-stall" style="color:var(--warn)">{' ⚠ possibly stalled' if health['stalled'] else ''}</span>
+        <span id="task-queuepos"></span> ·
+        turns <span id="task-turns" title="{TIP['turns']}">{t['spent_turns']}/{t['budget_turns']}</span>
+        <span class="hint" title="{TIP['turns']}">?</span>
+        <span id="live-dot" class="live" style="margin-left:8px"></span></div>
+        <div class="muted" id="task-activity" style="font-size:11px">{(_finished_info(t, state)[1] if _finished_info(t, state)[0] else f"last activity {health['last_activity_age']}s ago")}</div></div>
+    </div>
+    <div class="card"><h2>Intents <span class="muted" style="font-weight:400">(exploration frontier)</span>
+      <span class="hint" title="{TIP['intents']}">?</span></h2>
+      <table id="intents-body"><tr><th>Summary</th><th>Status</th></tr>{intent_rows}</table></div>
+    <div class="card"><h2>Findings <span class="hint" title="{TIP['findings']}">?</span></h2>
+      <table id="findings-body"><tr><th>Sev</th><th>Title</th><th>Status</th><th>Evidence</th></tr>{find_rows}</table></div>
+    {report_card}
+    <div class="card"><h2>Facts <span class="hint" title="{TIP['facts']}">?</span></h2>
+      <ul id="facts-list">{fact_rows}</ul></div>
+    <p><a href="{url_for('target', cid=t['company_id'])}">&larr; target</a></p>
+    """
+    return page(body, poll={"type": "task", "id": tid})
+
+
+@app.route("/task/<tid>/run", methods=["POST"])
+def run_task(tid):
+    _ensure_worker(); _ensure_watchdog()
+    state = RUN_STATE.get(tid)
+    if state == "running":
+        flash("Already running.")
+    elif state == "queued":
+        flash(f"Already queued (position {_queue_position(tid)}).")
+    else:
+        enqueue_task(tid)
+        pos = _queue_position(tid)
+        if pos <= 1 and RUN_STATE.get(tid) == "running":
+            flash("Engine started.")
+        else:
+            flash(f"Queued for the engine (position {pos}). "
+                  f"It starts when the current run finishes.")
+    return redirect(url_for("task_view", tid=tid))
+
+
+@app.route("/task/<tid>/restart", methods=["POST"])
+def restart_task(tid):
+    _ensure_worker(); _ensure_watchdog()
+    db = g()
+    t = db.get_task(tid)
+    if not t:
+        flash("No such task."); return redirect(url_for("tasks"))
+    if RUN_STATE.get(tid) in ("running", "queued"):
+        flash("Already running/queued.")
+        return redirect(url_for("task_view", tid=tid))
+    reset = db.reset_claimed_intents(tid)         # resume interrupted intents
+    # top up budget if asked, or a little automatically if it's exhausted
+    try:
+        add = int(request.form.get("add_turns", "0"))
+    except ValueError:
+        add = 0
+    if add > 0:
+        db.extend_budget(tid, add_turns=add)
+    else:
+        turns_left, _ = db.budget_left(tid)
+        if turns_left <= 0:
+            db.extend_budget(tid, add_turns=20)
+            add = 20
+    _stall_warned.discard(tid)
+    enqueue_task(tid)
+    LOG.info("task restarted to continue — %s", logkit.kv(
+        task=tid[:8], reset_intents=reset, added_turns=add))
+    flash(f"Queued to continue where it left off (re-queued {reset} in-flight "
+          f"intent(s)" + (f", +{add} turns" if add else "") + ").")
+    return redirect(url_for("task_view", tid=tid))
+
+
+@app.route("/task/<tid>/report")
+def report(tid):
+    db = g()
+    t = db.get_task(tid)
+    if not t:
+        flash("No such task."); return redirect(url_for("tasks"))
+    import storage
+    cid = t["company_id"]
+    template = request.args.get("template", "technical")
+    fmt = request.args.get("fmt", "html")
+    if fmt == "pdf":
+        try:
+            pdf = reports.render_pdf(db, tid, template, cfg=CFG)
+        except Exception as e:  # noqa: BLE001
+            LOG.error("PDF report failed — %s", logkit.kv(task=tid[:8], error=str(e)))
+            flash(f"PDF error: {e}")
+            return redirect(url_for("task_view", tid=tid))
+        storage.save_report(CFG, cid, tid, f"{template}-{storage.stamp()}.pdf", pdf)
+        return Response(pdf, mimetype="application/pdf",
+                        headers={"Content-Disposition":
+                                 f"attachment; filename={template}-report.pdf"})
+    try:
+        md = reports.render_report(db, tid, template, cfg=CFG)
+    except Exception as e:  # noqa: BLE001
+        flash(f"Report error: {e}"); return redirect(url_for("task_view", tid=tid))
+    if fmt == "md":
+        storage.save_report(CFG, cid, tid, f"{template}-{storage.stamp()}.md", md.encode())
+        return Response(md, mimetype="text/markdown",
+                        headers={"Content-Disposition":
+                                 f"attachment; filename={template}-report.md"})
+    html = reports.markdown_to_html(md, title=f"{t['title']} — {template}")
+    storage.save_report(CFG, cid, tid, f"{template}-{storage.stamp()}.html", html.encode())
+    return Response(html, mimetype="text/html")
+
+
+@app.route("/reports")
+def reports_page():
+    db = g()
+    tasks_all = db.list_tasks()
+    companies = {c["id"]: c["name"] for c in db.list_companies()}
+    templates = reports.list_templates()
+
+    if not tasks_all:
+        body = ("<div class='card'><h2>Reports</h2>"
+                "<div class='muted'>No tasks yet. Create a target and a task, run it, "
+                "then generate a report here.</div></div>")
+        return page(body)
+
+    task_opts = "".join(
+        f"<option value='{t['id']}'>{_html_escape(companies.get(t['company_id'],'?'))}"
+        f" — {_html_escape(t['title'])} ({len(db.list_findings(t['id']))} findings)</option>"
+        for t in tasks_all)
+    tmpl_opts = "".join(f"<option value='{t}'>{t}</option>" for t in templates)
+    tmpl_list = ", ".join(f"<code>{t}</code>" for t in templates)
+
+    subtabs = (f"<div class='inline' style='gap:14px;margin-bottom:12px'>"
+               f"<b>Generate</b> · <a href='{url_for('reports_editor')}'>Template editor</a></div>")
+    body = f"""
+    {subtabs}
+    <div class="card"><h2>Reports <span class="hint" title="{TIP['report']}">?</span></h2>
+      <form method="get" action="{url_for('reports_generate')}" target="_blank">
+        <label>Task</label>
+        <select name="task_id">{task_opts}</select>
+        <div class="row" style="margin-top:10px">
+          <div><label>Template</label><select name="template">{tmpl_opts}</select></div>
+          <div style="max-width:180px"><label>Format</label>
+            <select name="fmt"><option value="html">HTML (view)</option>
+              <option value="pdf">PDF (download)</option>
+              <option value="md">Markdown (download)</option></select></div>
+        </div>
+        <div style="margin-top:10px"><button>Generate report</button>
+          <span class="muted" style="margin-left:8px">opens in a new tab</span></div>
+      </form>
+      <div class="muted" style="margin-top:10px">
+        Templates available: {tmpl_list}. They're plain Markdown in
+        <code>harness/report_templates/</code> — add a <code>.md</code> file to create
+        your own (see <code>_variables.md</code> there for every field you can use).
+      </div>
+    </div>
+    {_generated_reports_card(db)}"""
+    return page(body)
+
+
+def _generated_reports_card(db) -> str:
+    import storage
+    companies = {c["id"]: c["name"] for c in db.list_companies()}
+    sections = ""
+    any_reports = False
+    for cid, cname in sorted(companies.items(), key=lambda kv: kv[1]):
+        task_blocks = ""
+        for t in db.list_tasks(cid):
+            files = storage.list_task_reports(CFG, cid, t["id"])
+            if not files:
+                continue
+            any_reports = True
+            rows = "".join(
+                f"<tr><td><code>{_html_escape(f['name'])}</code></td>"
+                f"<td class='muted'>{f['size']:,} B</td>"
+                f"<td><a class='btn sm ghost' target='_blank' href='"
+                f"{url_for('report_file', cid=cid, tid=t['id'], name=f['name'])}'>open</a></td></tr>"
+                for f in files)
+            task_blocks += (
+                f"<h3 style='margin-top:10px'><a href='{url_for('task_view', tid=t['id'])}'>"
+                f"{_html_escape(t['title'])}</a> <span class='muted'>· {len(files)} report(s)</span></h3>"
+                f"<table><tr><th>File</th><th>Size</th><th></th></tr>{rows}</table>")
+        if task_blocks:
+            sections += (f"<div class='card'><h2>{_html_escape(cname)}</h2>{task_blocks}"
+                         "<div class='muted' style='margin-top:6px'>Saved under "
+                         "<code>targets/&lt;id&gt;/tasks/&lt;task&gt;/reports/</code>.</div></div>")
+    if not any_reports:
+        return ("<div class='card'><h2>Generated reports</h2>"
+                "<div class='muted'>None yet — generate one above and it's saved in its "
+                "task folder.</div></div>")
+    return ("<div class='card'><h2>Generated reports</h2>"
+            "<div class='muted'>Previously generated reports, grouped by target and "
+            "task. Each is stored in its task's folder.</div></div>" + sections)
+
+
+@app.route("/target/<cid>/task/<tid>/report-file/<name>")
+def report_file(cid, tid, name):
+    import storage
+    path = storage.safe_report_path(CFG, cid, tid, name)
+    if not path:
+        flash("No such report file."); return redirect(url_for("reports_page"))
+    ext = os.path.splitext(name)[1].lower()
+    mime = {".pdf": "application/pdf", ".html": "text/html",
+            ".md": "text/markdown"}.get(ext, "application/octet-stream")
+    with open(path, "rb") as f:
+        data = f.read()
+    # view html/pdf inline; download md
+    disp = "inline" if ext in (".pdf", ".html") else "attachment"
+    return Response(data, mimetype=mime,
+                    headers={"Content-Disposition": f"{disp}; filename={name}"})
+
+
+@app.route("/reports/editor")
+def reports_editor():
+    templates = reports.list_templates()
+    edit = request.args.get("edit", "")
+    content = ""
+    if edit and reports.valid_template_name(edit):
+        try:
+            content = reports.read_template(edit)
+        except (ValueError, FileNotFoundError):
+            edit = ""
+
+    tmpl_rows = "".join(
+        f"<tr><td><code>{t}</code></td>"
+        f"<td><a class='btn sm ghost' href='{url_for('reports_editor', edit=t)}'>edit</a> "
+        f"<form method='post' action='{url_for('reports_template_new')}' style='display:inline'>"
+        f"<input type='hidden' name='clone_from' value='{t}'>"
+        f"<input type='hidden' name='name' value='{t}-copy'>"
+        f"<button class='btn sm ghost' title='Clone to {t}-copy'>clone</button></form> "
+        f"<form method='post' action='{url_for('reports_template_delete')}' style='display:inline'>"
+        f"<input type='hidden' name='name' value='{t}'>"
+        f"<button class='btn sm ghost'>delete</button></form></td></tr>"
+        for t in templates)
+
+    editor_card = ""
+    if edit:
+        editor_card = f"""
+      <div class="card"><h2>Editing <code>{edit}</code>.md</h2>
+        <form method="post" action="{url_for('reports_template_save')}">
+          <input type="hidden" name="name" value="{edit}">
+          <textarea name="content" rows="22" style="font:12px/1.5 ui-monospace,Menlo,Consolas,monospace"
+            >{_html_escape(content)}</textarea>
+          <div style="margin-top:8px"><button>Save template</button>
+            <a class="btn ghost sm" href="{url_for('reports_page')}"
+               style="margin-left:8px">Go to Generate</a></div>
+        </form>
+      </div>"""
+
+    varref = reports.variables_reference()
+    body = f"""
+    <div class='inline' style='gap:14px;margin-bottom:12px'>
+      <a href="{url_for('reports_page')}">Generate</a> · <b>Template editor</b></div>
+
+    <div class="card"><h2>Templates</h2>
+      <table><tr><th>Name</th><th>Actions</th></tr>{tmpl_rows or "<tr><td colspan=2 class='muted'>none</td></tr>"}</table>
+      <form method="post" action="{url_for('reports_template_new')}" class="inline" style="margin-top:10px">
+        <div><label>New template name</label>
+          <input name="name" required placeholder="my-report" pattern="[A-Za-z0-9][A-Za-z0-9_-]*"></div>
+        <div style="max-width:220px"><label>Clone from (optional)</label>
+          <select name="clone_from"><option value="">(blank)</option>
+            {''.join(f"<option>{t}</option>" for t in templates)}</select></div>
+        <button>Create</button>
+      </form>
+    </div>
+    {editor_card}
+    <div class="card"><h2>Available variables <span class="hint" title="{TIP['report']}">?</span></h2>
+      <div class="muted">Every field a template can use and what it maps to
+        (<code>harness/report_templates/_variables.md</code>):</div>
+      <pre style="max-height:420px;overflow:auto;white-space:pre-wrap;background:var(--input-bg);
+        border:1px solid var(--line);border-radius:6px;padding:10px;font:12px/1.5 ui-monospace,Menlo,Consolas,monospace"
+        >{_html_escape(varref)}</pre>
+    </div>"""
+    return page(body)
+
+
+@app.route("/reports/template/save", methods=["POST"])
+def reports_template_save():
+    name = (request.form.get("name") or "").strip()
+    try:
+        reports.save_template(name, request.form.get("content") or "")
+        flash(f"Saved template '{name}'.")
+    except ValueError as e:
+        flash(f"Could not save: {e}")
+    return redirect(url_for("reports_editor", edit=name))
+
+
+@app.route("/reports/template/new", methods=["POST"])
+def reports_template_new():
+    name = (request.form.get("name") or "").strip()
+    clone = (request.form.get("clone_from") or "").strip() or None
+    try:
+        reports.create_template(name, clone_from=clone)
+        flash(f"Created template '{name}'.")
+        return redirect(url_for("reports_editor", edit=name))
+    except ValueError as e:
+        flash(f"Could not create: {e}")
+        return redirect(url_for("reports_editor"))
+
+
+@app.route("/reports/template/delete", methods=["POST"])
+def reports_template_delete():
+    name = (request.form.get("name") or "").strip()
+    try:
+        reports.delete_template(name)
+        flash(f"Deleted template '{name}'.")
+    except ValueError as e:
+        flash(f"Could not delete: {e}")
+    return redirect(url_for("reports_editor"))
+
+
+@app.route("/reports/generate")
+def reports_generate():
+    tid = request.args.get("task_id", "")
+    db = g()
+    if not db.get_task(tid):
+        flash("Choose a valid task."); return redirect(url_for("reports_page"))
+    # Reuse the per-task report renderer.
+    return report(tid)
+
+
+# ---- Playbooks: the deterministic token-reduction engine --------------------
+def _automation_fields(eff: dict, all_packs: list[str], show_packs: bool = True) -> str:
+    """Inner form fields for an automation block (reused by the global defaults
+    form and the per-target override form)."""
+    modes = [("off", "off — rules disabled (pure LLM)"),
+             ("suggest", "suggest — shadow mode, observe only"),
+             ("assist", "assist — rules run, LLM fills gaps"),
+             ("auto", "auto — assist + self-promotion")]
+    mode_opts = "".join(
+        f"<option value='{m}'{' selected' if eff['pb_mode'] == m else ''}>{lbl}</option>"
+        for m, lbl in modes)
+    yn = lambda v: (f"<option value='1'{' selected' if v else ''}>yes</option>"
+                    f"<option value='0'{'' if v else ' selected'}>no</option>")
+    packs_html = ""
+    if show_packs:
+        enabled = eff.get("pb_enabled_packs") or []
+        boxes = "".join(
+            f"<label style='display:inline-flex;gap:5px;align-items:center;width:auto;margin:2px 12px 2px 0'>"
+            f"<input type='checkbox' name='pb_pack' value='{p}' style='width:auto'"
+            f"{' checked' if (not enabled or p in enabled) else ''}> {p}</label>"
+            for p in all_packs) or "<span class='muted'>no packs yet</span>"
+        packs_html = (f"<label>Enabled packs <span class='hint' title=\"{TIP['pb_packs']}\">?</span></label>"
+                      f"<div style='margin:4px 0 6px'>{boxes}</div>")
+    return f"""
+      <label>Automation mode <span class="hint" title="{TIP['pb_mode']}">?</span></label>
+      <select name="pb_mode">{mode_opts}</select>
+      {packs_html}
+      <div class="row" style="margin-top:8px">
+        <div style="max-width:150px"><label>Exec budget / task
+          <span class="hint" title="{TIP['pb_exec_budget']}">?</span></label>
+          <input name="pb_max_tool_execs" value="{eff['pb_max_tool_execs']}"></div>
+        <div style="max-width:150px"><label>Chain depth / intent
+          <span class="hint" title="{TIP['pb_chain_depth']}">?</span></label>
+          <input name="pb_max_chain_depth" value="{eff['pb_max_chain_depth']}"></div>
+      </div>
+      <div class="muted" style="margin-top:10px">Auto-promotion thresholds (used in
+        <b>auto</b> mode):</div>
+      <div class="row" style="margin-top:4px">
+        <div style="max-width:120px"><label>Min times seen (N)
+          <span class="hint" title="{TIP['pb_recurrence']}">?</span></label>
+          <input name="pb_auto_min_recurrence" value="{eff['pb_auto_min_recurrence']}"></div>
+        <div style="max-width:140px"><label>Min targets (M)
+          <span class="hint" title="{TIP['pb_targets']}">?</span></label>
+          <input name="pb_auto_min_targets" value="{eff['pb_auto_min_targets']}"></div>
+        <div style="max-width:140px"><label>Max scope-blocks
+          <span class="hint" title="{TIP['pb_scope_blocks']}">?</span></label>
+          <input name="pb_auto_max_scope_blocks" value="{eff['pb_auto_max_scope_blocks']}"></div>
+        <div style="max-width:150px"><label>Allowlisted tools only
+          <span class="hint" title="{TIP['pb_allowlisted']}">?</span></label>
+          <select name="pb_auto_require_allowlisted">{yn(eff['pb_auto_require_allowlisted'])}</select></div>
+      </div>"""
+
+
+def _parse_automation_form(form, all_packs: list[str]) -> dict:
+    """Read automation fields from a POST into a settings dict."""
+    out = {}
+    if form.get("pb_mode") is not None:
+        out["pb_mode"] = form.get("pb_mode")
+    for k in ("pb_max_tool_execs", "pb_max_chain_depth", "pb_auto_min_recurrence",
+              "pb_auto_min_targets", "pb_auto_max_scope_blocks"):
+        if form.get(k) not in (None, ""):
+            try:
+                out[k] = int(form.get(k))
+            except ValueError:
+                pass
+    if form.get("pb_auto_require_allowlisted") is not None:
+        out["pb_auto_require_allowlisted"] = form.get("pb_auto_require_allowlisted") == "1"
+    if "pb_pack" in form:
+        checked = form.getlist("pb_pack")
+        # all boxes checked => store [] so future packs stay enabled by default
+        out["pb_enabled_packs"] = [] if set(checked) == set(all_packs) else checked
+    return out
+
+
+def _pb_kpi_card(db) -> str:
+    k = db.playbook_kpis()
+    def tile(num, label):
+        return (f"<div style='flex:1;min-width:150px;text-align:center'>"
+                f"<div style='font-size:24px;font-weight:700;color:var(--accent)'>{num}</div>"
+                f"<div class='muted' style='font-size:12px'>{label}</div></div>")
+    return f"""
+    <div class="card"><h2>Token reduction
+      <span class="hint" title="{TIP['pb_tokens_saved']}">?</span></h2>
+      <div class="row" style="text-align:center">
+        {tile(f"{k['tokens_saved']:,}", "tokens saved (rules handled it)")}
+        {tile(f"{k['local_pct']}%", "decisions handled locally")}
+        {tile(f"{k['decisions_local']:,}", "local decisions")}
+        {tile(f"{k['decisions_llm']:,}", "LLM decisions")}
+        {tile(f"{k['would_save']:,}", "projected (suggest mode)")}
+      </div>
+    </div>"""
+
+
+def _pb_candidates_card(db) -> str:
+    size_opts = "".join(
+        f"<option value='{v}'{' selected' if v == '10' else ''}>{v}</option>"
+        for v in ("5", "10", "15", "20", "25", "50", "100", "All"))
+    return f"""
+    <div class="card"><h2>Rule suggestions (candidates)
+      <span class="hint" title="{TIP['pb_candidate']}">?</span>
+      <span id='cand-live' class='live' style='margin-left:10px'></span>
+      <span style='float:right;font-size:12px;font-weight:400' class='muted'>Show
+        <select id='cand-pagesize' onchange='setCandPageSize(this.value)'
+          style='width:auto;padding:2px 6px;display:inline-block'>{size_opts}</select> per page</span></h2>
+      <div class="inline" style="gap:8px;margin-bottom:8px">
+        <button id="cand-promote-sel" class="btn sm" disabled
+          onclick="candActionSelected('promote')">Promote selected</button>
+        <button id="cand-dismiss-sel" class="btn sm ghost" disabled
+          onclick="candActionSelected('dismiss')">Dismiss selected</button>
+        <span id="cand-selinfo" class="muted" style="font-size:12px"></span>
+      </div>
+      <table><thead><tr>
+        <th style="width:22px"><input type="checkbox" id="cand-selall" style="width:auto"
+          title="Select all on this page" onclick="candSelectAllPage(this.checked)"></th>
+        <th>Decision → tool</th><th>Seen</th><th>Targets</th>
+        <th>Saving / use</th><th>Cumulative</th><th>Yield</th><th></th></tr></thead>
+        <tbody id="cand-body"><tr><td colspan=8 class="muted">Loading…</td></tr></tbody></table>
+      <div id="cand-pager" class="pager"></div>
+      <div class="muted" style="margin-top:6px">Saving / use = average model tokens a
+        rule would remove per occurrence; cumulative = that × times seen.</div>
+    </div>"""
+
+
+@app.route("/playbooks")
+def playbooks_page():
+    db = g()
+    all_packs = playbooks.list_pack_names(CFG)
+    s = uisettings.load_settings(CFG)
+    eff = uisettings.resolve_automation(s, None)
+
+    edit = request.args.get("edit", "")
+    editor_card = ""
+    if edit and playbooks.valid_pack_name(edit):
+        try:
+            content = playbooks.read_pack_text(CFG, edit)
+            editor_card = f"""
+      <div class="card"><h2>Editing pack <code>{_html_escape(edit)}</code></h2>
+        <form method="post" action="{url_for('playbooks_pack_save')}">
+          <input type="hidden" name="name" value="{_html_escape(edit)}">
+          <textarea name="content" rows="20" spellcheck="false"
+            style="font:12px/1.5 ui-monospace,Menlo,Consolas,monospace">{_html_escape(content)}</textarea>
+          <div style="margin-top:8px"><button>Save pack</button>
+            <a class="btn ghost sm" href="{url_for('playbooks_page')}" style="margin-left:8px">Done</a></div>
+        </form>
+        <div class="muted" style="margin-top:6px">A rule is
+          <code>when = {{ asset_kind = "service", service = "http|https" }}</code> and
+          <code>then = {{ tool = "whatweb", args = {{ target = "{{url}}" }} }}</code>.
+          Template vars: {{host}} {{port}} {{url}} {{scheme}} {{value}} {{ip}}.</div>
+      </div>"""
+        except (FileNotFoundError, ValueError):
+            flash(f"Could not open pack '{edit}'.")
+
+    pack_rows = ""
+    for p in playbooks.pack_summaries(CFG):
+        n = p["name"]
+        meta = p.get("meta", {})
+        err = f" <span class='sev-high'>⚠ {_html_escape(p['error'])}</span>" if p["error"] else ""
+        nrules = len(p.get("rules", []))
+        enabled_rules = sum(1 for r in p.get("rules", []) if r.get("enabled", True))
+        pack_rows += (
+            f"<tr><td><b>{_html_escape(n)}</b> <span class='muted'>({p['format']})</span>{err}</td>"
+            f"<td class='muted'>{_html_escape(meta.get('version',''))}</td>"
+            f"<td>{enabled_rules}/{nrules}</td>"
+            f"<td><a class='btn sm ghost' href='{url_for('playbooks_page')}?edit={n}'>edit</a> "
+            f"<a class='btn sm ghost' href='{url_for('playbooks_pack_export', name=n)}'>export</a> "
+            f"<form method='post' action='{url_for('playbooks_pack_new')}' style='display:inline'>"
+            f"<input type='hidden' name='clone_from' value='{n}'><input type='hidden' name='name' value='{n}-copy'>"
+            f"<button class='btn sm ghost'>clone</button></form> "
+            f"<form method='post' action='{url_for('playbooks_pack_delete')}' style='display:inline'>"
+            f"<input type='hidden' name='name' value='{n}'>"
+            f"<button class='btn sm ghost' onclick=\"return confirm('Delete pack {n}?')\">delete</button></form></td></tr>")
+
+    packs_card = f"""
+    <div class="card"><h2>Packs <span class="hint" title="{TIP['pb_packs']}">?</span></h2>
+      <table><tr><th>Pack</th><th>Version</th><th>Rules</th><th>Actions</th></tr>
+        {pack_rows or "<tr><td colspan=4 class='muted'>none</td></tr>"}</table>
+      <div class="row" style="margin-top:10px">
+        <form method="post" action="{url_for('playbooks_pack_new')}" class="inline">
+          <div><label>New pack name</label>
+            <input name="name" required placeholder="my-pack" pattern="[A-Za-z0-9][A-Za-z0-9_-]*"></div>
+          <div style="max-width:120px"><label>Format</label>
+            <select name="fmt"><option>toml</option><option>json</option></select></div>
+          <button>Create</button>
+        </form>
+        <form method="post" action="{url_for('playbooks_import')}" enctype="multipart/form-data" class="inline">
+          <div><label>Import a pack file (.toml / .json)</label>
+            <input type="file" name="pack" accept=".toml,.json,application/json,text/plain" required></div>
+          <button class="btn ghost">Import</button>
+        </form>
+      </div>
+    </div>"""
+
+    settings_card = f"""
+    <div class="card"><h2>Automation defaults (global)</h2>
+      <div class="muted">Applied to every engagement unless a target overrides them
+        on its own page.</div>
+      <form method="post" action="{url_for('playbooks_settings_save')}" style="margin-top:8px">
+        {_automation_fields(eff, all_packs)}
+        <div style="margin-top:12px"><button>Save defaults</button></div>
+      </form>
+    </div>"""
+
+    body = (_pb_kpi_card(db) + settings_card + packs_card + editor_card
+            + _pb_candidates_card(db))
+    return page(body)
+
+
+@app.route("/playbooks/settings", methods=["POST"])
+def playbooks_settings_save():
+    updates = _parse_automation_form(request.form, playbooks.list_pack_names(CFG))
+    uisettings.save_settings(CFG, updates)
+    flash("Automation defaults saved.")
+    return redirect(url_for("playbooks_page"))
+
+
+@app.route("/playbooks/pack/save", methods=["POST"])
+def playbooks_pack_save():
+    name = (request.form.get("name") or "").strip()
+    try:
+        playbooks.write_pack_text(CFG, name, request.form.get("content") or "")
+        flash(f"Saved pack '{name}'.")
+    except (ValueError, FileNotFoundError) as e:
+        flash(f"Could not save: {e}")
+    return redirect(f"{url_for('playbooks_page')}?edit={name}")
+
+
+@app.route("/playbooks/pack/new", methods=["POST"])
+def playbooks_pack_new():
+    name = (request.form.get("name") or "").strip()
+    clone = (request.form.get("clone_from") or "").strip() or None
+    fmt = request.form.get("fmt") or "toml"
+    try:
+        playbooks.create_pack(CFG, name, clone_from=clone, fmt=fmt)
+        flash(f"Created pack '{name}'.")
+        return redirect(f"{url_for('playbooks_page')}?edit={name}")
+    except (ValueError, FileNotFoundError) as e:
+        flash(f"Could not create: {e}")
+    return redirect(url_for("playbooks_page"))
+
+
+@app.route("/playbooks/pack/delete", methods=["POST"])
+def playbooks_pack_delete():
+    name = (request.form.get("name") or "").strip()
+    try:
+        playbooks.delete_pack(CFG, name)
+        flash(f"Deleted pack '{name}'.")
+    except ValueError as e:
+        flash(f"Could not delete: {e}")
+    return redirect(url_for("playbooks_page"))
+
+
+@app.route("/playbooks/pack/<name>/export")
+def playbooks_pack_export(name):
+    if not playbooks.valid_pack_name(name):
+        return Response("bad name", status=400)
+    try:
+        text = playbooks.read_pack_text(CFG, name)
+    except FileNotFoundError:
+        return Response("not found", status=404)
+    ext = "json" if playbooks._pack_path(CFG, name).endswith(".json") else "toml"
+    return Response(text, mimetype="text/plain",
+                    headers={"Content-Disposition": f"attachment; filename={name}.{ext}"})
+
+
+@app.route("/playbooks/import", methods=["POST"])
+def playbooks_import():
+    f = request.files.get("pack")
+    if not f or not f.filename:
+        flash("No file selected."); return redirect(url_for("playbooks_page"))
+    try:
+        text = f.read().decode("utf-8", errors="replace")
+        name = playbooks.import_pack(CFG, f.filename, text)
+        flash(f"Imported pack as '{name}'.")
+    except ValueError as e:
+        flash(f"Import rejected: {e}")
+    return redirect(url_for("playbooks_page"))
+
+
+@app.route("/playbooks/candidate/promote", methods=["POST"])
+def playbooks_candidate_promote():
+    db = g()
+    try:
+        rid = learning.promote(CFG, db, request.form.get("signature", ""),
+                               request.form.get("tool", ""), request.form.get("args_sig", ""))
+        flash(f"Promoted to rule '{rid}' in the 'learned' pack.")
+    except (ValueError, FileNotFoundError) as e:
+        flash(f"Could not promote: {e}")
+    return redirect(url_for("playbooks_page"))
+
+
+@app.route("/playbooks/candidate/dismiss", methods=["POST"])
+def playbooks_candidate_dismiss():
+    db = g()
+    learning.dismiss(CFG, db, request.form.get("signature", ""),
+                     request.form.get("tool", ""), request.form.get("args_sig", ""))
+    flash("Candidate dismissed.")
+    return redirect(url_for("playbooks_page"))
+
+
+@app.route("/api/playbooks/candidates")
+def api_playbooks_candidates():
+    return jsonify({"candidates": g().candidate_stats(min_recurrence=1)})
+
+
+@app.route("/api/playbooks/candidates/action", methods=["POST"])
+def api_playbooks_candidates_action():
+    """Promote or dismiss one or many candidates in a single AJAX call (no page
+    reload). items: [{signature, tool, args_sig}, ...]."""
+    db = g()
+    data = request.get_json(silent=True) or {}
+    action = data.get("action")
+    items = data.get("items") or []
+    if action not in ("promote", "dismiss"):
+        return jsonify({"error": "bad action"}), 400
+    promoted, count, errors = [], 0, []
+    for it in items:
+        sig = str((it or {}).get("signature", ""))
+        tool = str((it or {}).get("tool", ""))
+        asig = str((it or {}).get("args_sig", ""))
+        if not sig or not tool:
+            continue
+        try:
+            if action == "promote":
+                promoted.append(learning.promote(CFG, db, sig, tool, asig))
+            else:
+                learning.dismiss(CFG, db, sig, tool, asig)
+            count += 1
+        except (ValueError, FileNotFoundError) as e:
+            errors.append(str(e))
+    return jsonify({"ok": True, "action": action, "count": count,
+                    "promoted": promoted, "errors": errors})
+
+
+_FINDING_STATUSES = ["open", "verified", "fixed", "false_positive"]
+_SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+
+
+def _status_select(fid: str, current: str) -> str:
+    opts = "".join(
+        f"<option value='{s}'{' selected' if s == current else ''}>{s}</option>"
+        for s in _FINDING_STATUSES)
+    return (f"<form method='post' action='{url_for('finding_status', fid=fid)}' "
+            f"style='display:inline'><select name='status' onchange='this.form.submit()' "
+            f"style='width:auto;padding:3px 6px'>{opts}</select></form>")
+
+
+@app.route("/findings")
+def findings_all():
+    db = g()
+    companies = {c["id"]: c["name"] for c in db.list_companies()}
+    tasks = {t["id"]: t for t in db.list_tasks()}
+    all_findings = db.list_findings()
+
+    # group by company -> task
+    by_company: dict[str, dict[str, list]] = {}
+    for f in all_findings:
+        t = tasks.get(f["task_id"])
+        comp_id = t["company_id"] if t else "?"
+        by_company.setdefault(comp_id, {}).setdefault(f["task_id"], []).append(f)
+
+    if not all_findings:
+        return page("<div class='card'><h2>Findings "
+                    f"<span class='hint' title=\"{TIP['findings']}\">?</span></h2>"
+                    "<div class='muted'>No findings yet.</div></div>")
+
+    cards = ""
+    for comp_id, tasks_map in sorted(by_company.items(),
+                                     key=lambda kv: companies.get(kv[0], "~")):
+        cname = companies.get(comp_id, "(unknown target)")
+        total = sum(len(v) for v in tasks_map.values())
+        task_sections = ""
+        for tid, flist in tasks_map.items():
+            t = tasks.get(tid, {})
+            flist = sorted(flist, key=lambda f: _SEV_ORDER.get(f["severity"], 9))
+            rows = "".join(
+                f"<tr><td><span class='pill sev-{f['severity']}'>{f['severity']}</span></td>"
+                f"<td>{_html_escape(f['title'])}</td>"
+                f"<td>{_status_select(f['id'], f['status'])}</td>"
+                f"<td class='muted'>{f['poe']}</td>"
+                f"<td class='muted'>{_html_escape((f['evidence'] or '')[:80])}</td></tr>"
+                for f in flist)
+            task_sections += (
+                f"<h3 style='margin-top:12px'>"
+                f"<a href='{url_for('task_view', tid=tid)}'>{_html_escape(t.get('title','task'))}</a>"
+                f" <span class='muted'>· {len(flist)} finding(s)</span></h3>"
+                f"<table><tr><th>Sev</th><th>Title</th><th>Status</th><th>PoE</th>"
+                f"<th>Evidence</th></tr>{rows}</table>")
+        cards += (f"<div class='card'><h2>{_html_escape(cname)} "
+                  f"<span class='muted' style='font-weight:400'>· {total} finding(s)</span></h2>"
+                  f"{task_sections}</div>")
+
+    header = ("<div class='card'><h2>Findings "
+              f"<span class='hint' title=\"{TIP['findings']}\">?</span></h2>"
+              "<div class='muted'>Grouped by target, then task. Change a finding's "
+              "status from the dropdown — see <a href='" + url_for('help_page') +
+              "#findings'>Help</a> for the open → verified → fixed workflow.</div></div>")
+    return page(header + cards)
+
+
+@app.route("/finding/<fid>/status", methods=["POST"])
+def finding_status(fid):
+    db = g()
+    status = (request.form.get("status") or "").strip()
+    if status in _FINDING_STATUSES:
+        db.set_finding_status(fid, status)
+        LOG.info("finding status changed — %s", logkit.kv(finding=fid[:8], status=status))
+        flash(f"Finding marked '{status}'.")
+    return redirect(url_for("findings_all"))
+
+
+# ---- JSON API for live updates (polled by the pages; no full reloads) --------
+@app.route("/api/task/<tid>")
+def api_task(tid):
+    db = g()
+    t = db.get_task(tid)
+    if not t:
+        return jsonify({"error": "not found"}), 404
+    health = _task_health(t)
+    terminal, finished_label = _finished_info(t, _task_state(t))
+    return jsonify({
+        "id": tid,
+        "state": _task_state(t),
+        "stalled": health["stalled"],
+        "last_activity_age": health["last_activity_age"],
+        "terminal": terminal,
+        "finished_label": finished_label,
+        "queue_position": _queue_position(tid),
+        "spent_turns": t["spent_turns"], "budget_turns": t["budget_turns"],
+        "spent_tokens": t["spent_tokens"], "budget_tokens": t["budget_tokens"],
+        "intents": [{"summary": i["summary"], "status": i["status"]}
+                    for i in db.list_intents(tid)],
+        "facts": [f["summary"] for f in db.list_facts(tid)[-30:]],
+        "findings": [{"severity": f["severity"], "title": f["title"],
+                      "status": f["status"], "evidence": (f["evidence"] or "")[:60]}
+                     for f in db.list_findings(tid)],
+    })
+
+
+@app.route("/api/tasks")
+def api_tasks():
+    db = g()
+    return jsonify([
+        {"id": t["id"], "title": t["title"], "goal": t["goal"][:70],
+         "state": _task_state(t), "queue_position": _queue_position(t["id"]),
+         "updated_at": t.get("updated_at") or 0, "company_id": t["company_id"]}
+        for t in db.list_tasks()])
+
+
+@app.route("/api/queue/reorder", methods=["POST"])
+def api_queue_reorder():
+    data = request.get_json(silent=True) or {}
+    order = data.get("order") or []
+    if not isinstance(order, list):
+        return jsonify({"error": "order must be a list"}), 400
+    new_order = reorder_queue([str(x) for x in order])
+    return jsonify({"ok": True, "order": new_order})
+
+
+@app.route("/api/findings")
+def api_findings():
+    db = g()
+    return jsonify([
+        {"severity": f["severity"], "title": f["title"], "status": f["status"],
+         "evidence": (f["evidence"] or "")[:80]}
+        for f in db.list_findings()])
+
+
+# ---- Settings / authentication management -----------------------------------
+@app.route("/settings", methods=["GET"])
+def settings():
+    configured = webauth.auth_is_configured(AUTH_FILE, WEB_PASSWORD)
+    src = ("credentials file" if webauth.load_creds(AUTH_FILE)
+           else ("environment variables" if WEB_PASSWORD else "none (loopback, auth off)"))
+    note = ("" if _auth_required() else
+            "<div class='muted'>Auth is currently OFF because the UI is on loopback "
+            "with no password set. Setting a password here turns it on.</div>")
+
+    s = uisettings.load_settings(CFG)
+    org_uri = branding.data_uri(s.get("org_logo_path", ""), s.get("org_logo_mime", ""))
+    org_logo_html = (f"<img src='{url_for('org_logo')}' alt='org logo' "
+                     f"style='max-height:48px;max-width:160px;border-radius:6px'>"
+                     if org_uri else "<span class='muted'>no logo</span>")
+    org_card = f"""
+    <div class="card"><h2>Your organization (for reports)</h2>
+      <div class="muted">Appears as the testing firm's branding on generated reports.</div>
+      <form method="post" action="{url_for('settings_org')}" class="inline" style="margin-top:8px">
+        <div><label>Organization name</label>
+          <input name="org_name" value="{_html_escape(s.get('org_name',''))}"
+            placeholder="Your organization name"></div>
+        <button class="btn ghost sm">Save</button>
+      </form>
+      <div class="inline" style="gap:20px;align-items:center;margin-top:10px">
+        <div>{org_logo_html}</div>
+        <form method="post" action="{url_for('settings_org_logo')}"
+              enctype="multipart/form-data" class="inline">
+          <div><label>Organization logo (PNG/JPG/SVG, ≤2 MB)</label>
+            <input type="file" name="logo" accept="image/*" required></div>
+          <button class="btn ghost sm">Upload</button>
+        </form>
+      </div>
+    </div>"""
+
+    body = org_card + f"""
+    <div class="card"><h2>Authentication
+      <span class="hint" title="{TIP['auth']}">?</span></h2>
+      <div class="muted">Current username: <b>{_display_user()}</b> ·
+        source: {src} · credentials file: <code>{AUTH_FILE}</code></div>
+      {note}
+      <form method="post" action="{url_for('settings_save')}" style="margin-top:12px">
+        <div class="row">
+          <div><label title="{TIP['auth_user']}">Username</label>
+            <input name="user" value="{_display_user()}" required></div>
+        </div>
+        <div class="row">
+          <div><label title="{TIP['auth_pass']}">New password</label>
+            <input name="password" type="password" required autocomplete="new-password"></div>
+          <div><label>Confirm password</label>
+            <input name="confirm" type="password" required autocomplete="new-password"></div>
+        </div>
+        <div style="margin-top:10px"><button>Update credentials</button></div>
+      </form>
+      <div class="muted" style="margin-top:10px">
+        After saving, your browser may need to re-authenticate with the new
+        credentials. You can also change these from the command line:
+        <code>python3 scripts/reset-auth.py --user NAME --password PASS</code>.
+      </div>
+    </div>"""
+    return page(body)
+
+
+@app.route("/settings/save", methods=["POST"])
+def settings_save():
+    user = (request.form.get("user") or "").strip()
+    pw = request.form.get("password") or ""
+    confirm = request.form.get("confirm") or ""
+    if not user or not pw:
+        flash("Username and password are required.")
+        return redirect(url_for("settings"))
+    if pw != confirm:
+        flash("Passwords did not match.")
+        return redirect(url_for("settings"))
+    webauth.save_creds(AUTH_FILE, user, pw)
+    flash("Credentials updated. Your browser will re-authenticate with the new "
+          "username/password on the next action.")
+    return redirect(url_for("settings"))
+
+
+@app.route("/settings/org", methods=["POST"])
+def settings_org():
+    uisettings.save_settings(CFG, {"org_name": (request.form.get("org_name") or "").strip()})
+    flash("Organization name saved.")
+    return redirect(url_for("settings"))
+
+
+@app.route("/settings/logo", methods=["POST"])
+def settings_org_logo():
+    f = request.files.get("logo")
+    if not f or not f.filename:
+        flash("No file selected."); return redirect(url_for("settings"))
+    try:
+        path, mime = branding.save_image(CFG, "org_logo", f.filename, f.read())
+        uisettings.save_settings(CFG, {"org_logo_path": path, "org_logo_mime": mime})
+        flash("Organization logo uploaded.")
+    except ValueError as e:
+        flash(f"Logo rejected: {e}")
+    return redirect(url_for("settings"))
+
+
+@app.route("/settings/logo.img")
+def org_logo():
+    s = uisettings.load_settings(CFG)
+    p = s.get("org_logo_path", "")
+    if not p or not os.path.exists(p):
+        return Response(status=404)
+    with open(p, "rb") as fh:
+        return Response(fh.read(), mimetype=s.get("org_logo_mime") or "image/png")
+
+
+@app.route("/help")
+def help_page():
+    return page(HELP_BODY)
+
+
+# ---- Logs: view / download / level / retention ------------------------------
+def _apply_retention(days: int) -> None:
+    """Regenerate the logrotate conf the daily timer runs, so a new retention
+    takes effect without root. Best-effort: logs a warning if it can't write."""
+    try:
+        run_user = os.environ.get("ARTEXNX_RUN_USER", "")
+        logkit.write_logrotate_conf(CFG, days, run_user=run_user)
+    except OSError as e:  # noqa: BLE001
+        LOG.warning("could not update logrotate conf — %s", logkit.kv(
+            error=str(e), path=logkit.logrotate_conf_path(CFG)))
+
+
+@app.route("/logs")
+def logs_page():
+    s = uisettings.load_settings(CFG)
+    level = s["log_level"]
+    retention = s["log_retention_days"]
+    files = logkit.list_log_files(CFG)
+
+    def _sel(v):
+        return " selected" if v == level else ""
+    level_opts = (f"<option value='none'{_sel('none')}>none</option>"
+                  f"<option value='error'{_sel('error')}>error</option>"
+                  f"<option value='debug'{_sel('debug')}>debug</option>")
+
+    file_rows = "".join(
+        f"<tr><td><code>{f['name']}</code></td>"
+        f"<td class='muted'>{f['size']:,} B</td>"
+        f"<td><a class='btn sm ghost' href='{url_for('log_download', name=f['name'])}'>download</a></td>"
+        f"</tr>" for f in files) or "<tr><td colspan=3 class='muted'>No log files yet.</td></tr>"
+
+    last_rot = s.get("log_last_rotation", "") or "never (daily auto-rotation runs via logrotate)"
+    body = f"""
+    <div class="card"><h2>Logging <span class="hint" title="{TIP['logs']}">?</span></h2>
+      <div class="row">
+        <form method="post" action="{url_for('logs_set_level')}" class="inline">
+          <div style="max-width:220px"><label>Log level
+            <span class="hint" title="{TIP['log_level']}">?</span></label>
+            <select name="level">{level_opts}</select></div>
+          <button>Set level</button>
+        </form>
+        <form method="post" action="{url_for('logs_set_retention')}" class="inline">
+          <div style="max-width:220px"><label>Retention (days)
+            <span class="hint" title="{TIP['log_retention']}">?</span></label>
+            <input name="days" type="number" min="1" max="3650" value="{retention}"></div>
+          <button>Set retention</button>
+        </form>
+        <form method="post" action="{url_for('logs_rotate')}" class="inline">
+          <div><label>Rotation</label>
+            <button title="Rotate and compress the current log now">Force rotation now</button></div>
+        </form>
+      </div>
+      <div class="muted" style="margin-top:8px">
+        Log file: <code>{logkit.log_file(CFG)}</code> ·
+        rotated daily &amp; compressed by logrotate, keeping {retention} days.<br>
+        Last forced rotation: <b>{_html_escape(last_rot)}</b>
+      </div>
+    </div>
+
+    <div class="card"><h2>Log viewer
+      <button id="log-refresh" class="btn sm ghost" style="margin-left:10px">Refresh</button>
+      <label style="display:inline;color:var(--muted);font-size:12px;margin-left:8px">
+        <input type="checkbox" id="log-live" style="width:auto">
+        Live (auto-refresh)</label>
+      <a class="btn sm ghost" style="float:right"
+         href="{url_for('log_download', name='artexnx.log')}">download current</a></h2>
+      <pre id="log-view" style="max-height:460px;overflow:auto;white-space:pre-wrap;
+        background:var(--input-bg);border:1px solid var(--line);border-radius:6px;
+        padding:10px;font:12px/1.5 ui-monospace,Menlo,Consolas,monospace">{_html_escape(logkit.tail(CFG, 300))}</pre>
+      <div class="muted">Last 300 lines. Static by default (so you can select text);
+        use <b>Refresh</b> or tick <b>Live</b> to auto-update.</div>
+    </div>
+
+    <div class="card"><h2>Log files</h2>
+      <table><tr><th>File</th><th>Size</th><th></th></tr>{file_rows}</table>
+      <div class="muted" style="margin-top:6px">Rotated files are gzip-compressed
+        (<code>.gz</code>); downloading one decompresses it for you.</div>
+    </div>
+
+    <script>
+    (function(){{
+      var pre=document.getElementById('log-view');
+      var live=document.getElementById('log-live');
+      var timer=null;
+      function refresh(){{
+        fetch('/api/logs',{{headers:{{'Accept':'application/json'}}}})
+          .then(function(r){{return r.json();}}).then(function(d){{
+            // never clobber an active text selection inside the viewer
+            var sel=window.getSelection&&window.getSelection();
+            if(sel&&!sel.isCollapsed&&pre.contains(sel.anchorNode)) return;
+            var atBottom=pre.scrollTop+pre.clientHeight>=pre.scrollHeight-30;
+            pre.textContent=d.tail||'(log is empty)';
+            if(atBottom) pre.scrollTop=pre.scrollHeight;
+          }}).catch(function(){{}});
+      }}
+      document.getElementById('log-refresh').addEventListener('click',refresh);
+      live.addEventListener('change',function(){{
+        if(live.checked){{ refresh(); timer=setInterval(refresh,3000); }}
+        else if(timer){{ clearInterval(timer); timer=null; }}
+      }});
+    }})();
+    </script>"""
+    return page(body)
+
+
+@app.route("/api/logs")
+def api_logs():
+    s = uisettings.load_settings(CFG)
+    return jsonify({"tail": logkit.tail(CFG, 300),
+                    "level": s["log_level"],
+                    "retention_days": s["log_retention_days"],
+                    "files": logkit.list_log_files(CFG)})
+
+
+@app.route("/logs/level", methods=["POST"])
+def logs_set_level():
+    level = (request.form.get("level") or "").strip()
+    if level not in logkit.VALID_LEVELS:
+        flash("Invalid log level.")
+        return redirect(url_for("logs_page"))
+    uisettings.save_settings(CFG, {"log_level": level})
+    logkit.set_level(level)
+    LOG.info("log level changed — %s", logkit.kv(level=level))
+    flash(f"Log level set to '{level}'.")
+    return redirect(url_for("logs_page"))
+
+
+@app.route("/logs/retention", methods=["POST"])
+def logs_set_retention():
+    try:
+        days = max(1, min(3650, int(request.form.get("days", "14"))))
+    except ValueError:
+        flash("Retention must be a number of days.")
+        return redirect(url_for("logs_page"))
+    uisettings.save_settings(CFG, {"log_retention_days": days})
+    _apply_retention(days)
+    flash(f"Log retention set to {days} days. (Applies at the next daily rotation.)")
+    return redirect(url_for("logs_page"))
+
+
+@app.route("/logs/rotate", methods=["POST"])
+def logs_rotate():
+    s = uisettings.load_settings(CFG)
+    try:
+        ts = logkit.force_rotate(CFG, retention_days=s["log_retention_days"],
+                                 run_user=os.environ.get("ARTEXNX_RUN_USER", ""))
+        uisettings.save_settings(CFG, {"log_last_rotation": ts})
+        flash(f"Log rotated at {ts}.")
+    except Exception as e:  # noqa: BLE001
+        LOG.error("forced rotation failed — %s", logkit.kv(error=str(e)), exc_info=True)
+        flash(f"Rotation failed: {e}")
+    return redirect(url_for("logs_page"))
+
+
+@app.route("/logs/file/<name>")
+def log_download(name):
+    path = logkit.safe_log_path(CFG, name)
+    if not path:
+        flash("No such log file."); return redirect(url_for("logs_page"))
+    try:
+        data = logkit.read_log_bytes(path)   # decompresses .gz
+    except OSError as e:  # noqa: BLE001
+        flash(f"Could not read log: {e}"); return redirect(url_for("logs_page"))
+    dl_name = name[:-3] if name.endswith(".gz") else name
+    return Response(data, mimetype="text/plain",
+                    headers={"Content-Disposition": f"attachment; filename={dl_name}"})
+
+
+if __name__ == "__main__":
+    bind = _BIND
+    port = int(os.environ.get("ARTEXNX_WEB_PORT", "8787"))
+    # Fail-safe: never expose an unauthenticated control panel off loopback.
+    if not _LOOPBACK and not webauth.auth_is_configured(AUTH_FILE, WEB_PASSWORD):
+        sys.exit(
+            "[webui] REFUSING TO START: bound to %s (not loopback) with no "
+            "credentials.\n"
+            "        Set a password:  python3 scripts/reset-auth.py --user NAME "
+            "--password PASS\n"
+            "        or set ARTEXNX_WEB_PASSWORD, or bind to 127.0.0.1.\n" % bind)
+    _ensure_worker()
+    _ensure_watchdog()
+    authmsg = ("auth: ON (user=%s)" % _display_user()) if _auth_required() \
+        else "auth: off (loopback only)"
+    print(f"[webui] http://{bind}:{port}  (db={CFG['db_path']})  {authmsg}")
+    app.run(host=bind, port=port, debug=False)

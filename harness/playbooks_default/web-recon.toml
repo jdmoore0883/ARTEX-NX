@@ -1,0 +1,59 @@
+name = "web-recon"
+version = "1.0.0"
+description = "Standard enumeration fan-out for an HTTP/HTTPS service, plus parameter-level tests for endpoints. Mirrors AutoRecon's 'web service discovered -> run the usual web tools' chain. Edit freely."
+
+[[rule]]
+id = "web-whatweb"
+name = "Fingerprint web technology"
+enabled = true
+origin = "builtin"
+when = { asset_kind = "service", service = "http|https" }
+then = { tool = "whatweb", args = { target = "{url}" } }
+
+[[rule]]
+id = "web-httpx"
+name = "HTTP probe (title / tech / status)"
+enabled = true
+origin = "builtin"
+when = { asset_kind = "service", service = "http|https" }
+then = { tool = "httpx", args = { target = "{url}" } }
+
+[[rule]]
+id = "web-katana"
+name = "Crawl for endpoints"
+enabled = true
+origin = "builtin"
+when = { asset_kind = "service", service = "http|https" }
+then = { tool = "katana", args = { target = "{url}" } }
+
+[[rule]]
+id = "web-nuclei"
+name = "Template-based vulnerability scan"
+enabled = true
+origin = "builtin"
+when = { asset_kind = "service", service = "http|https" }
+then = { tool = "nuclei", args = { target = "{url}" } }
+
+[[rule]]
+id = "web-ffuf"
+name = "Content discovery (seclists)"
+enabled = true
+origin = "builtin"
+when = { asset_kind = "service", service = "http|https" }
+then = { tool = "ffuf", args = { target = "{url}" } }
+
+[[rule]]
+id = "endpoint-dalfox"
+name = "XSS test on a parameterized endpoint"
+enabled = true
+origin = "builtin"
+when = { asset_kind = "endpoint", has_param = true }
+then = { tool = "dalfox", args = { target = "{value}" } }
+
+[[rule]]
+id = "endpoint-sqlmap"
+name = "SQL injection test on a parameterized endpoint"
+enabled = true
+origin = "builtin"
+when = { asset_kind = "endpoint", has_param = true }
+then = { tool = "sqlmap", args = { target = "{value}" } }

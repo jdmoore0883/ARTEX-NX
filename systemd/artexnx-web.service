@@ -1,0 +1,38 @@
+[Unit]
+# ARTEX-NX harness + WebUI (the harness runs in-process, so this one service
+# covers the orchestrator too).
+#
+# Reference/template unit. The installers generate an equivalent one automatically;
+# use this only for a manual install. Replace the @PLACEHOLDERS@ and copy it to
+# /etc/systemd/system/artexnx-web.service (mode 600 — it holds the WebUI password).
+Description=ARTEX-NX harness + WebUI
+After=network-online.target artexnx-agent.service
+Wants=artexnx-agent.service
+
+[Service]
+Type=simple
+# IMPORTANT: must be the user who ran `claude` login, so the reasoning backend
+# (Claude Code CLI) is authenticated for this service.
+User=@RUN_USER@
+# @PREFIX@ is the install root, e.g. /opt/artexnx
+WorkingDirectory=@PREFIX@
+Environment=ARTEXNX_CONFIG=@PREFIX@/config.json
+# --- WebUI binding ---
+#   127.0.0.1 = loopback only (reach via SSH tunnel)
+#   0.0.0.0   = all interfaces (remotely accessible; a password is then REQUIRED)
+Environment=ARTEXNX_WEB_BIND=127.0.0.1
+Environment=ARTEXNX_WEB_PORT=8787
+# --- WebUI authentication (HTTP Basic) ---
+# Required when off loopback; the app refuses to start on 0.0.0.0 with no password.
+Environment=ARTEXNX_WEB_USER=operator
+Environment=ARTEXNX_WEB_PASSWORD=@WEB_PASSWORD@
+# Default WebUI theme (any name in webui/themes/, e.g. dark, light):
+Environment=ARTEXNX_WEB_THEME=dark
+# To drive a local model instead of the Claude Code CLI, uncomment:
+# Environment=ARTEXNX_LLM_CMD=ollama run llama3
+ExecStart=/usr/bin/python3 @PREFIX@/webui/app.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

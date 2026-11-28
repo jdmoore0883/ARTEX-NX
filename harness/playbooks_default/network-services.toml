@@ -1,0 +1,67 @@
+name = "network-services"
+version = "1.0.0"
+description = "Service-specific probes for common non-web ports, driven through nmap's NSE scripts (nmap is always in the tool catalogue, so no extra binaries are required). One rule per service; edit the scripts to taste."
+
+[[rule]]
+id = "ftp-anon"
+name = "FTP anonymous + version"
+enabled = true
+origin = "builtin"
+when = { asset_kind = "service", service = "ftp" }
+then = { tool = "nmap", args = { target = "{host}", flags = "-sV -p {port} --script ftp-anon" } }
+
+[[rule]]
+id = "ssh-enum"
+name = "SSH algorithms + auth methods"
+enabled = true
+origin = "builtin"
+when = { asset_kind = "service", service = "ssh" }
+then = { tool = "nmap", args = { target = "{host}", flags = "-sV -p {port} --script ssh2-enum-algos,ssh-auth-methods" } }
+
+[[rule]]
+id = "smtp-enum"
+name = "SMTP commands + open-relay check"
+enabled = true
+origin = "builtin"
+when = { asset_kind = "service", service = "smtp" }
+then = { tool = "nmap", args = { target = "{host}", flags = "-sV -p {port} --script smtp-commands,smtp-open-relay" } }
+
+[[rule]]
+id = "dns-recursion"
+name = "DNS recursion check"
+enabled = true
+origin = "builtin"
+when = { asset_kind = "service", service = "dns" }
+then = { tool = "nmap", args = { target = "{host}", flags = "-sV -p {port} --script dns-recursion" } }
+
+[[rule]]
+id = "smb-enum"
+name = "SMB OS / shares / security mode"
+enabled = true
+origin = "builtin"
+when = { asset_kind = "service", service = "smb" }
+then = { tool = "nmap", args = { target = "{host}", flags = "-sV -p {port} --script smb-os-discovery,smb-enum-shares,smb-security-mode" } }
+
+[[rule]]
+id = "rdp-info"
+name = "RDP NTLM info"
+enabled = true
+origin = "builtin"
+when = { asset_kind = "service", service = "rdp" }
+then = { tool = "nmap", args = { target = "{host}", flags = "-sV -p {port} --script rdp-ntlm-info" } }
+
+[[rule]]
+id = "mysql-info"
+name = "MySQL info + empty-password check"
+enabled = true
+origin = "builtin"
+when = { asset_kind = "service", service = "mysql" }
+then = { tool = "nmap", args = { target = "{host}", flags = "-sV -p {port} --script mysql-info,mysql-empty-password" } }
+
+[[rule]]
+id = "redis-info"
+name = "Redis info (unauth check)"
+enabled = true
+origin = "builtin"
+when = { asset_kind = "service", service = "redis" }
+then = { tool = "nmap", args = { target = "{host}", flags = "-sV -p {port} --script redis-info" } }

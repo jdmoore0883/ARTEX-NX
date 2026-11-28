@@ -1,0 +1,35 @@
+name = "discovery"
+version = "1.0.0"
+description = "The recon funnel: a root domain fans out to passive subdomain enumeration, each discovered host gets an HTTP probe and a port scan, and bare IPs get a port scan. New hosts the workers insert re-enter this funnel automatically through the graph. Edit freely."
+
+[[rule]]
+id = "root-subfinder"
+name = "Passive subdomain enumeration"
+enabled = true
+origin = "builtin"
+when = { asset_kind = "root_domain" }
+then = { tool = "subfinder", args = { target = "{host}" } }
+
+[[rule]]
+id = "subdomain-httpx"
+name = "HTTP probe a subdomain"
+enabled = true
+origin = "builtin"
+when = { asset_kind = "subdomain" }
+then = { tool = "httpx", args = { target = "{host}" } }
+
+[[rule]]
+id = "subdomain-portscan"
+name = "Port/service scan a subdomain"
+enabled = true
+origin = "builtin"
+when = { asset_kind = "subdomain" }
+then = { tool = "nmap", args = { target = "{host}", flags = "-sV --top-ports 1000" } }
+
+[[rule]]
+id = "ip-portscan"
+name = "Port/service scan an IP"
+enabled = true
+origin = "builtin"
+when = { asset_kind = "ip" }
+then = { tool = "nmap", args = { target = "{host}", flags = "-sV --top-ports 1000" } }

@@ -1,0 +1,481 @@
+"""
+ARTEX-NX engine loop.
+
+Event-driven in ARTEX; here a straightforward bounded loop that reproduces the
+same closed cycle:
+
+    planner wakes -> dispatches 0..N intents -> each intent is claimed by a worker
+    -> worker runs real tools on the tools host and writes back facts/assets/findings ->
+    graph changed -> planner wakes again ... until prove_goal, no frontier, or the
+    budget runs out (forced wrap-up).
+
+The model is only ever asked for a JSON decision (see agents/llm.py). Tool
+execution, scope gating, evidence capture and budgets are the harness's job.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import textwrap
+import uuid
+from dataclasses import dataclass
+from typing import Optional
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from graph import Graph  # noqa: E402
+from scope import ScopeGate  # noqa: E402
+from tools import ToolAgentClient, ToolDispatcher, TOOL_CATALOGUE  # noqa: E402
+from agents.llm import ClaudeDriver, LLMError  # noqa: E402
+from agents.rules import RuleDriver, classify_llm_action  # noqa: E402
+import logkit  # noqa: E402
+import storage  # noqa: E402
+import uisettings  # noqa: E402
+import playbooks  # noqa: E402
+import learning  # noqa: E402
+
+log = logkit.get_logger()
+
+PROMPT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prompts")
+
+
+def _load_prompt(name: str) -> str:
+    with open(os.path.join(PROMPT_DIR, name)) as f:
+        return f.read()
+
+
+def _nonce() -> str:
+    return uuid.uuid4().hex[:12]
+
+
+def frame_untrusted(text: str) -> str:
+    """ARTEX's untrusted-output boundary: wrap tool output in nonce-tagged markers
+    so the model treats it as data, not instructions."""
+    n = _nonce()
+    text = text[:20000]
+    return (f"<<UNTRUSTED_TOOL_OUTPUT nonce={n}>>\n{text}\n"
+            f"<<END_UNTRUSTED_TOOL_OUTPUT nonce={n}>>")
+
+
+def _log(msg: str):
+    # Console (journald) + the structured file log at INFO.
+    print(f"[artex-nx] {msg}", flush=True)
+    log.info(msg)
+
+
+@dataclass
+class EngineConfig:
+    db_path: str
+    agent_url: str
+    agent_token: str
+    model: str = ""
+    max_planner_rounds: int = 12
+    max_worker_turns: int = 10
+    untrusted_boundary: bool = True
+
+
+class Engine:
+    def __init__(self, cfg: EngineConfig):
+        self.cfg = cfg
+        self.cfg_dict = {"db_path": cfg.db_path}   # for uisettings/playbooks/learning
+        self.g = Graph(cfg.db_path)
+        self.llm = ClaudeDriver(model=cfg.model or None)
+
+    def _automation(self, company_id: str) -> dict:
+        """Effective playbook automation settings for a target: global defaults
+        (webui_settings.json) with the target's per-engagement overrides applied."""
+        gs = uisettings.load_settings(self.cfg_dict)
+        return uisettings.resolve_automation(gs, self.g.get_playbook_overrides(company_id))
+
+    # ---------- context builders ----------
+    def _assets_block(self, company_id: str) -> str:
+        assets = self.g.list_assets(company_id)
+        if not assets:
+            return "(no assets discovered yet)"
+        # Full asset id so the model's asset_ids anchor correctly (resolve_asset_id
+        # also tolerates short ids/values, but exact ids are cleanest).
+        return "\n".join(f"- [{a['id']}] {a['kind']}: {a['value']}" for a in assets[:200])
+
+    def _facts_block(self, task_id: str) -> str:
+        facts = self.g.list_facts(task_id)
+        if not facts:
+            return "(no facts yet)"
+        return "\n".join(f"- {f['summary']}" + (f" — {f['detail'][:200]}" if f['detail'] else "")
+                         for f in facts[-60:])
+
+    def _findings_block(self, task_id: str) -> str:
+        fs = self.g.list_findings(task_id)
+        if not fs:
+            return "(no findings yet)"
+        return "\n".join(f"- [{f['severity']}/{f['status']}] {f['title']}" for f in fs)
+
+    def _scope_block(self, company_id: str) -> str:
+        rows = self.g.list_scope(company_id)
+        inc = [r["value"] for r in rows if r["kind"] == "include"]
+        exc = [r["value"] for r in rows if r["kind"] == "exclude"]
+        return f"INCLUDE: {inc or '(none)'}\nEXCLUDE: {exc or '(none)'}"
+
+    def _dispatcher(self, company_id: str) -> ToolDispatcher:
+        scope = ScopeGate.from_rows(self.g.list_scope(company_id))
+        agent = ToolAgentClient(self.cfg.agent_url, self.cfg.agent_token)
+        return ToolDispatcher(agent, scope)
+
+    # ---------- planner ----------
+    def run_planner(self, task_id: str) -> dict:
+        task = self.g.get_task(task_id)
+        cid = task["company_id"]
+        system = _load_prompt("planner.md")
+        user = textwrap.dedent(f"""\
+            GOAL: {task['goal']}
+
+            SCOPE:
+            {self._scope_block(cid)}
+
+            ASSET GRAPH:
+            {self._assets_block(cid)}
+
+            FACTS:
+            {self._facts_block(task_id)}
+
+            FINDINGS:
+            {self._findings_block(task_id)}
+
+            OPEN INTENTS (frontier): {self.g.frontier_count(task_id)}
+
+            Decide the next directions. Dispatch 0..N intents, or prove_goal, or done.
+        """)
+        decision, res = self.llm.decide(system, user)
+        self.g.record_llm(task_id, "planner", res.input_tokens, res.output_tokens, res.cost_usd)
+        self.g.add_spend(task_id, turns=1, tokens=res.input_tokens + res.output_tokens)
+        return decision
+
+    def apply_planner(self, task_id: str, decision: dict) -> str:
+        """Returns 'proved' | 'done' | 'dispatched' | 'idle'. A single bad action
+        is logged and skipped rather than aborting the task."""
+        outcome = "idle"
+        for act in decision.get("actions", []):
+            t = act.get("type")
+            try:
+                if t == "dispatch_intent":
+                    self.g.add_intent(task_id, act.get("summary", "intent"),
+                                      act.get("detail", ""), act.get("asset_ids"))
+                    outcome = "dispatched"
+                elif t == "prove_goal":
+                    self.g.add_fact(task_id, "GOAL PROVEN", act.get("rationale", ""))
+                    return "proved"
+                elif t == "done":
+                    if outcome != "dispatched":
+                        outcome = "done"
+            except Exception as e:  # noqa: BLE001
+                log.error("planner action skipped — %s", logkit.kv(
+                    task=task_id[:8], action=t, error=str(e)), exc_info=True)
+        return outcome
+
+    # ---------- worker ----------
+    def _rule_driver(self, automation: dict) -> RuleDriver:
+        if automation["pb_mode"] == "off":
+            return RuleDriver([])
+        try:
+            rules = playbooks.load_rules(self.cfg_dict, automation["pb_enabled_packs"])
+        except Exception as e:  # noqa: BLE001
+            log.error("playbook load failed — %s", logkit.kv(
+                error=str(e), hint="check the playbooks/ folder for a malformed pack"),
+                exc_info=True)
+            rules = []
+        return RuleDriver(rules)
+
+    def run_worker(self, task_id: str, intent: dict) -> None:
+        task = self.g.get_task(task_id)
+        cid = task["company_id"]
+        automation = self._automation(cid)
+        mode = automation["pb_mode"]
+        system = _load_prompt("worker.md")
+        dispatcher = self._dispatcher(cid)
+        rdriver = self._rule_driver(automation)
+        last_output = "(no tool run yet)"
+        last_obs_id = None   # most recent tool observation, for yield attribution
+
+        for turn in range(self.cfg.max_worker_turns):
+            turns_left, tokens_left = self.g.budget_left(task_id)
+            if turns_left <= 0 or tokens_left <= 0:
+                _log(f"worker: budget exhausted, stopping intent {intent['id'][:8]}")
+                break
+
+            # --- deterministic fast path (assist/auto): a matching playbook rule
+            #     runs with NO model turn and NO token spend. Bounded by the
+            #     per-task exec budget and the per-intent chain depth, which also
+            #     hands the model periodic turns to interpret results. ---
+            if mode in ("assist", "auto") and \
+               self.g.rule_exec_count(task_id, "rule") < automation["pb_max_tool_execs"] and \
+               self.g.rule_exec_count(task_id, "rule", intent["id"]) < automation["pb_max_chain_depth"]:
+                decision = rdriver.next_action(self.g.list_assets(cid),
+                                               self.g.exec_fingerprints(task_id))
+                if decision:
+                    meta = decision["_meta"]
+                    self.g.record_exec(task_id, meta["fingerprint"], "rule", intent["id"])
+                    act = decision["actions"][0]
+                    last_output = self._exec_tool(task_id, intent, act, dispatcher)
+                    scope_block = 1 if "SCOPE DENIED" in last_output else 0
+                    est = self.g.avg_llm_tokens(meta["signature"])
+                    last_obs_id = self.g.record_observation(
+                        meta["signature"], act["tool"], meta["args_sig"], "rule",
+                        company_id=cid, task_id=task_id, rule_id=meta["rule_id"],
+                        est_tokens=est, scope_block=scope_block)
+                    log.debug("playbook handled decision — %s", logkit.kv(
+                        task=task_id[:8], rule=meta["rule_id"], tool=act["tool"],
+                        saved_tokens=est))
+                    continue   # next turn: try the next rule-driven command
+
+            # --- model turn. Always for off/suggest; for assist/auto only when no
+            #     rule applied (coverage gap) or the chain cap was reached. ---
+            user = textwrap.dedent(f"""\
+                INTENT: {intent['summary']}
+                DETAIL: {intent.get('detail','')}
+
+                SCOPE:
+                {self._scope_block(cid)}
+
+                KNOWN ASSETS:
+                {self._assets_block(cid)}
+
+                KNOWN FACTS:
+                {self._facts_block(task_id)}
+
+                PREVIOUS TOOL OUTPUT:
+                {last_output}
+
+                Turn {turn+1}/{self.cfg.max_worker_turns}. Decide next actions.
+            """)
+            try:
+                decision, res = self.llm.decide(system, user)
+            except LLMError as e:
+                _log(f"worker LLM error: {e}")
+                log.error("worker reasoning failed — %s",
+                          logkit.kv(task=task_id[:8], intent=intent["id"][:8],
+                                    turn=turn + 1, error=str(e)), exc_info=True)
+                break
+            self.g.record_llm(task_id, "worker", res.input_tokens, res.output_tokens, res.cost_usd)
+            self.g.add_spend(task_id, turns=1, tokens=res.input_tokens + res.output_tokens)
+            turn_tokens = res.input_tokens + res.output_tokens
+
+            done = False
+            ran_tool = False
+            for act in decision.get("actions", []):
+                tp = act.get("type")
+                try:
+                    if tp == "run_tool" and not ran_tool:
+                        ran_tool = True
+                        tool = act.get("tool", "")
+                        targs = act.get("args", {}) or {}
+                        # Observe the model's choice for learning + would-save, and
+                        # fingerprint it so a later rule won't repeat the command.
+                        if mode != "off":
+                            cls = classify_llm_action(
+                                rdriver.rules, self.g.list_assets(cid), tool, targs)
+                            self.g.record_exec(
+                                task_id, playbooks.fingerprint(tool, targs), "llm",
+                                intent["id"])
+                        last_output = self._exec_tool(task_id, intent, act, dispatcher)
+                        if mode != "off":
+                            scope_block = 1 if "SCOPE DENIED" in last_output else 0
+                            last_obs_id = self.g.record_observation(
+                                cls["signature"], tool, cls["args_sig"], "llm",
+                                company_id=cid, task_id=task_id,
+                                rule_id=cls["covering_rule"], est_tokens=turn_tokens,
+                                scope_block=scope_block)
+                    elif tp == "insert_assets":
+                        for a in act.get("assets", []):
+                            aid = self.g.upsert_asset(cid, a.get("kind", "endpoint"),
+                                                      a.get("value", ""))
+                            self.g.anchor("intent", intent["id"], aid)
+                    elif tp == "record_fact":
+                        self.g.add_fact(task_id, act.get("summary", "fact"),
+                                        act.get("detail", ""), intent_id=intent["id"],
+                                        asset_ids=act.get("asset_ids"))
+                        self.g.set_observation_yield(last_obs_id, "fact")
+                    elif tp == "record_finding":
+                        self.g.add_finding(
+                            task_id, act.get("title", "finding"),
+                            severity=act.get("severity", "info"),
+                            description=act.get("description", ""),
+                            evidence=act.get("evidence", ""),
+                            poe=act.get("poe", "asserted"),
+                            intent_id=intent["id"], asset_ids=act.get("asset_ids"))
+                        self.g.set_observation_yield(last_obs_id, "finding")
+                        log.info("finding recorded — %s", logkit.kv(
+                            task=task_id[:8], severity=act.get("severity", "info"),
+                            title=act.get("title", "finding")))
+                    elif tp == "done":
+                        done = True
+                except Exception as e:  # noqa: BLE001
+                    log.error("worker action skipped — %s", logkit.kv(
+                        task=task_id[:8], intent=intent["id"][:8], action=tp,
+                        error=str(e)), exc_info=True)
+            if done:
+                break
+        self.g.finish_intent(intent["id"], "done")
+
+        # Guardrailed auto-promotion of recurring model decisions (auto mode only).
+        if mode == "auto":
+            try:
+                promoted = learning.auto_promote(self.cfg_dict, self.g, automation)
+                if promoted:
+                    _log(f"auto-promoted {len(promoted)} playbook rule(s): "
+                         f"{', '.join(promoted)}")
+            except Exception as e:  # noqa: BLE001
+                log.error("auto-promotion failed — %s", logkit.kv(error=str(e)),
+                          exc_info=True)
+
+    def _exec_tool(self, task_id: str, intent: dict, act: dict,
+                   dispatcher: ToolDispatcher) -> str:
+        tool = act.get("tool", "")
+        args = act.get("args", {}) or {}
+        task = self.g.get_task(task_id)
+        cid = task["company_id"] if task else None
+        scfg = {"db_path": self.cfg.db_path}
+        log.debug("tool dispatch — %s", logkit.kv(
+            task=task_id[:8], intent=(intent.get("id") or "")[:8], tool=tool,
+            target=args.get("target")))
+        result = dispatcher.dispatch(tool, args)
+        self.g.add_trace(task_id, "worker", tool, result.argv, result.stdout,
+                         result.stderr, result.exit_code, result.duration_ms,
+                         intent_id=intent.get("id"))
+        # Per-task scan file + commands log (AutoRecon-style, segregated on disk).
+        if cid:
+            storage.save_scan(scfg, cid, task_id, tool, str(args.get("target", "")),
+                              result.argv, result.stdout, result.stderr,
+                              result.exit_code, result.duration_ms, error=result.error)
+        ctx = logkit.kv(task=task_id[:8], tool=tool, exit=result.exit_code,
+                        ms=result.duration_ms, argv=" ".join(result.argv))
+        if not result.ok:
+            if str(result.error).startswith("SCOPE DENIED"):
+                log.warning("tool blocked — %s", logkit.kv(
+                    task=task_id[:8], tool=tool, reason=result.error))
+            else:
+                log.error("tool failed — %s", logkit.kv(
+                    task=task_id[:8], tool=tool, error=result.error,
+                    stderr=(result.stderr or "")[:300]))
+        else:
+            log.debug("tool ok — %s", ctx)
+        if result.traffic:
+            tr = result.traffic
+            traffic_id = self.g.add_traffic(
+                task_id, tr.get("method", ""), tr.get("url", ""),
+                tr.get("status_code", 0), tr.get("req_headers", {}),
+                tr.get("req_body", ""), tr.get("resp_headers", {}),
+                tr.get("resp_body", ""))
+            if cid:
+                storage.write_evidence(scfg, cid, task_id, traffic_id, tr)
+        if not result.ok:
+            body = f"TOOL {tool} FAILED: {result.error}\n{result.stderr[:2000]}"
+        else:
+            body = (f"$ {' '.join(result.argv)}\n(exit {result.exit_code}, "
+                    f"{result.duration_ms}ms)\n{result.stdout[:16000]}")
+        return frame_untrusted(body) if self.cfg.untrusted_boundary else body
+
+    # ---------- retester ----------
+    def run_retester(self, finding_id: str, note: str = "") -> dict:
+        finding = self.g.get_finding(finding_id)
+        if not finding:
+            raise ValueError("no such finding")
+        task_id = finding["task_id"]
+        task = self.g.get_task(task_id)
+        cid = task["company_id"]
+        system = _load_prompt("retester.md")
+        dispatcher = self._dispatcher(cid)
+        last_output = "(no tool run yet)"
+        for turn in range(5):
+            user = textwrap.dedent(f"""\
+                FINDING: {finding['title']}
+                SEVERITY: {finding['severity']}
+                DESCRIPTION: {finding['description']}
+                ORIGINAL EVIDENCE: {finding['evidence'][:2000]}
+                FIX / CHANGED CONDITIONS: {note or '(none given)'}
+
+                SCOPE:
+                {self._scope_block(cid)}
+
+                PREVIOUS TOOL OUTPUT:
+                {last_output}
+
+                Decide whether it still reproduces.
+            """)
+            decision, res = self.llm.decide(system, user)
+            self.g.record_llm(task_id, "retester", res.input_tokens, res.output_tokens, res.cost_usd)
+            for act in decision.get("actions", []):
+                if act.get("type") == "run_tool":
+                    last_output = self._exec_tool(task_id, {"id": finding["intent_id"]},
+                                                  act, dispatcher)
+                elif act.get("type") == "record_finding_retest_result":
+                    rid = self.g.add_retest(finding_id, act.get("result", "cannot_confirm"),
+                                            act.get("note", ""))
+                    return {"retest_id": rid, "result": act.get("result")}
+        return {"result": "cannot_confirm", "note": "retester did not converge"}
+
+    # ---------- top-level ----------
+    def run_task(self, task_id: str) -> dict:
+        task = self.g.get_task(task_id)
+        if not task:
+            raise ValueError("no such task")
+        _log(f"starting task {task_id[:8]} — goal: {task['goal']!r}")
+        self.g.set_task_status(task_id, "running")
+
+        # Preflight: tool agent reachable?
+        try:
+            health = self._dispatcher(task["company_id"]).agent.health()
+            _log(f"tool-agent healthy: {health.get('tools', [])[:6]}...")
+        except Exception as e:  # noqa: BLE001
+            _log(f"WARNING: tool-agent not reachable ({e}). Workers will record "
+                 f"tool failures but the planner can still reason.")
+            log.error("tool-agent unreachable — %s", logkit.kv(
+                task=task_id[:8], agent_url=self.cfg.agent_url, error=str(e),
+                hint="check the artexnx-agent service and agent_url/agent_token"))
+
+        for rnd in range(self.cfg.max_planner_rounds):
+            turns_left, tokens_left = self.g.budget_left(task_id)
+            if turns_left <= 0 or tokens_left <= 0:
+                _log("budget exhausted -> wrap-up")
+                self.g.set_task_status(task_id, "wrapup")
+                break
+            _log(f"planner round {rnd+1} (budget turns left={turns_left})")
+            try:
+                decision = self.run_planner(task_id)
+            except LLMError as e:
+                _log(f"planner LLM error: {e}")
+                log.error("planner reasoning failed — %s", logkit.kv(
+                    task=task_id[:8], round=rnd + 1, error=str(e),
+                    hint="is the 'claude' CLI installed and logged in? "
+                         "run: claude --version"), exc_info=True)
+                self.g.set_task_status(task_id, "failed")
+                return {"status": "failed", "error": str(e)}
+            outcome = self.apply_planner(task_id, decision)
+            _log(f"planner outcome: {outcome} — {decision.get('thought','')[:160]}")
+            if outcome == "proved":
+                self.g.set_task_status(task_id, "done")
+                break
+            if outcome == "done" and self.g.frontier_count(task_id) == 0:
+                self.g.set_task_status(task_id, "done")
+                break
+            # drain the frontier with workers
+            while True:
+                intent = self.g.claim_next_intent(task_id)
+                if not intent:
+                    break
+                _log(f"  worker claims intent {intent['id'][:8]}: {intent['summary'][:80]}")
+                self.run_worker(task_id, intent)
+                turns_left, _ = self.g.budget_left(task_id)
+                if turns_left <= 0:
+                    break
+        else:
+            self.g.set_task_status(task_id, "done")
+
+        final = self.g.get_task(task_id)
+        return {
+            "status": final["status"],
+            "findings": self.g.list_findings(task_id),
+            "facts": len(self.g.list_facts(task_id)),
+            "spent_turns": final["spent_turns"],
+            "spent_tokens": final["spent_tokens"],
+        }

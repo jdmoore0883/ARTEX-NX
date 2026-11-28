@@ -1,0 +1,10 @@
+[Unit]
+# ARTEX-NX daily log rotation (reference/template — the installer generates this).
+# Runs logrotate AS THE RUN USER against ARTEX-NX's own conf, so the WebUI can
+# change retention (by rewriting @PREFIX@/logrotate.conf) without root.
+Description=ARTEX-NX log rotation
+
+[Service]
+Type=oneshot
+User=@RUN_USER@
+ExecStart=/usr/sbin/logrotate --state @PREFIX@/logs/.logrotate.state @PREFIX@/logrotate.conf

@@ -1,0 +1,335 @@
+# Changelog
+
+All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
+file and is read at runtime by `harness/version.py`. **Bump it on every change**
+(semantic versioning: MAJOR.MINOR.PATCH).
+
+## 0.21.0 — 2026-11-28
+
+- **Playbooks rule suggestions: in-place actions, pagination, and bulk select.**
+  Promote/dismiss now happen over AJAX — no page reload and no jump back to the
+  top; the candidates list just updates in place. Added a **Show N per page**
+  selector (5–100 / All, remembered) with Prev / numbered / Next pagination, a
+  checkbox per suggestion plus a select-all, and **Promote selected** /
+  **Dismiss selected** mass-action buttons (selection persists across pages). New
+  endpoints: `GET /api/playbooks/candidates` and
+  `POST /api/playbooks/candidates/action` (single or bulk). The old form POST
+  routes remain for compatibility.
+
+## 0.20.0 — 2026-11-28
+
+- **Tasks table: explicit ordering + pagination.** The All-tasks list is ordered
+  running → queued (in run order) → finished, with finished tasks newest-first
+  (most recently completed at the top, down to the oldest). Added a **Show N per
+  page** selector (5 / 10 / 15 / 20 / 25 / 50 / 100 / All; remembered per browser)
+  and page navigation (Prev / numbered pages / Next, with a "N tasks · page X of
+  Y" readout). Paging is client-side over the live-polled data, so it stays in
+  sync without extra round-trips.
+
+## 0.19.0 — 2026-11-28
+
+- **Tasks page: a drag-and-drop run queue.** A new **Run queue** card shows the
+  running task (pinned on top) and the queued tasks in run order; drag a queued
+  task to move it earlier or later. The worker now takes the next task from the
+  head of the (reorderable) queue, so the new order takes effect immediately.
+  Reordering is saved via `POST /api/queue/reorder`. The **All tasks** table is
+  also ordered by the queue (running → queued by position → the rest, newest
+  first).
+- **Completed tasks show their finish time.** On a finished task (done / failed /
+  stopped / interrupted), the detail page now shows e.g. "Completed 2026-11-28
+  15:51" instead of a live "last activity … ago"; running/queued tasks still show
+  live activity.
+
+## 0.18.3 — 2026-11-28
+
+- **Bulk scope import.** The Scope card on a target now takes a file upload to add
+  many scope rules at once. One entry per line (or comma/space separated);
+  domains, `*.wildcards`, CIDRs, IPs or URLs. Blank lines and `#` comments are
+  ignored, a default include/exclude kind is chosen per import, and a line or token
+  may start with `+`/`include` or `-`/`exclude` to override it. Duplicates are
+  skipped and the result is reported (added / duplicates / capped at 5000).
+
+## 0.18.2 — 2026-11-28
+
+- **Tasks auto-start on creation.** Creating a task (from a target or the Tasks
+  tab) now starts it immediately when no other task is running, or queues it when
+  one is — no separate "Run" click needed. Runs stay serialized through the single
+  worker, so the queue still guarantees one engagement runs at a time. The flash
+  message says whether it started or was queued (with its position). The manual Run
+  / Restart-continue controls are unchanged.
+
+## 0.18.1 — 2026-11-28
+
+- **Simpler target deletion.** Deleting a target/engagement now uses a plain
+  browser "Are you sure?" confirmation instead of making you type the target name.
+  The server-side name-match check was removed accordingly (the confirm dialog is
+  the guard). Deletion still removes the target and all its data.
+
+## 0.18.0 — 2026-11-28
+
+- **Unified installer.** The three installers are merged into one top-level
+  `install.sh` with modes:
+  - `--all` — all-in-one on a single host (tool agent on loopback + harness/WebUI;
+    both systemd services). Replaces `install-allinone.sh`.
+  - `--agent` — tool-execution agent only (binds `0.0.0.0`), for a separate tools
+    host. Replaces `tool-agent/install.sh`; offers the scanner toolchain inline.
+  - `--web` — harness + WebUI only, pointing at a remote agent via `--agent-url` /
+    `--agent-token`. Installs the `artexnx-web` service.
+  - **No flags → interactive menu.** Also `--dry-run` (print the plan, change
+    nothing), `--yes` (non-interactive), and flags for prefix/bind/port/user/
+    password/agent-port (the matching `ARTEXNX_*` env vars still work too).
+  - `install-allinone.sh` and `tool-agent/install.sh` are now thin **deprecated
+    forwarders** to the unified script (old commands keep working; safe to delete).
+  - Docs updated (README, docs/INSTALL.md, systemd/README.md). New installs also
+    pre-create the `playbooks/` data folder.
+
+## 0.17.0 — 2026-11-28
+
+- **Playbooks: a deterministic token-reduction engine.** Rules handle the
+  mechanical recon fan-out (service discovered → run the usual tools) with **no
+  model turn**, so Claude tokens go to judgement, not routine scanning. Inspired
+  by AutoRecon's service→plugin chaining, but expressed as an alternative
+  *reasoner*: a new **RuleDriver** (`harness/agents/rules.py`) emits the same JSON
+  decisions the harness already executes and is consulted **before** the LLM in
+  the worker loop; the model is the fallback for whatever no rule covers. Every
+  invariant is preserved — rules pass the same scope gate, budgets, evidence
+  capture and untrusted-output boundary; the model never gains standing tool
+  authority.
+  - **Packs** (`harness/playbooks.py`): shareable rule files (TOML preferred,
+    JSON accepted) in a `playbooks/` folder next to the database. A rule is
+    `when = { … }` (AND-ed predicates over a normalized asset) → `then = { tool,
+    args }` with `{host}/{port}/{url}/…` templating. No read-only packs: the
+    shipped defaults (`web-recon`, `network-services`, `discovery`) are **seeded
+    as ordinary, editable packs**, with a `.seeded.json` version+checksum manifest
+    for a future upgrade process. Export/import/clone/create/delete from the UI.
+  - **Automation modes**, per engagement (global default inherited unless
+    overridden): `off` (pure LLM) · `suggest` (shadow — rules only observe and
+    propose, nothing changes) · `assist` (rules run deterministically, LLM fills
+    gaps — where tokens actually drop) · `auto` (assist + guardrailed
+    self-promotion). Bounded by a per-task exec budget and a per-intent chain
+    depth (which also hands the model periodic turns to interpret results).
+  - **Learning.** Every tool decision is recorded as an anonymous
+    `(signature → action)` observation. Recurring **uncovered** model decisions
+    become **candidates** you can **promote** to a rule (written to the editable
+    `learned` pack) or **dismiss** — the same propose-then-confirm shape as the
+    finding lifecycle. In `auto` mode a candidate self-promotes only within your
+    thresholds (min times seen N, min distinct targets M, max scope-blocks, and an
+    allowlisted-tools filter), all editable globally and per engagement.
+  - **Command dedup** (`playbook_exec` fingerprints) so chains and
+    restart/continue never re-run an identical command.
+  - **Playbooks WebUI page**: a token-saved KPI header, global automation
+    defaults, a pack editor (clone of the report-template editor), import/export,
+    and a candidates table with per-candidate token-saving stats. Per-target
+    **Automation / Playbooks** block on the target page. Help gains a Playbooks
+    section; tooltips cover every mode and threshold.
+  - New tables: `playbook_settings`, `rule_observations`, `playbook_exec`
+    (per-target overrides travel with target export/import).
+
+## 0.16.2 — 2026-11-28
+
+- **Anonymous-information convention documented.** CLAUDE.md (RULE 0), README, and
+  the report-template variable reference now state clearly that only anonymous /
+  placeholder data may be used anywhere in the project — code, docs, examples,
+  tests, UI placeholders, templates. Real engagement details live only in the
+  runtime database, never in the source tree. (No functional code change; the
+  source tree was verified to contain no real/personal identifiers.)
+
+## 0.16.1 — 2026-11-28
+
+- **Uninstaller** (`uninstall.sh`, shipped to the install prefix). Default mode
+  removes the application, systemd services, logrotate timer/config and the agent
+  env **but keeps customer data** (the database + every target's
+  scans/evidence/reports, located via `config.json`'s `db_path`). `--purge`
+  removes 100% of ARTEX-NX including all data (confirms by typing `PURGE`).
+  `--yes` skips prompts; `--prefix` overrides the install location.
+
+## 0.16.0 — 2026-11-27
+
+- **AutoRecon-style per-task scan storage.** Every command the engine runs is
+  saved as its own file under `targets/<id>/tasks/<task>/scans/`
+  (`NNN_<tool>_<host>.txt`), with a `_commands.log` listing every command run and
+  an `_errors.log` for failures. Captured HTTP exchanges go to the task's
+  `evidence/` folder. (Not surfaced in the WebUI — they live on disk and travel
+  with exports.)
+- **Reports saved per task.** A generated report is written into its task's
+  `reports/` folder, and the **Reports** tab now lists all previously generated
+  reports grouped by target → task, each openable/downloadable.
+- **Navigable export archive.** Exports are now a folder/file `.tar.gz` you can
+  browse — a top folder per target with `target.json`, one folder per task
+  (`task.json` + `scans/` + `evidence/` + `reports/`), `uploads/`, and a
+  `README.txt` — instead of one large JSON. Import reads the structure back,
+  remaps IDs, and restores every scan/evidence/report file into the new task
+  folders. Old flat bundles still import.
+
+## 0.15.0 — 2026-11-27
+
+- **Per-target data segregation.** Each target now has its own folder under
+  `data/targets/<id>/` holding its **scans/scan logs**, **evidence** (captured
+  request/response files), **reports**, logo, and exports. Relational data stays
+  isolated by target in the store.
+- **Export / import / delete** on the Targets page: **export** downloads a complete
+  plaintext bundle (`data.json` + the target's files as a `.tar.gz`); **import**
+  recreates it as a new, separate target with all IDs remapped (the original is
+  untouched); **delete** removes a target and all of its data (type-the-name
+  confirmation), cascading the database and deleting the folder.
+- **Findings grouped by target → task**, with a per-finding **status** dropdown
+  (open / verified / fixed / false_positive).
+- **Help** now documents the finding lifecycle (open → verified → fixed / false
+  positive), clearly marking which steps are automatic and which need your input.
+- **Active nav tab** is highlighted so the current page is obvious.
+- **Cleaner report output** — empty template sections no longer leave blank-line
+  gaps (the renderer collapses them).
+
+## 0.14.0 — 2026-11-27
+
+- **Sticky header** — the top nav now stays pinned while scrolling.
+- **Log viewer is static by default** so you can select text without it jumping.
+  Added a **Refresh** button and a **Live (auto-refresh)** checkbox for the old
+  auto-updating behavior; even in live mode it won't clobber an active selection.
+- **Force log rotation** button on the Logs page. The rotation timestamp is shown
+  next to the control (Last forced rotation) and written into the logrotate config
+  file header. Works via system logrotate, with a Python fallback if it's absent.
+- **PDF reports** — a new PDF download option (renders via wkhtmltopdf, weasyprint,
+  or headless Chromium; the installer now installs wkhtmltopdf).
+- **Reports open in a new tab** (both the Reports tab and a task's Report card).
+- **Task status indicators** — the Tasks and target pages now show colored status
+  badges (✓ completed, ✕ error, ● running, ● queued, ⚠ interrupted, …), live-updating.
+- Settings: the suggested organization name is now a generic placeholder.
+
+## 0.13.1 — 2026-11-27
+
+- **Fix: task crash on `FOREIGN KEY constraint failed`.** The planner is shown
+  assets and echoes back their ids as `asset_ids`; it was being shown truncated
+  8-char ids, so anchoring an intent to the (nonexistent) short id failed the
+  `anchors` foreign key and crashed the whole run. Now:
+  - `graph.anchor()` resolves a reference to a real asset (full id, short id
+    prefix, or value) and **skips** anything it can't resolve instead of raising;
+  - the planner/worker are shown **full** asset ids;
+  - planner and worker action loops catch and log a single bad action instead of
+    aborting the task, so one malformed LLM action can't end an engagement.
+  A task that hit this can be resumed with **Restart / continue**.
+
+## 0.13.0 — 2026-11-27
+
+- **Precise URL exclusions.** Excluding an asset now stores its exact value: a URL
+  (e.g. `https://admin.acme.test/login`) blocks only that URL and its sub-paths,
+  not the whole host. The scope table shows each rule's precision (url/host/ip/cidr).
+- **Tool-suitable exclusions.** The harness only hands a tool the exclusion types
+  it can use — a URL exclusion is never passed to a host/IP scanner. `nmap`
+  (`--exclude`) and `nuclei` (`-exclude-hosts`) receive host/IP exclusions; the
+  scope gate still blocks everything else.
+- **Client details per target:** client name + uploadable client logo, and
+  **contacts** (add/edit/remove) each with a name, role, and multiple **contact
+  methods** (one preferred, add/edit/remove).
+- **Your organization in Settings:** operator org name + logo upload, used as the
+  report's "prepared by" branding.
+- **Report variables** for all of the above (`client_name`, `client_logo`,
+  `contacts`, `primary_contact`, `org_name`, `org_logo`, …) wired into the three
+  templates; `_variables.md` documents them all.
+- **Report template editor** (a sub-tab of Reports): list, create, clone, edit and
+  delete templates in the browser, with the full variable reference on the page.
+- **Task healthchecks + restart/continue.** Heartbeat + a watchdog flag stalled
+  runs (no progress past `ARTEXNX_STALL_SECONDS`, default 300s) in the log and UI;
+  orphaned "running" tasks (after a crash/restart) are recovered to `interrupted`
+  on startup. **Restart / continue** re-queues in-flight intents and resumes from
+  the current graph state (topping up the budget if it was exhausted).
+
+## 0.12.0 — 2026-11-27
+
+- **Exclude-from-assets:** each seed asset now has an **exclude** button that adds
+  its host to the scope exclusions in one click.
+- **Create tasks from the Tasks tab:** a New-task form (with a target picker) lives
+  on the Tasks page, not only on a target.
+- **Reports tab:** a dedicated **Reports** page to generate a report for any task
+  (pick task + template + format).
+- **Template variable reference:** `harness/report_templates/_variables.md`
+  documents every variable a report template can use and what it maps to.
+  Files beginning with `_`/`.` in that folder are now excluded from the template
+  picker, so the reference isn't offered as a report option.
+
+## 0.11.0 — 2026-11-27
+
+- **Local logging + a Logs page.** New `harness/logkit.py` writes a structured
+  local log (`logs/artexnx.log`) with ISO timestamps, levels, and grep-friendly
+  `key=value` context plus a `hint=` on errors and full tracebacks — tuned so a
+  problem and its fix are easy to read off the log. Errors are logged at the key
+  failure points (tool-agent unreachable, planner/worker reasoning failure, tool
+  failure, scope block, task crash, unhandled WebUI error).
+- **Log levels in the WebUI:** none / error / debug, switchable live from the new
+  **Logs** page (persisted in `webui_settings.json` via `harness/uisettings.py`).
+- **Review & download logs** in the WebUI: live-tailing viewer + per-file download
+  (rotated `.gz` files are decompressed on download).
+- **logrotate** daily + compress, default **14 days**, **retention settable in the
+  WebUI**. The installer now installs `logrotate`, writes
+  `<prefix>/logrotate.conf`, and adds a per-user `artexnx-logrotate.timer` so the
+  WebUI can change retention without root (it rewrites the conf the timer runs).
+
+## 0.10.0 — 2026-11-27
+
+- **Live updates.** Task, task-list, findings, and target pages now update in
+  place via lightweight JSON polling (`/api/task/<id>`, `/api/tasks`,
+  `/api/findings`) — no full page reloads, no manual refresh. A "● live"
+  indicator shows it's active. (Polling keeps the zero-extra-deps footprint;
+  WebSockets weren't needed.)
+- **Task queue.** Tasks can be created and started at any time; concurrent run
+  requests are **serialized** through one background worker thread so they don't
+  contend for the tool agent. Status shows `queued` with a position, then
+  `running`.
+- **Auth management UI.** New **Settings** page to change the WebUI username and
+  password at runtime (no restart).
+- **Credentials store + reset script.** Credentials now live in a salted-PBKDF2
+  hash file (`web_auth.json`, mode 600) read on each request, with env vars as
+  fallback. New `scripts/reset-auth.py` sets/updates them: one-liner with
+  `--user/--password`, interactive (hidden input + confirm) when flags are
+  omitted, plus `--show`. `harness/webauth.py` is the shared store.
+- **Tooltips + Help.** `?` hints across the UI (Turns, budgets, scope, intents,
+  findings, etc.) with a full **/help** glossary page.
+
+## 0.9.0 — 2026-11-27
+
+- **De-Kali'd the project.** Generalized naming so ARTEX-NX reads as running on
+  "the tools host" (any Linux box with the scanners), not specifically Kali:
+  - renamed `kali-agent/` → `tool-agent/`
+  - renamed `install-kali-allinone.sh` → `install-allinone.sh`
+  - config keys `kali_url` / `kali_token` → `agent_url` / `agent_token`
+    (**legacy keys and `ARTEXNX_KALI_*` env vars still accepted** for compat)
+  - renamed `KaliClient` → `ToolAgentClient`; updated prose, banners, logs
+    (`[kali-agent]` → `[tool-agent]`), and the WebUI header label
+- **Versioning added.** `VERSION` file + `harness/version.py`; the WebUI header,
+  the CLI (`--version` / `version`), and the tool agent `/health` now report it.
+- Installer now prints the ARTEX-NX version at the start.
+
+## 0.8.0 — 2026-11-27
+
+- Robust, distro-agnostic Claude Code CLI install (`scripts/ensure-claude.sh`):
+  official native installer first, npm fallback, broken-stub repair, verification,
+  and wiring the resolved binary path into the `artexnx-web` service. Hardened
+  detection to reject a broken "native binary not installed" stub even when it
+  exits 0, and to purge a shadowing npm global before installing.
+
+## 0.7.0 — 2026-11-27
+
+- WebUI theming: dark/light toggle + selector, drop-in custom themes
+  (`webui/themes/`), documented in `docs/THEMING.md`.
+
+## 0.6.0 — 2026-11-27
+
+- WebUI HTTP Basic Auth (`ARTEXNX_WEB_USER` / `ARTEXNX_WEB_PASSWORD`); refuses to
+  start when bound off-loopback with no password. Documented IP binding.
+- Reference systemd unit templates in `systemd/`.
+
+## 0.5.0 — 2026-11-27
+
+- Reporting feature: `harness/reports.py` + editable templates
+  (`technical`, `executive`, `bug-bounty`), Markdown + HTML output, CLI + WebUI.
+
+## 0.4.0 — 2026-11-27
+
+- All-in-one single-host deployment with two systemd services; `CLAUDE.md`
+  handoff notes.
+
+## 0.1.0 — 2026-11-27
+
+- Initial build: no-API harness (planner/worker/retester driven by the local
+  Claude Code CLI), dual-graph SQLite store, tool agent + installers, scope /
+  budget / untrusted-output gates, stripped-down WebUI.

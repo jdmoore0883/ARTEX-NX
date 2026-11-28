@@ -1,0 +1,1002 @@
+"""
+Dual-graph store for ARTEX-NX.
+
+Two linked graphs, exactly like ARTEX, but on SQLite instead of PostgreSQL:
+
+  * Asset graph (shared across tasks): company -> root_domain -> subdomain ->
+    service -> endpoint. The source of truth for "what exists".
+  * Exploration graph (per task): goal -> intent -> fact -> finding -> hint,
+    connected by spawns / yields / derived_from / proves edges.
+
+Anchors tie exploration nodes to concrete assets, which powers coverage.
+
+The store is deliberately dependency-free (stdlib sqlite3) so it runs anywhere
+the harness or the WebUI runs.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import time
+import uuid
+from contextlib import contextmanager
+from typing import Any, Iterable, Optional
+
+SCHEMA = r"""
+PRAGMA journal_mode=WAL;
+PRAGMA foreign_keys=ON;
+
+-- ---------- Asset graph (shared) ----------
+CREATE TABLE IF NOT EXISTS companies (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL UNIQUE,
+    client_name TEXT DEFAULT '',
+    logo_path   TEXT DEFAULT '',
+    logo_mime   TEXT DEFAULT '',
+    created_at  REAL NOT NULL
+);
+
+-- Client contacts (people) for an engagement
+CREATE TABLE IF NOT EXISTS contacts (
+    id          TEXT PRIMARY KEY,
+    company_id  TEXT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+    name        TEXT NOT NULL,
+    role        TEXT DEFAULT '',
+    is_primary  INTEGER NOT NULL DEFAULT 0,
+    created_at  REAL NOT NULL
+);
+
+-- Contact methods for a person (one preferred, others alternate)
+CREATE TABLE IF NOT EXISTS contact_methods (
+    id          TEXT PRIMARY KEY,
+    contact_id  TEXT NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+    kind        TEXT NOT NULL,         -- email | phone | slack | signal | other
+    value       TEXT NOT NULL,
+    preferred   INTEGER NOT NULL DEFAULT 0,
+    created_at  REAL NOT NULL
+);
+
+-- Scope rows define the coverage denominator; assets outside declared scope
+-- are not explored.
+CREATE TABLE IF NOT EXISTS scopes (
+    id          TEXT PRIMARY KEY,
+    company_id  TEXT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+    kind        TEXT NOT NULL,              -- include | exclude
+    value       TEXT NOT NULL,              -- domain / cidr / url pattern
+    note        TEXT DEFAULT '',
+    created_at  REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS assets (
+    id          TEXT PRIMARY KEY,
+    company_id  TEXT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+    kind        TEXT NOT NULL,              -- root_domain|subdomain|ip|service|app|endpoint
+    value       TEXT NOT NULL,             -- the dedup key (host, host:port, url ...)
+    parent_id   TEXT REFERENCES assets(id) ON DELETE SET NULL,
+    attrs       TEXT DEFAULT '{}',          -- JSON blob of extra observations
+    created_at  REAL NOT NULL,
+    UNIQUE(company_id, kind, value)
+);
+
+-- ---------- Exploration graph (per task) ----------
+CREATE TABLE IF NOT EXISTS tasks (
+    id          TEXT PRIMARY KEY,
+    company_id  TEXT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+    title       TEXT NOT NULL,
+    goal        TEXT NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'created',  -- created|running|wrapup|done|failed|stopped
+    budget_turns   INTEGER NOT NULL DEFAULT 40,
+    budget_tokens  INTEGER NOT NULL DEFAULT 1500000,
+    spent_turns    INTEGER NOT NULL DEFAULT 0,
+    spent_tokens   INTEGER NOT NULL DEFAULT 0,
+    created_at  REAL NOT NULL,
+    updated_at  REAL NOT NULL
+);
+
+-- intents are the planner's dispatched directions
+CREATE TABLE IF NOT EXISTS intents (
+    id          TEXT PRIMARY KEY,
+    task_id     TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    summary     TEXT NOT NULL,
+    detail      TEXT DEFAULT '',
+    status      TEXT NOT NULL DEFAULT 'frontier',  -- frontier|claimed|done|failed
+    created_at  REAL NOT NULL,
+    claimed_at  REAL,
+    done_at     REAL
+);
+
+CREATE TABLE IF NOT EXISTS facts (
+    id          TEXT PRIMARY KEY,
+    task_id     TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    intent_id   TEXT REFERENCES intents(id) ON DELETE SET NULL,
+    summary     TEXT NOT NULL,
+    detail      TEXT DEFAULT '',
+    created_at  REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS findings (
+    id          TEXT PRIMARY KEY,
+    task_id     TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    intent_id   TEXT REFERENCES intents(id) ON DELETE SET NULL,
+    title       TEXT NOT NULL,
+    severity    TEXT NOT NULL DEFAULT 'info',   -- info|low|medium|high|critical
+    status      TEXT NOT NULL DEFAULT 'open',   -- open|verified|fixed|false_positive
+    poe         TEXT NOT NULL DEFAULT 'asserted', -- asserted|observed|proven
+    description TEXT DEFAULT '',
+    evidence    TEXT DEFAULT '',                -- verbatim quote(s)
+    traffic_id  TEXT REFERENCES traffic(id) ON DELETE SET NULL,
+    created_at  REAL NOT NULL,
+    updated_at  REAL NOT NULL
+);
+
+-- anchors link exploration nodes to assets (node_id can be intent/fact/finding)
+CREATE TABLE IF NOT EXISTS anchors (
+    id          TEXT PRIMARY KEY,
+    node_kind   TEXT NOT NULL,     -- intent|fact|finding
+    node_id     TEXT NOT NULL,
+    asset_id    TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    UNIQUE(node_kind, node_id, asset_id)
+);
+
+-- Captured HTTP evidence (what the recording proxy produced in ARTEX)
+CREATE TABLE IF NOT EXISTS traffic (
+    id          TEXT PRIMARY KEY,
+    task_id     TEXT REFERENCES tasks(id) ON DELETE CASCADE,
+    method      TEXT,
+    url         TEXT,
+    req_headers TEXT DEFAULT '{}',
+    req_body    TEXT DEFAULT '',
+    status_code INTEGER,
+    resp_headers TEXT DEFAULT '{}',
+    resp_body   TEXT DEFAULT '',
+    created_at  REAL NOT NULL
+);
+
+-- Worker execution traces: every tool call, raw I/O, shared across workers
+CREATE TABLE IF NOT EXISTS traces (
+    id          TEXT PRIMARY KEY,
+    task_id     TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    intent_id   TEXT REFERENCES intents(id) ON DELETE SET NULL,
+    role        TEXT NOT NULL,     -- planner|worker|retester
+    tool        TEXT,
+    argv        TEXT DEFAULT '[]',
+    stdout      TEXT DEFAULT '',
+    stderr      TEXT DEFAULT '',
+    exit_code   INTEGER,
+    duration_ms INTEGER,
+    created_at  REAL NOT NULL
+);
+
+-- LLM accounting (turns driven through the local claude CLI, not an API)
+CREATE TABLE IF NOT EXISTS llm_calls (
+    id          TEXT PRIMARY KEY,
+    task_id     TEXT REFERENCES tasks(id) ON DELETE CASCADE,
+    role        TEXT NOT NULL,
+    input_tokens  INTEGER DEFAULT 0,
+    output_tokens INTEGER DEFAULT 0,
+    cost_usd    REAL DEFAULT 0,
+    created_at  REAL NOT NULL
+);
+
+-- retest results for the retester loop
+CREATE TABLE IF NOT EXISTS retests (
+    id          TEXT PRIMARY KEY,
+    finding_id  TEXT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+    result      TEXT NOT NULL,     -- still_reproducible|fixed|cannot_confirm
+    note        TEXT DEFAULT '',
+    created_at  REAL NOT NULL
+);
+
+-- ---------- Playbooks engine (deterministic token-reduction layer) ----------
+-- Per-engagement automation overrides. GLOBAL defaults live in
+-- webui_settings.json (uisettings.py); this table only holds the keys a target
+-- overrides. Resolution = {**global_defaults, **overrides}.
+CREATE TABLE IF NOT EXISTS playbook_settings (
+    company_id  TEXT PRIMARY KEY REFERENCES companies(id) ON DELETE CASCADE,
+    overrides   TEXT NOT NULL DEFAULT '{}',   -- JSON subset of the automation keys
+    updated_at  REAL NOT NULL
+);
+
+-- Every tool decision the engine makes, abstracted to (signature -> action) so
+-- recurring LLM choices can be distilled into rule candidates. Anonymous by
+-- construction: a normalized pattern + counters, never target-identifying values
+-- (company_id is an opaque uuid kept only for distinct-target counting, and is
+-- NOT written into exported packs).
+CREATE TABLE IF NOT EXISTS rule_observations (
+    id          TEXT PRIMARY KEY,
+    created_at  REAL NOT NULL,
+    company_id  TEXT,                 -- opaque; for the distinct-target (M) threshold
+    task_id     TEXT,
+    signature   TEXT NOT NULL,        -- normalized context key, e.g. "service|http"
+    tool        TEXT NOT NULL,
+    args_sig    TEXT NOT NULL DEFAULT '{}',  -- canonicalized arg template (JSON)
+    source      TEXT NOT NULL,        -- 'rule' (handled locally) | 'llm' (model decided)
+    rule_id     TEXT DEFAULT '',      -- set when a rule handled OR would have handled it
+    est_tokens  INTEGER DEFAULT 0,    -- rule: projected saving; llm: real turn tokens
+    scope_block INTEGER DEFAULT 0,    -- 1 if the chosen command was scope-denied
+    yielded     TEXT DEFAULT 'none',  -- finding | fact | none (best-effort outcome)
+    promoted    INTEGER DEFAULT 0     -- 1 once this (sig,tool,args_sig) is promoted/dismissed
+);
+
+-- Executed-command fingerprints per task, so chains and restart/continue never
+-- re-run an identical command.
+CREATE TABLE IF NOT EXISTS playbook_exec (
+    id          TEXT PRIMARY KEY,
+    task_id     TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    intent_id   TEXT,
+    fingerprint TEXT NOT NULL,
+    source      TEXT NOT NULL,        -- rule | llm
+    created_at  REAL NOT NULL,
+    UNIQUE(task_id, fingerprint)
+);
+
+CREATE INDEX IF NOT EXISTS idx_assets_company ON assets(company_id);
+CREATE INDEX IF NOT EXISTS idx_intents_task ON intents(task_id, status);
+CREATE INDEX IF NOT EXISTS idx_facts_task ON facts(task_id);
+CREATE INDEX IF NOT EXISTS idx_findings_task ON findings(task_id);
+CREATE INDEX IF NOT EXISTS idx_traces_task ON traces(task_id);
+CREATE INDEX IF NOT EXISTS idx_anchors_node ON anchors(node_kind, node_id);
+CREATE INDEX IF NOT EXISTS idx_obs_sig ON rule_observations(signature, tool, args_sig);
+CREATE INDEX IF NOT EXISTS idx_obs_company ON rule_observations(company_id);
+CREATE INDEX IF NOT EXISTS idx_pexec_task ON playbook_exec(task_id);
+"""
+
+
+def _id() -> str:
+    return uuid.uuid4().hex
+
+
+def now() -> float:
+    return time.time()
+
+
+class Graph:
+    """Thin SQLite wrapper exposing the dual-graph operations the harness and
+    WebUI need. One Graph per process; sqlite3 handles concurrency with WAL."""
+
+    def __init__(self, path: str):
+        self.path = path
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        self._conn = sqlite3.connect(path, timeout=30, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.executescript(SCHEMA)
+        self._migrate()
+        self._conn.commit()
+
+    def _migrate(self):
+        """Add columns introduced after a DB was first created (SQLite has no
+        ADD COLUMN IF NOT EXISTS, so check pragma table_info first)."""
+        cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(companies)")}
+        for name, ddl in (("client_name", "TEXT DEFAULT ''"),
+                          ("logo_path", "TEXT DEFAULT ''"),
+                          ("logo_mime", "TEXT DEFAULT ''")):
+            if name not in cols:
+                self._conn.execute(f"ALTER TABLE companies ADD COLUMN {name} {ddl}")
+
+    # ------- low level -------
+    @contextmanager
+    def tx(self):
+        try:
+            yield self._conn
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+
+    def q(self, sql: str, args: Iterable[Any] = ()) -> list[sqlite3.Row]:
+        return list(self._conn.execute(sql, tuple(args)))
+
+    def one(self, sql: str, args: Iterable[Any] = ()) -> Optional[sqlite3.Row]:
+        rows = self.q(sql, args)
+        return rows[0] if rows else None
+
+    # ------- companies / scope -------
+    def create_company(self, name: str) -> str:
+        existing = self.one("SELECT id FROM companies WHERE name=?", (name,))
+        if existing:
+            return existing["id"]
+        cid = _id()
+        with self.tx() as c:
+            c.execute("INSERT INTO companies(id,name,created_at) VALUES(?,?,?)",
+                      (cid, name, now()))
+        return cid
+
+    def list_companies(self) -> list[dict]:
+        return [dict(r) for r in self.q("SELECT * FROM companies ORDER BY name")]
+
+    def get_company(self, cid: str) -> Optional[dict]:
+        r = self.one("SELECT * FROM companies WHERE id=?", (cid,))
+        return dict(r) if r else None
+
+    def set_company_details(self, cid: str, client_name: Optional[str] = None,
+                            logo_path: Optional[str] = None,
+                            logo_mime: Optional[str] = None) -> None:
+        sets, vals = [], []
+        if client_name is not None:
+            sets.append("client_name=?"); vals.append(client_name)
+        if logo_path is not None:
+            sets.append("logo_path=?"); vals.append(logo_path)
+        if logo_mime is not None:
+            sets.append("logo_mime=?"); vals.append(logo_mime)
+        if not sets:
+            return
+        vals.append(cid)
+        with self.tx() as c:
+            c.execute(f"UPDATE companies SET {', '.join(sets)} WHERE id=?", vals)
+
+    # ------- contacts -------
+    def add_contact(self, company_id: str, name: str, role: str = "",
+                    is_primary: bool = False) -> str:
+        cid = _id()
+        with self.tx() as c:
+            c.execute("INSERT INTO contacts(id,company_id,name,role,is_primary,created_at)"
+                      " VALUES(?,?,?,?,?,?)",
+                      (cid, company_id, name, role, 1 if is_primary else 0, now()))
+        return cid
+
+    def update_contact(self, contact_id: str, name: Optional[str] = None,
+                       role: Optional[str] = None, is_primary: Optional[bool] = None) -> None:
+        sets, vals = [], []
+        if name is not None:
+            sets.append("name=?"); vals.append(name)
+        if role is not None:
+            sets.append("role=?"); vals.append(role)
+        if is_primary is not None:
+            sets.append("is_primary=?"); vals.append(1 if is_primary else 0)
+        if not sets:
+            return
+        vals.append(contact_id)
+        with self.tx() as c:
+            c.execute(f"UPDATE contacts SET {', '.join(sets)} WHERE id=?", vals)
+
+    def delete_contact(self, contact_id: str) -> None:
+        with self.tx() as c:
+            c.execute("DELETE FROM contacts WHERE id=?", (contact_id,))
+
+    def add_contact_method(self, contact_id: str, kind: str, value: str,
+                           preferred: bool = False) -> str:
+        mid = _id()
+        with self.tx() as c:
+            if preferred:
+                c.execute("UPDATE contact_methods SET preferred=0 WHERE contact_id=?",
+                          (contact_id,))
+            c.execute("INSERT INTO contact_methods(id,contact_id,kind,value,preferred,created_at)"
+                      " VALUES(?,?,?,?,?,?)",
+                      (mid, contact_id, kind, value, 1 if preferred else 0, now()))
+        return mid
+
+    def set_preferred_method(self, method_id: str) -> None:
+        row = self.one("SELECT contact_id FROM contact_methods WHERE id=?", (method_id,))
+        if not row:
+            return
+        with self.tx() as c:
+            c.execute("UPDATE contact_methods SET preferred=0 WHERE contact_id=?",
+                      (row["contact_id"],))
+            c.execute("UPDATE contact_methods SET preferred=1 WHERE id=?", (method_id,))
+
+    def delete_contact_method(self, method_id: str) -> None:
+        with self.tx() as c:
+            c.execute("DELETE FROM contact_methods WHERE id=?", (method_id,))
+
+    def list_contacts(self, company_id: str) -> list[dict]:
+        contacts = [dict(r) for r in self.q(
+            "SELECT * FROM contacts WHERE company_id=? ORDER BY is_primary DESC, created_at",
+            (company_id,))]
+        for ct in contacts:
+            ct["methods"] = [dict(r) for r in self.q(
+                "SELECT * FROM contact_methods WHERE contact_id=?"
+                " ORDER BY preferred DESC, created_at", (ct["id"],))]
+            pref = [m for m in ct["methods"] if m["preferred"]]
+            ct["preferred_method"] = pref[0] if pref else (
+                ct["methods"][0] if ct["methods"] else None)
+        return contacts
+
+    def add_scope(self, company_id: str, kind: str, value: str, note: str = "") -> str:
+        sid = _id()
+        with self.tx() as c:
+            c.execute(
+                "INSERT INTO scopes(id,company_id,kind,value,note,created_at) VALUES(?,?,?,?,?,?)",
+                (sid, company_id, kind, value.strip(), note, now()))
+        return sid
+
+    def delete_scope(self, scope_id: str) -> None:
+        with self.tx() as c:
+            c.execute("DELETE FROM scopes WHERE id=?", (scope_id,))
+
+    def list_scope(self, company_id: str) -> list[dict]:
+        return [dict(r) for r in self.q(
+            "SELECT * FROM scopes WHERE company_id=? ORDER BY kind,value", (company_id,))]
+
+    # ------- assets -------
+    def upsert_asset(self, company_id: str, kind: str, value: str,
+                     parent_id: Optional[str] = None, attrs: Optional[dict] = None) -> str:
+        value = value.strip()
+        row = self.one(
+            "SELECT id,attrs FROM assets WHERE company_id=? AND kind=? AND value=?",
+            (company_id, kind, value))
+        if row:
+            if attrs:
+                merged = {**json.loads(row["attrs"] or "{}"), **attrs}
+                with self.tx() as c:
+                    c.execute("UPDATE assets SET attrs=? WHERE id=?",
+                              (json.dumps(merged), row["id"]))
+            return row["id"]
+        aid = _id()
+        with self.tx() as c:
+            c.execute(
+                "INSERT INTO assets(id,company_id,kind,value,parent_id,attrs,created_at)"
+                " VALUES(?,?,?,?,?,?,?)",
+                (aid, company_id, kind, value, parent_id, json.dumps(attrs or {}), now()))
+        return aid
+
+    def list_assets(self, company_id: str) -> list[dict]:
+        return [dict(r) for r in self.q(
+            "SELECT * FROM assets WHERE company_id=? ORDER BY kind,value", (company_id,))]
+
+    # ------- tasks -------
+    def create_task(self, company_id: str, title: str, goal: str,
+                    budget_turns: int = 40, budget_tokens: int = 1_500_000) -> str:
+        tid = _id()
+        t = now()
+        with self.tx() as c:
+            c.execute(
+                "INSERT INTO tasks(id,company_id,title,goal,budget_turns,budget_tokens,"
+                "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+                (tid, company_id, title, goal, budget_turns, budget_tokens, t, t))
+        return tid
+
+    def get_task(self, task_id: str) -> Optional[dict]:
+        r = self.one("SELECT * FROM tasks WHERE id=?", (task_id,))
+        return dict(r) if r else None
+
+    def list_tasks(self, company_id: Optional[str] = None) -> list[dict]:
+        if company_id:
+            rows = self.q("SELECT * FROM tasks WHERE company_id=? ORDER BY created_at DESC",
+                          (company_id,))
+        else:
+            rows = self.q("SELECT * FROM tasks ORDER BY created_at DESC")
+        return [dict(r) for r in rows]
+
+    def set_task_status(self, task_id: str, status: str) -> None:
+        with self.tx() as c:
+            c.execute("UPDATE tasks SET status=?,updated_at=? WHERE id=?",
+                      (status, now(), task_id))
+
+    def add_spend(self, task_id: str, turns: int = 0, tokens: int = 0) -> None:
+        with self.tx() as c:
+            c.execute("UPDATE tasks SET spent_turns=spent_turns+?,"
+                      "spent_tokens=spent_tokens+?,updated_at=? WHERE id=?",
+                      (turns, tokens, now(), task_id))
+
+    def budget_left(self, task_id: str) -> tuple[int, int]:
+        t = self.get_task(task_id)
+        if not t:
+            return (0, 0)
+        return (t["budget_turns"] - t["spent_turns"],
+                t["budget_tokens"] - t["spent_tokens"])
+
+    # ------- intents -------
+    def add_intent(self, task_id: str, summary: str, detail: str = "",
+                   asset_ids: Optional[list[str]] = None) -> str:
+        iid = _id()
+        with self.tx() as c:
+            c.execute("INSERT INTO intents(id,task_id,summary,detail,created_at)"
+                      " VALUES(?,?,?,?,?)", (iid, task_id, summary, detail, now()))
+        for aid in asset_ids or []:
+            self.anchor("intent", iid, aid)
+        return iid
+
+    def claim_next_intent(self, task_id: str) -> Optional[dict]:
+        row = self.one("SELECT * FROM intents WHERE task_id=? AND status='frontier'"
+                       " ORDER BY created_at LIMIT 1", (task_id,))
+        if not row:
+            return None
+        with self.tx() as c:
+            c.execute("UPDATE intents SET status='claimed',claimed_at=? WHERE id=?",
+                      (now(), row["id"]))
+        return dict(row)
+
+    def finish_intent(self, intent_id: str, status: str = "done") -> None:
+        with self.tx() as c:
+            c.execute("UPDATE intents SET status=?,done_at=? WHERE id=?",
+                      (status, now(), intent_id))
+
+    def reset_claimed_intents(self, task_id: str) -> int:
+        """Return claimed-but-unfinished intents to the frontier so a restarted
+        task re-runs the work it was interrupted mid-flight on."""
+        n = self.one("SELECT COUNT(*) c FROM intents WHERE task_id=? AND status='claimed'",
+                     (task_id,))["c"]
+        with self.tx() as c:
+            c.execute("UPDATE intents SET status='frontier', claimed_at=NULL"
+                      " WHERE task_id=? AND status='claimed'", (task_id,))
+        return n
+
+    def extend_budget(self, task_id: str, add_turns: int = 0, add_tokens: int = 0) -> None:
+        with self.tx() as c:
+            c.execute("UPDATE tasks SET budget_turns=budget_turns+?,"
+                      "budget_tokens=budget_tokens+?,updated_at=? WHERE id=?",
+                      (add_turns, add_tokens, now(), task_id))
+
+    def tasks_by_status(self, statuses: list[str]) -> list[dict]:
+        if not statuses:
+            return []
+        q = ",".join("?" * len(statuses))
+        return [dict(r) for r in self.q(
+            f"SELECT * FROM tasks WHERE status IN ({q})", statuses)]
+
+    def frontier_count(self, task_id: str) -> int:
+        r = self.one("SELECT COUNT(*) n FROM intents WHERE task_id=? AND status='frontier'",
+                     (task_id,))
+        return r["n"] if r else 0
+
+    def list_intents(self, task_id: str) -> list[dict]:
+        return [dict(r) for r in self.q(
+            "SELECT * FROM intents WHERE task_id=? ORDER BY created_at", (task_id,))]
+
+    # ------- facts / findings -------
+    def add_fact(self, task_id: str, summary: str, detail: str = "",
+                 intent_id: Optional[str] = None,
+                 asset_ids: Optional[list[str]] = None) -> str:
+        fid = _id()
+        with self.tx() as c:
+            c.execute("INSERT INTO facts(id,task_id,intent_id,summary,detail,created_at)"
+                      " VALUES(?,?,?,?,?,?)", (fid, task_id, intent_id, summary, detail, now()))
+        for aid in asset_ids or []:
+            self.anchor("fact", fid, aid)
+        return fid
+
+    def list_facts(self, task_id: str) -> list[dict]:
+        return [dict(r) for r in self.q(
+            "SELECT * FROM facts WHERE task_id=? ORDER BY created_at", (task_id,))]
+
+    def add_finding(self, task_id: str, title: str, severity: str = "info",
+                    description: str = "", evidence: str = "", poe: str = "asserted",
+                    status: str = "open", intent_id: Optional[str] = None,
+                    traffic_id: Optional[str] = None,
+                    asset_ids: Optional[list[str]] = None) -> str:
+        fid = _id()
+        t = now()
+        with self.tx() as c:
+            c.execute("INSERT INTO findings(id,task_id,intent_id,title,severity,status,poe,"
+                      "description,evidence,traffic_id,created_at,updated_at)"
+                      " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                      (fid, task_id, intent_id, title, severity, status, poe,
+                       description, evidence, traffic_id, t, t))
+        for aid in asset_ids or []:
+            self.anchor("finding", fid, aid)
+        return fid
+
+    def set_finding_status(self, finding_id: str, status: str) -> None:
+        with self.tx() as c:
+            c.execute("UPDATE findings SET status=?,updated_at=? WHERE id=?",
+                      (status, now(), finding_id))
+
+    def get_finding(self, finding_id: str) -> Optional[dict]:
+        r = self.one("SELECT * FROM findings WHERE id=?", (finding_id,))
+        return dict(r) if r else None
+
+    def list_findings(self, task_id: Optional[str] = None) -> list[dict]:
+        if task_id:
+            rows = self.q("SELECT * FROM findings WHERE task_id=? ORDER BY created_at DESC",
+                          (task_id,))
+        else:
+            rows = self.q("SELECT * FROM findings ORDER BY created_at DESC")
+        return [dict(r) for r in rows]
+
+    def add_retest(self, finding_id: str, result: str, note: str = "") -> str:
+        rid = _id()
+        with self.tx() as c:
+            c.execute("INSERT INTO retests(id,finding_id,result,note,created_at)"
+                      " VALUES(?,?,?,?,?)", (rid, finding_id, result, note, now()))
+        if result == "fixed":
+            self.set_finding_status(finding_id, "fixed")
+        return rid
+
+    # ------- anchors / traffic / traces / llm -------
+    def resolve_asset_id(self, ref: str) -> Optional[str]:
+        """Map an asset reference to a real asset id. Accepts a full id, a short
+        id prefix (the planner is shown 8-char ids), or an asset value. Returns
+        None if it can't be resolved to exactly one asset."""
+        if not ref:
+            return None
+        ref = str(ref).strip()
+        row = self.one("SELECT id FROM assets WHERE id=?", (ref,))
+        if row:
+            return row["id"]
+        if len(ref) < 32 and all(c in "0123456789abcdef" for c in ref.lower()):
+            rows = self.q("SELECT id FROM assets WHERE id LIKE ?", (ref + "%",))
+            if len(rows) == 1:
+                return rows[0]["id"]
+        row = self.one("SELECT id FROM assets WHERE value=?", (ref,))
+        if row:
+            return row["id"]
+        return None
+
+    def anchor(self, node_kind: str, node_id: str, asset_id: str) -> None:
+        # Resolve and verify the asset exists; skip unknown references rather than
+        # letting a foreign-key failure crash the run (the planner/worker may echo
+        # a short id, a stale id, or a value).
+        aid = self.resolve_asset_id(asset_id)
+        if not aid:
+            return
+        with self.tx() as c:
+            c.execute("INSERT OR IGNORE INTO anchors(id,node_kind,node_id,asset_id)"
+                      " VALUES(?,?,?,?)", (_id(), node_kind, node_id, aid))
+
+    def add_traffic(self, task_id: str, method: str, url: str, status_code: int,
+                    req_headers: dict, req_body: str, resp_headers: dict,
+                    resp_body: str) -> str:
+        tid = _id()
+        with self.tx() as c:
+            c.execute("INSERT INTO traffic(id,task_id,method,url,req_headers,req_body,"
+                      "status_code,resp_headers,resp_body,created_at)"
+                      " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                      (tid, task_id, method, url, json.dumps(req_headers), req_body,
+                       status_code, json.dumps(resp_headers), resp_body, now()))
+        return tid
+
+    def add_trace(self, task_id: str, role: str, tool: str, argv: list,
+                  stdout: str, stderr: str, exit_code: int, duration_ms: int,
+                  intent_id: Optional[str] = None) -> str:
+        tid = _id()
+        with self.tx() as c:
+            c.execute("INSERT INTO traces(id,task_id,intent_id,role,tool,argv,stdout,stderr,"
+                      "exit_code,duration_ms,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                      (tid, task_id, intent_id, role, tool, json.dumps(argv),
+                       stdout[:200_000], stderr[:50_000], exit_code, duration_ms, now()))
+        return tid
+
+    def search_traces(self, task_id: str, needle: str, limit: int = 20) -> list[dict]:
+        like = f"%{needle}%"
+        return [dict(r) for r in self.q(
+            "SELECT id,role,tool,substr(stdout,1,500) AS snippet,created_at FROM traces"
+            " WHERE task_id=? AND (stdout LIKE ? OR stderr LIKE ? OR tool LIKE ?)"
+            " ORDER BY created_at DESC LIMIT ?",
+            (task_id, like, like, like, limit))]
+
+    def record_llm(self, task_id: str, role: str, input_tokens: int,
+                   output_tokens: int, cost_usd: float = 0.0) -> None:
+        with self.tx() as c:
+            c.execute("INSERT INTO llm_calls(id,task_id,role,input_tokens,output_tokens,"
+                      "cost_usd,created_at) VALUES(?,?,?,?,?,?,?)",
+                      (_id(), task_id, role, input_tokens, output_tokens, cost_usd, now()))
+
+    # ------- overview for the planner -------
+    def graph_overview(self, task_id: str) -> dict:
+        task = self.get_task(task_id)
+        if not task:
+            return {}
+        cid = task["company_id"]
+        assets = self.list_assets(cid)
+        tested = {r["asset_id"] for r in self.q(
+            "SELECT DISTINCT asset_id FROM anchors WHERE node_kind IN ('intent','fact','finding')"
+            " AND node_id IN (SELECT id FROM intents WHERE task_id=?)", (task_id,))}
+        return {
+            "task": task,
+            "scope": self.list_scope(cid),
+            "assets": assets,
+            "coverage": {
+                "total": len(assets),
+                "tested": len(tested & {a["id"] for a in assets}),
+            },
+            "intents": self.list_intents(task_id),
+            "facts": self.list_facts(task_id),
+            "findings": self.list_findings(task_id),
+        }
+
+    # ------- per-target export / import / delete -------
+    def export_target(self, company_id: str) -> dict:
+        """Full plaintext snapshot of ONE target's data (every related row)."""
+        company = self.get_company(company_id)
+        if not company:
+            raise ValueError("no such target")
+
+        def rows(sql, args):
+            return [dict(r) for r in self.q(sql, args)]
+
+        task_ids = [t["id"] for t in self.q(
+            "SELECT id FROM tasks WHERE company_id=?", (company_id,))]
+        contact_ids = [c["id"] for c in self.q(
+            "SELECT id FROM contacts WHERE company_id=?", (company_id,))]
+        finding_ids = [f["id"] for f in self.q(
+            "SELECT id FROM findings WHERE task_id IN (%s)" %
+            (",".join("?" * len(task_ids)) or "''"), task_ids)] if task_ids else []
+        node_ids = []
+        for tbl in ("intents", "facts", "findings"):
+            if task_ids:
+                node_ids += [r["id"] for r in self.q(
+                    f"SELECT id FROM {tbl} WHERE task_id IN (%s)" %
+                    ",".join("?" * len(task_ids)), task_ids)]
+
+        def in_tasks(tbl):
+            if not task_ids:
+                return []
+            return rows(f"SELECT * FROM {tbl} WHERE task_id IN (%s)" %
+                        ",".join("?" * len(task_ids)), task_ids)
+
+        return {
+            "format": "artexnx-target", "version": 1,
+            "company": company,
+            "scopes": rows("SELECT * FROM scopes WHERE company_id=?", (company_id,)),
+            "playbook_settings": rows(
+                "SELECT * FROM playbook_settings WHERE company_id=?", (company_id,)),
+            "assets": rows("SELECT * FROM assets WHERE company_id=?", (company_id,)),
+            "contacts": rows("SELECT * FROM contacts WHERE company_id=?", (company_id,)),
+            "contact_methods": (rows(
+                "SELECT * FROM contact_methods WHERE contact_id IN (%s)" %
+                ",".join("?" * len(contact_ids)), contact_ids) if contact_ids else []),
+            "tasks": rows("SELECT * FROM tasks WHERE company_id=?", (company_id,)),
+            "intents": in_tasks("intents"),
+            "facts": in_tasks("facts"),
+            "findings": in_tasks("findings"),
+            "traffic": in_tasks("traffic"),
+            "traces": in_tasks("traces"),
+            "llm_calls": in_tasks("llm_calls"),
+            "retests": (rows("SELECT * FROM retests WHERE finding_id IN (%s)" %
+                             ",".join("?" * len(finding_ids)), finding_ids)
+                        if finding_ids else []),
+            "anchors": (rows("SELECT * FROM anchors WHERE node_id IN (%s)" %
+                             ",".join("?" * len(node_ids)), node_ids) if node_ids else []),
+        }
+
+    def import_target(self, data: dict, new_name: Optional[str] = None) -> tuple[str, dict]:
+        """Import a target snapshot under a fresh company with all ids remapped.
+        Returns (new_company_id, id_map) where id_map is old_id -> new_id."""
+        if data.get("format") != "artexnx-target":
+            raise ValueError("not an ARTEX-NX target export")
+        idmap: dict[str, str] = {}
+
+        def nid(old):
+            if old is None:
+                return None
+            if old not in idmap:
+                idmap[old] = _id()
+            return idmap[old]
+
+        comp = data["company"]
+        name = new_name or comp.get("name", "Imported")
+        # avoid a UNIQUE(name) clash
+        base, n = name, 1
+        while self.one("SELECT id FROM companies WHERE name=?", (name,)):
+            n += 1
+            name = f"{base} (import {n})"
+        cid = nid(comp["id"])
+        with self.tx() as c:
+            c.execute("INSERT INTO companies(id,name,client_name,logo_path,logo_mime,created_at)"
+                      " VALUES(?,?,?,?,?,?)",
+                      (cid, name, comp.get("client_name", ""), "", "",
+                       comp.get("created_at", now())))
+            for s in data.get("scopes", []):
+                c.execute("INSERT INTO scopes(id,company_id,kind,value,note,created_at)"
+                          " VALUES(?,?,?,?,?,?)",
+                          (nid(s["id"]), cid, s["kind"], s["value"], s.get("note", ""),
+                           s.get("created_at", now())))
+            for ps in data.get("playbook_settings", []):
+                c.execute("INSERT OR REPLACE INTO playbook_settings"
+                          "(company_id,overrides,updated_at) VALUES(?,?,?)",
+                          (cid, ps.get("overrides", "{}"), ps.get("updated_at", now())))
+            for a in data.get("assets", []):
+                c.execute("INSERT INTO assets(id,company_id,kind,value,parent_id,attrs,created_at)"
+                          " VALUES(?,?,?,?,?,?,?)",
+                          (nid(a["id"]), cid, a["kind"], a["value"],
+                           nid(a.get("parent_id")), a.get("attrs", "{}"),
+                           a.get("created_at", now())))
+            for ct in data.get("contacts", []):
+                c.execute("INSERT INTO contacts(id,company_id,name,role,is_primary,created_at)"
+                          " VALUES(?,?,?,?,?,?)",
+                          (nid(ct["id"]), cid, ct["name"], ct.get("role", ""),
+                           ct.get("is_primary", 0), ct.get("created_at", now())))
+            for m in data.get("contact_methods", []):
+                c.execute("INSERT INTO contact_methods(id,contact_id,kind,value,preferred,created_at)"
+                          " VALUES(?,?,?,?,?,?)",
+                          (nid(m["id"]), nid(m["contact_id"]), m["kind"], m["value"],
+                           m.get("preferred", 0), m.get("created_at", now())))
+            for t in data.get("tasks", []):
+                c.execute("INSERT INTO tasks(id,company_id,title,goal,status,budget_turns,"
+                          "budget_tokens,spent_turns,spent_tokens,created_at,updated_at)"
+                          " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                          (nid(t["id"]), cid, t["title"], t["goal"], t.get("status", "done"),
+                           t.get("budget_turns", 40), t.get("budget_tokens", 1500000),
+                           t.get("spent_turns", 0), t.get("spent_tokens", 0),
+                           t.get("created_at", now()), t.get("updated_at", now())))
+            for i in data.get("intents", []):
+                c.execute("INSERT INTO intents(id,task_id,summary,detail,status,created_at,"
+                          "claimed_at,done_at) VALUES(?,?,?,?,?,?,?,?)",
+                          (nid(i["id"]), nid(i["task_id"]), i["summary"], i.get("detail", ""),
+                           i.get("status", "done"), i.get("created_at", now()),
+                           i.get("claimed_at"), i.get("done_at")))
+            for f in data.get("facts", []):
+                c.execute("INSERT INTO facts(id,task_id,intent_id,summary,detail,created_at)"
+                          " VALUES(?,?,?,?,?,?)",
+                          (nid(f["id"]), nid(f["task_id"]), nid(f.get("intent_id")),
+                           f["summary"], f.get("detail", ""), f.get("created_at", now())))
+            for tr in data.get("traffic", []):
+                c.execute("INSERT INTO traffic(id,task_id,method,url,req_headers,req_body,"
+                          "status_code,resp_headers,resp_body,created_at)"
+                          " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                          (nid(tr["id"]), nid(tr["task_id"]), tr.get("method", ""),
+                           tr.get("url", ""), tr.get("req_headers", "{}"), tr.get("req_body", ""),
+                           tr.get("status_code", 0), tr.get("resp_headers", "{}"),
+                           tr.get("resp_body", ""), tr.get("created_at", now())))
+            for f in data.get("findings", []):
+                c.execute("INSERT INTO findings(id,task_id,intent_id,title,severity,status,poe,"
+                          "description,evidence,traffic_id,created_at,updated_at)"
+                          " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                          (nid(f["id"]), nid(f["task_id"]), nid(f.get("intent_id")),
+                           f["title"], f.get("severity", "info"), f.get("status", "open"),
+                           f.get("poe", "asserted"), f.get("description", ""),
+                           f.get("evidence", ""), nid(f.get("traffic_id")),
+                           f.get("created_at", now()), f.get("updated_at", now())))
+            for tr in data.get("traces", []):
+                c.execute("INSERT INTO traces(id,task_id,intent_id,role,tool,argv,stdout,stderr,"
+                          "exit_code,duration_ms,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                          (nid(tr["id"]), nid(tr["task_id"]), nid(tr.get("intent_id")),
+                           tr.get("role", "worker"), tr.get("tool"), tr.get("argv", "[]"),
+                           tr.get("stdout", ""), tr.get("stderr", ""), tr.get("exit_code"),
+                           tr.get("duration_ms"), tr.get("created_at", now())))
+            for an in data.get("anchors", []):
+                c.execute("INSERT OR IGNORE INTO anchors(id,node_kind,node_id,asset_id)"
+                          " VALUES(?,?,?,?)",
+                          (_id(), an["node_kind"], nid(an["node_id"]), nid(an["asset_id"])))
+            for r in data.get("retests", []):
+                c.execute("INSERT INTO retests(id,finding_id,result,note,created_at)"
+                          " VALUES(?,?,?,?,?)",
+                          (nid(r["id"]), nid(r["finding_id"]), r["result"],
+                           r.get("note", ""), r.get("created_at", now())))
+            for lc in data.get("llm_calls", []):
+                c.execute("INSERT INTO llm_calls(id,task_id,role,input_tokens,output_tokens,"
+                          "cost_usd,created_at) VALUES(?,?,?,?,?,?,?)",
+                          (nid(lc["id"]), nid(lc["task_id"]), lc.get("role", ""),
+                           lc.get("input_tokens", 0), lc.get("output_tokens", 0),
+                           lc.get("cost_usd", 0), lc.get("created_at", now())))
+        return cid, idmap
+
+    def delete_company(self, company_id: str) -> None:
+        """Delete a target and everything under it (FK cascades handle children)."""
+        with self.tx() as c:
+            c.execute("DELETE FROM companies WHERE id=?", (company_id,))
+
+    # ------- playbooks: per-target automation overrides -------
+    def get_playbook_overrides(self, company_id: str) -> dict:
+        r = self.one("SELECT overrides FROM playbook_settings WHERE company_id=?",
+                     (company_id,))
+        if not r:
+            return {}
+        try:
+            d = json.loads(r["overrides"] or "{}")
+            return d if isinstance(d, dict) else {}
+        except (TypeError, ValueError):
+            return {}
+
+    def set_playbook_overrides(self, company_id: str, overrides: dict) -> None:
+        payload = json.dumps(overrides or {})
+        with self.tx() as c:
+            c.execute(
+                "INSERT INTO playbook_settings(company_id,overrides,updated_at)"
+                " VALUES(?,?,?) ON CONFLICT(company_id) DO UPDATE SET"
+                " overrides=excluded.overrides, updated_at=excluded.updated_at",
+                (company_id, payload, now()))
+
+    # ------- playbooks: command dedup (per task) -------
+    def exec_fingerprints(self, task_id: str) -> set:
+        return {r["fingerprint"] for r in self.q(
+            "SELECT fingerprint FROM playbook_exec WHERE task_id=?", (task_id,))}
+
+    def record_exec(self, task_id: str, fingerprint: str, source: str = "llm",
+                    intent_id: Optional[str] = None) -> bool:
+        """Record an executed-command fingerprint. Returns False if this exact
+        command already ran for the task (so callers can skip a re-run)."""
+        try:
+            with self.tx() as c:
+                c.execute(
+                    "INSERT INTO playbook_exec(id,task_id,intent_id,fingerprint,source,created_at)"
+                    " VALUES(?,?,?,?,?,?)",
+                    (_id(), task_id, intent_id, fingerprint, source, now()))
+            return True
+        except sqlite3.IntegrityError:
+            return False
+
+    def rule_exec_count(self, task_id: str, source: str = "rule",
+                        intent_id: Optional[str] = None) -> int:
+        if intent_id is not None:
+            r = self.one("SELECT COUNT(*) n FROM playbook_exec WHERE task_id=?"
+                         " AND source=? AND intent_id=?", (task_id, source, intent_id))
+        else:
+            r = self.one("SELECT COUNT(*) n FROM playbook_exec WHERE task_id=? AND source=?",
+                         (task_id, source))
+        return r["n"] if r else 0
+
+    # ------- playbooks: observations + learning -------
+    def record_observation(self, signature: str, tool: str, args_sig: str,
+                           source: str, company_id: Optional[str] = None,
+                           task_id: Optional[str] = None, rule_id: str = "",
+                           est_tokens: int = 0, scope_block: int = 0,
+                           yielded: str = "none") -> str:
+        oid = _id()
+        with self.tx() as c:
+            c.execute(
+                "INSERT INTO rule_observations(id,created_at,company_id,task_id,signature,"
+                "tool,args_sig,source,rule_id,est_tokens,scope_block,yielded,promoted)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,0)",
+                (oid, now(), company_id, task_id, signature, tool, args_sig, source,
+                 rule_id or "", int(est_tokens or 0), 1 if scope_block else 0, yielded))
+        return oid
+
+    def set_observation_yield(self, obs_id: str, yielded: str) -> None:
+        if not obs_id:
+            return
+        with self.tx() as c:
+            c.execute("UPDATE rule_observations SET yielded=? WHERE id=? AND yielded='none'",
+                      (yielded, obs_id))
+
+    def avg_llm_tokens(self, signature: Optional[str] = None) -> int:
+        """Average real LLM turn cost (input+output) for a signature, used to
+        project the saving of handling the same decision with a rule. Falls back
+        to the global average, then a conservative constant."""
+        if signature:
+            r = self.one("SELECT AVG(est_tokens) a FROM rule_observations"
+                         " WHERE source='llm' AND signature=? AND est_tokens>0", (signature,))
+            if r and r["a"]:
+                return int(r["a"])
+        r = self.one("SELECT AVG(est_tokens) a FROM rule_observations"
+                     " WHERE source='llm' AND est_tokens>0")
+        if r and r["a"]:
+            return int(r["a"])
+        return 1500
+
+    def candidate_stats(self, min_recurrence: int = 1) -> list[dict]:
+        """Mine uncovered LLM decisions into candidate rules: group by
+        (signature, tool, args_sig) over source='llm' rows with no covering rule
+        and not yet promoted/dismissed."""
+        rows = self.q(
+            "SELECT signature, tool, args_sig,"
+            "       COUNT(*) AS times_seen,"
+            "       COUNT(DISTINCT company_id) AS distinct_targets,"
+            "       CAST(AVG(est_tokens) AS INTEGER) AS avg_tokens,"
+            "       SUM(est_tokens) AS total_tokens,"
+            "       SUM(CASE WHEN yielded!='none' THEN 1 ELSE 0 END) AS yield_count,"
+            "       SUM(scope_block) AS scope_blocks,"
+            "       MAX(created_at) AS last_seen"
+            " FROM rule_observations"
+            " WHERE source='llm' AND (rule_id='' OR rule_id IS NULL) AND promoted=0"
+            " GROUP BY signature, tool, args_sig"
+            " HAVING times_seen >= ?"
+            " ORDER BY total_tokens DESC, times_seen DESC",
+            (max(1, min_recurrence),))
+        return [dict(r) for r in rows]
+
+    def mark_candidate_promoted(self, signature: str, tool: str, args_sig: str) -> int:
+        with self.tx() as c:
+            cur = c.execute(
+                "UPDATE rule_observations SET promoted=1"
+                " WHERE source='llm' AND signature=? AND tool=? AND args_sig=?",
+                (signature, tool, args_sig))
+            return cur.rowcount
+
+    def playbook_kpis(self) -> dict:
+        """Headline token-reduction metrics across all runs."""
+        def val(sql, args=()):
+            r = self.one(sql, args)
+            return (r[0] if r and r[0] is not None else 0)
+        tokens_saved = val("SELECT SUM(est_tokens) FROM rule_observations WHERE source='rule'")
+        decisions_local = val("SELECT COUNT(*) FROM rule_observations WHERE source='rule'")
+        decisions_llm = val("SELECT COUNT(*) FROM rule_observations WHERE source='llm'")
+        would_save = val("SELECT SUM(est_tokens) FROM rule_observations"
+                         " WHERE source='llm' AND rule_id!='' AND rule_id IS NOT NULL")
+        would_decisions = val("SELECT COUNT(*) FROM rule_observations"
+                              " WHERE source='llm' AND rule_id!='' AND rule_id IS NOT NULL")
+        total = decisions_local + decisions_llm
+        pct = int(round(100 * decisions_local / total)) if total else 0
+        return {
+            "tokens_saved": int(tokens_saved),
+            "decisions_local": int(decisions_local),
+            "decisions_llm": int(decisions_llm),
+            "local_pct": pct,
+            "would_save": int(would_save),
+            "would_decisions": int(would_decisions),
+        }
+
+    def close(self):
+        self._conn.close()

@@ -1,0 +1,11 @@
+[Unit]
+# Fires the ARTEX-NX log rotation once a day (reference/template — the installer
+# generates this and enables it).
+Description=Daily ARTEX-NX log rotation
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target

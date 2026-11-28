@@ -1,0 +1,326 @@
+# ARTEX-NX — Installation
+
+ARTEX-NX is designed to run **entirely on one remotely-accessible tools host**: the
+tool-execution agent, the harness, and the WebUI all live there. That is the
+recommended deployment and the one documented first below. A split deployment
+(harness on your laptop, agent on the tools host) is still supported — see
+[Appendix B](#appendix-b--split-deployment).
+
+> ⚠️ **Authorized testing only.** This runs live offensive tooling. Point it only
+> at systems you are authorized to test.
+
+---
+
+## Prerequisites (the tools host)
+
+| Requirement | Why | Install |
+|-------------|-----|---------|
+| **Kali Linux** (or any Debian-based host with the tools) | runs the scanners | — |
+| **Python 3.9+** | harness, agent, WebUI | `apt install python3 python3-pip` |
+| **Flask** | WebUI | `apt install python3-flask` (installer handles it) |
+| **Node.js + npm** | to install the Claude Code CLI | `apt install nodejs npm` |
+| **Claude Code CLI** | the **reasoning backend** — drives the agents with no API key, using your Claude subscription | **the installer installs this for you** (official native installer, with npm fallback); or manually `curl -fsSL https://claude.ai/install.sh \| bash` |
+| **systemd** | runs the services (standard on Kali) | — |
+| **logrotate** | daily rotation + compression of the app log | installer runs `apt install logrotate` |
+| **wkhtmltopdf** (optional) | PDF report export | installer runs `apt install wkhtmltopdf`; weasyprint or chromium also work |
+| scanner toolchain (nmap, httpx, nuclei, ffuf, sqlmap, …) | the worker's tools | `tool-agent/install-tools.sh` |
+
+### Choosing / signing into the reasoning backend
+
+The harness runs one reasoning command per turn and expects a JSON decision back.
+By default that command is the **Claude Code CLI** (`claude -p`), which uses your
+Claude **subscription** login — **no API key, no per-token billing**. You must
+sign in once, interactively, as the user the services run as.
+
+You have three practical ways to get that login onto a (possibly headless) tools host:
+
+1. **Claude Code CLI over SSH (lightest, recommended for a server).**
+   `claude` opens a browser-based login; on a headless box, forward the port it
+   prints, complete the login in your laptop's browser, done. Nothing else needed.
+
+2. **VS Code + the Claude Code / Claude Dev extension (nice if you edit on the box).**
+   Install [VS Code](https://code.visualstudio.com/) (or use Remote-SSH from your
+   laptop into the tools host) and the Claude Code extension; signing in there
+   establishes the same CLI session. Good if you also want to tweak templates and
+   prompts in an editor.
+
+3. **Claude Desktop app (if the tools host has a desktop/GUI).**
+   Install the Claude desktop app, sign in, and install the bundled Claude Code
+   CLI from it. Best when you're working at the tools host directly rather than
+   over SSH.
+
+All three end in the same place: a signed-in `claude` CLI the harness can call.
+If you'd rather run a **fully local model** instead, skip the Claude login and set
+`ARTEXNX_LLM_CMD` (e.g. `"ollama run llama3"`) — see [USAGE.md](USAGE.md#reasoning-backend).
+
+---
+
+## A. All-in-one install (recommended)
+
+Copy the whole project to the tools host and run one script:
+
+```bash
+scp -r artex-nx user@host:/home/user/artex-nx
+ssh user@host
+cd artex-nx
+sudo ./install.sh --all      # or: sudo ./install.sh  (interactive menu)
+```
+
+> **One unified installer.** `install.sh` has three modes — `--all` (this
+> section), `--agent` (tools host only, §C), and `--web` (harness + WebUI pointing
+> at a remote agent). Run it with no flags for an interactive menu, or add
+> `--dry-run` to preview the plan without changing anything. (The old
+> `install-allinone.sh` and `tool-agent/install.sh` remain as thin forwarders and
+> can be deleted.)
+
+The `--all` script:
+
+- installs prerequisites (python, flask, node, Claude Code CLI),
+- copies the project to **`/opt/artexnx`**,
+- generates an agent **token** and writes `/etc/artexnx-agent.env` (agent bound to
+  **127.0.0.1** — nothing tool-related is exposed to the network),
+- writes `/opt/artexnx/config.json` (harness + CLI, pointing at the loopback agent),
+- initialises the database at `/opt/artexnx/data/artexnx.db`,
+- installs **logrotate**, writes `/opt/artexnx/logrotate.conf` (daily, compress,
+  keep 14 days), and sets up a daily `artexnx-logrotate.timer`,
+- installs and starts the **systemd** units:
+  - `artexnx-agent` — the tool-execution agent (loopback only),
+  - `artexnx-web` — the harness + WebUI,
+  - `artexnx-logrotate.timer` — daily log rotation.
+
+Then do the **one interactive step** — sign in the reasoning backend as the run user:
+
+```bash
+sudo -iu <run-user>        # the user the installer chose (your login user)
+claude                     # complete the login in the browser, then /exit
+exit
+sudo systemctl restart artexnx-web
+```
+
+Install the scanner toolchain:
+
+```bash
+sudo /opt/artexnx/tool-agent/install-tools.sh
+sudo systemctl restart artexnx-agent
+```
+
+Check everything:
+
+```bash
+systemctl status artexnx-agent artexnx-web
+curl -s -H "Authorization: Bearer $(sudo grep TOKEN /etc/artexnx-agent.env | cut -d= -f2)" \
+     http://127.0.0.1:8799/health
+```
+
+### WebUI binding and authentication
+
+The WebUI is controlled by three environment variables, read at install time and
+baked into the `artexnx-web` service:
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `ARTEXNX_WEB_BIND` | `127.0.0.1` | interface to listen on. `127.0.0.1` = loopback only (reach via SSH tunnel). `0.0.0.0` = all interfaces (remotely accessible). |
+| `ARTEXNX_WEB_PORT` | `8787` | port |
+| `ARTEXNX_WEB_USER` | `operator` | HTTP Basic Auth username |
+| `ARTEXNX_WEB_PASSWORD` | *(unset)* | HTTP Basic Auth password |
+
+**Auth rules (enforced by the app, not just docs):**
+
+- **Loopback + no password** → auth is off (local-dev convenience).
+- **A password is set** (any bind) → Basic Auth is required.
+- **Off-loopback (`0.0.0.0`) + no password** → the app **refuses to start**, so you
+  can never accidentally expose an unauthenticated control panel.
+
+**Option 1 — loopback (default), reach over SSH tunnel:**
+
+```bash
+sudo ./install.sh --all
+# from your laptop:
+ssh -N -L 8787:127.0.0.1:8787 user@host
+# open http://127.0.0.1:8787
+```
+
+**Option 2 — direct bind on a lab network, with authentication (your case):**
+
+```bash
+# supply your own password (flags or the matching ARTEXNX_* env vars both work):
+sudo ./install.sh --all --bind 0.0.0.0 --user operator --password 'choose-a-strong-one'
+
+# ...or let the installer generate one — it prints it at the end:
+sudo ./install.sh --all --bind 0.0.0.0
+```
+
+The installer prints the final binding and the username/password, and also stores
+them in the service file `/etc/systemd/system/artexnx-web.service` (mode 600).
+Then open `http://<host-ip>:8787` and log in. Firewall the port to trusted source
+IPs as well; the Basic Auth gate is a guard, not a substitute for network control.
+For internet exposure, terminate TLS and add auth **upstream** (reverse proxy / VPN)
+rather than putting this app directly on a public interface.
+
+**Change the binding** on an existing install:
+
+```bash
+sudo systemctl edit --full artexnx-web      # edit the ARTEXNX_WEB_BIND line
+sudo systemctl restart artexnx-web
+```
+
+**Change the username/password** (no restart needed — stored as a salted hash in
+`web_auth.json` and read on each request):
+
+```bash
+# from the box:
+python3 /opt/artexnx/scripts/reset-auth.py --config /opt/artexnx/config.json \
+        --user operator --password 'new-strong-pass'
+# or run it with no --password to be prompted; or use the WebUI Settings page.
+```
+
+The creds file takes precedence over the `ARTEXNX_WEB_PASSWORD` env var baked into
+the service, so you don't need to touch the unit to rotate credentials.
+
+### Service / config reference
+
+| Thing | Location |
+|-------|----------|
+| Install root | `/opt/artexnx` |
+| Harness config | `/opt/artexnx/config.json` |
+| Database | `/opt/artexnx/data/artexnx.db` |
+| Reports output | `/opt/artexnx/reports/` |
+| Agent env (token, bind, bash toggle, timeout) | `/etc/artexnx-agent.env` |
+| Agent service | `systemctl … artexnx-agent` |
+| WebUI service | `systemctl … artexnx-web` |
+| Logs | `journalctl -u artexnx-web -f` / `-u artexnx-agent -f` |
+
+Agent env keys: `ARTEXNX_AGENT_TOKEN`, `ARTEXNX_AGENT_BIND`, `ARTEXNX_AGENT_PORT`,
+`ARTEXNX_ALLOW_BASH` (`1` enables the guarded shell tool), `ARTEXNX_TOOL_TIMEOUT`,
+`ARTEXNX_WORDLIST`. Edit the file then `sudo systemctl restart artexnx-agent`.
+
+---
+
+## Running as a service (systemd)
+
+Both installers set ARTEX-NX up as systemd services and **enable them on boot** —
+there's nothing extra to do. The all-in-one installer creates:
+
+- `artexnx-agent.service` — the tool-execution agent
+- `artexnx-web.service` — the harness + WebUI
+
+```bash
+systemctl status artexnx-agent artexnx-web
+journalctl -u artexnx-web -f           # live engine / WebUI logs
+sudo systemctl restart artexnx-web
+```
+
+Reference unit templates (with placeholders, for manual installs or customization)
+ship in [`systemd/`](../systemd/) — see `systemd/README.md`. You only need those if
+you want to install the units by hand or inspect exactly what the installer writes.
+
+## Uninstalling
+
+An uninstaller ships with the app (`uninstall.sh`, also copied to
+`/opt/artexnx/uninstall.sh`):
+
+```bash
+# default: remove the application, systemd services, logrotate + agent env,
+# but KEEP your engagement data (database + every target's scans/evidence/reports)
+sudo /opt/artexnx/uninstall.sh
+
+# purge: remove EVERYTHING, including all customer data (asks you to type PURGE)
+sudo /opt/artexnx/uninstall.sh --purge
+
+# non-interactive / custom prefix
+sudo /opt/artexnx/uninstall.sh --yes
+sudo /opt/artexnx/uninstall.sh --prefix /opt/artexnx --purge --yes
+```
+
+Default mode preserves the data directory (read from `config.json`'s `db_path`),
+so you can reinstall over the same prefix and keep using your data.
+
+## No systemd? Foreground launcher
+
+If you'd rather run it in a `tmux`/`screen` session instead of as services:
+
+```bash
+cd artex-nx
+cp config.example.json config.json     # edit agent_url (loopback) + a token
+# loopback (default):
+./run-all.sh
+# or direct-bind on a lab net, with auth:
+ARTEXNX_WEB_BIND=0.0.0.0 ARTEXNX_WEB_PASSWORD='choose-a-strong-one' ./run-all.sh
+```
+
+(Make sure `claude` is signed in for the user running it. `run-all.sh` passes the
+`ARTEXNX_WEB_*` variables through to the WebUI, and the same auth rules apply —
+binding `0.0.0.0` without a password is refused.)
+
+---
+
+## The Claude Code CLI install (handled for you)
+
+The installers call `scripts/ensure-claude.sh`, which installs/repairs/locates the
+CLI in a distro-agnostic way, **as the run user** (its login is per-user). It:
+
+1. uses the CLI if it's already working;
+2. otherwise runs the **official native installer**
+   (`curl -fsSL https://claude.ai/install.sh | bash`) — this avoids npm entirely;
+3. falls back to `npm install -g @anthropic-ai/claude-code --include=optional
+   --foreground-scripts`;
+4. as a last resort, repairs a half-installed npm copy by re-running its
+   `install.cjs` postinstall;
+5. verifies `claude --version` and wires the resolved path into the
+   `artexnx-web` service (`ARTEXNX_CLAUDE_BIN` + `PATH`), so a per-user install in
+   `~/.local/bin` is still found by the service.
+
+### Troubleshooting: `Error: claude native binary not installed`
+
+This means an earlier **npm** install skipped the platform-native binary, which
+ships only as an npm *optional* dependency — caused by `--omit=optional` /
+`--ignore-scripts`, or an `.npmrc` with `optional=false` / `ignore-scripts=true`.
+Re-running the installer fixes it (it prefers the native installer). To fix by
+hand, use any one of:
+
+```bash
+curl -fsSL https://claude.ai/install.sh | bash                 # native, recommended
+npm install -g @anthropic-ai/claude-code --include=optional --foreground-scripts
+node "$(npm root -g)/@anthropic-ai/claude-code/install.cjs"     # only if the pkg was downloaded
+```
+
+Install it as your normal user (not root/sudo) — the same user `artexnx-web`
+runs as.
+
+## Appendix A — verify the reasoning backend
+
+```bash
+echo 'Reply with the single word OK' | claude -p --output-format json
+```
+
+You should get a JSON envelope whose `result` is `OK`. If this fails, the harness
+can't reason — fix the login (or set `ARTEXNX_LLM_CMD`).
+
+---
+
+## Appendix B — split deployment (harness elsewhere, agent on the tools host)
+
+If you want the harness/WebUI on a different host than the tools host:
+
+**On the tools host** (agent only) — the same unified installer, `--agent` mode:
+
+```bash
+cd artex-nx
+sudo ./install.sh --agent   # installs + starts artexnx-agent (bind 0.0.0.0:8799),
+                            # offers the scanner toolchain, and prints token + URL
+sudo ufw allow from <HARNESS_HOST_IP> to any port 8799 proto tcp
+```
+
+**On the harness host** — `--web` mode, pointing at that agent (it sets up the
+`artexnx-web` systemd service, installs the Claude Code CLI, and initialises the DB):
+
+```bash
+cd artex-nx
+sudo ./install.sh --web \
+     --agent-url http://<tools-host-ip>:8799 \
+     --agent-token <token-printed-by-the-agent-install>
+# then sign the reasoning backend in once as the run user (see the printed steps).
+```
+
+Run `./install.sh` with no flags on either host for an interactive menu instead.
+Everything else (usage, reporting) is identical — see [USAGE.md](USAGE.md).

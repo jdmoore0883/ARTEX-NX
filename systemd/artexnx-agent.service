@@ -1,0 +1,26 @@
+[Unit]
+# ARTEX-NX tool-execution agent.
+#
+# This is a reference/template unit. The installers (install-allinone.sh and
+# tool-agent/install.sh) generate an equivalent unit automatically with the right
+# user and paths filled in — you normally do NOT need this file. Use it only for a
+# manual install: replace the @PLACEHOLDERS@ and copy it to
+# /etc/systemd/system/artexnx-agent.service.
+Description=ARTEX-NX tool-execution agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# The OS user the agent runs as:
+User=@RUN_USER@
+# Token / bind / port / timeout live here (mode 600):
+EnvironmentFile=/etc/artexnx-agent.env
+# @PREFIX@ is the install root, e.g. /opt/artexnx
+ExecStart=/usr/bin/python3 @PREFIX@/tool-agent/agent_server.py
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

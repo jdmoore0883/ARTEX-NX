@@ -1,0 +1,9 @@
+{
+  "db_path": "data/artexnx.db",
+  "agent_url": "http://TOOL_HOST_OR_IP:8799",
+  "agent_token": "PASTE_TOKEN_FROM_install.sh",
+  "model": "",
+  "max_planner_rounds": 12,
+  "max_worker_turns": 10,
+  "untrusted_boundary": true
+}

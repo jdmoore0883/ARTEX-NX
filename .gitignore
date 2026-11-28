@@ -1,0 +1,27 @@
+config.json
+data/
+web_auth.json
+webui_settings.json
+reports/
+logs/
+uploads/
+targets/
+logrotate.conf
+*.db
+*.db-wal
+*.db-shm
+__pycache__/
+*.pyc
+.venv/
+
+# Claude / editor - personal, never public
+CLAUDE.local.md
+.claude/settings.local.json
+.vscode/
+
+# secrets, just in case
+.env
+*.env
+*.pem
+*.key
+id_*

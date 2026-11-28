@@ -1,0 +1,128 @@
+"""
+Tool dispatch: the harness side of the tool agent.
+
+Workers never run tools in the harness process. They emit a tool request, the
+harness checks scope, forwards it to the tool agent over an authenticated HTTP
+call, and stores the full I/O as a trace (and, for HTTP tools, as traffic
+evidence). This is the ARTEX "worker -> recording proxy -> real tool" path, with
+the tools host playing the role of the execution environment.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import urllib.request
+import urllib.error
+from dataclasses import dataclass
+from typing import Optional
+
+from scope import ScopeGate, ScopeDecision
+
+
+# The catalogue the model is told about. The tool agent owns the real argv
+# templates; this list is the planner/worker-visible contract.
+TOOL_CATALOGUE = {
+    "nmap":    "Port/service scan. args: {target, flags?}",
+    "httpx":   "HTTP probe / tech fingerprint. args: {target, flags?}",
+    "nuclei":  "Template-based vuln scan. args: {target, flags?, tags?}",
+    "katana":  "Crawl a site for endpoints. args: {target, flags?}",
+    "ffuf":    "Content/parameter fuzzing. args: {target, wordlist?, flags?}",
+    "dalfox":  "XSS scanner. args: {target, flags?}",
+    "sqlmap":  "SQL injection testing. args: {target, flags?}",
+    "curl":    "Single HTTP request, captured as evidence. args: {target, method?, headers?, data?}",
+    "subfinder": "Passive subdomain enumeration. args: {target, flags?}",
+    "whatweb": "Web tech fingerprint. args: {target, flags?}",
+    "bash":    "Guarded shell command on the tools host (allowlisted binaries only). args: {cmd}",
+}
+
+# tools whose target must pass the scope gate
+TARGETED_TOOLS = {"nmap", "httpx", "nuclei", "katana", "ffuf", "dalfox",
+                  "sqlmap", "curl", "subfinder", "whatweb"}
+
+
+@dataclass
+class ToolResult:
+    ok: bool
+    tool: str
+    argv: list
+    stdout: str
+    stderr: str
+    exit_code: int
+    duration_ms: int
+    traffic: Optional[dict] = None   # for HTTP tools: method/url/status/headers/body
+    error: str = ""
+
+
+class ToolAgentClient:
+    def __init__(self, base_url: str, token: str, timeout: int = 1800):
+        self.base_url = base_url.rstrip("/")
+        self.token = token
+        self.timeout = timeout
+
+    def _post(self, path: str, payload: dict) -> dict:
+        data = json.dumps(payload).encode()
+        req = urllib.request.Request(
+            self.base_url + path, data=data, method="POST",
+            headers={"Content-Type": "application/json",
+                     "Authorization": f"Bearer {self.token}"})
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                return json.loads(resp.read().decode())
+        except urllib.error.HTTPError as e:
+            body = e.read().decode(errors="replace")
+            raise RuntimeError(f"tool-agent HTTP {e.code}: {body[:300]}")
+        except urllib.error.URLError as e:
+            raise RuntimeError(f"tool-agent unreachable at {self.base_url}: {e.reason}")
+
+    def health(self) -> dict:
+        req = urllib.request.Request(
+            self.base_url + "/health",
+            headers={"Authorization": f"Bearer {self.token}"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode())
+
+    def run(self, tool: str, args: dict) -> ToolResult:
+        resp = self._post("/run", {"tool": tool, "args": args})
+        return ToolResult(
+            ok=resp.get("ok", False),
+            tool=tool,
+            argv=resp.get("argv", []),
+            stdout=resp.get("stdout", ""),
+            stderr=resp.get("stderr", ""),
+            exit_code=resp.get("exit_code", -1),
+            duration_ms=resp.get("duration_ms", 0),
+            traffic=resp.get("traffic"),
+            error=resp.get("error", ""),
+        )
+
+
+class ToolDispatcher:
+    """Scope-aware front door the worker loop uses."""
+
+    def __init__(self, agent: ToolAgentClient, scope: ScopeGate):
+        self.agent = agent
+        self.scope = scope
+
+    def dispatch(self, tool: str, args: dict) -> ToolResult:
+        if tool not in TOOL_CATALOGUE:
+            return ToolResult(False, tool, [], "", "", -1, 0,
+                              error=f"unknown tool {tool!r}")
+        # scope enforcement for targeted tools
+        if tool in TARGETED_TOOLS:
+            target = str(args.get("target", "")).strip()
+            if not target:
+                return ToolResult(False, tool, [], "", "", -1, 0,
+                                  error="missing target")
+            decision: ScopeDecision = self.scope.check(target)
+            if not decision.allowed:
+                return ToolResult(False, tool, [], "", "", -1, 0,
+                                  error=f"SCOPE DENIED: {decision.reason}")
+        # Hand the tool the exclusions it can actually use (suitable types only).
+        suitable = self.scope.tool_exclude_values(tool)
+        if suitable and "exclude" not in args:
+            args = {**args, "exclude": suitable}
+        try:
+            return self.agent.run(tool, args)
+        except Exception as e:  # noqa: BLE001
+            return ToolResult(False, tool, [], "", "", -1, 0, error=str(e))

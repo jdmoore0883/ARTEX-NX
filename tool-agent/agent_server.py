@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""
+ARTEX-NX tool-execution agent.
+
+Runs ON the tools host. Exposes a small, token-authenticated HTTP API the harness
+calls to execute real offensive tools. It is the execution environment + the
+recording layer rolled into one:
+
+  * Bearer-token auth on every request.
+  * A tool catalogue that maps {tool, args} -> a concrete, bounded argv (no raw
+    shell by default; a guarded `bash` tool is allowlist-only and off unless
+    enabled).
+  * Every execution is run with a timeout and its full stdout/stderr/exit/duration
+    returned to the harness, which stores it as a trace.
+  * HTTP tools (curl) additionally return structured request/response "traffic"
+    so findings can be bound to evidence.
+
+Stdlib only (http.server) so it installs on a fresh host with zero pip deps.
+
+Config via environment (see install.sh / artexnx-agent.env):
+  ARTEXNX_AGENT_TOKEN   required bearer token
+  ARTEXNX_AGENT_BIND    default 0.0.0.0
+  ARTEXNX_AGENT_PORT    default 8799
+  ARTEXNX_ALLOW_BASH    "1" to enable the guarded bash tool (default off)
+  ARTEXNX_TOOL_TIMEOUT  per-tool timeout seconds (default 900)
+  ARTEXNX_WORDLIST      default wordlist for ffuf (default seclists common.txt)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+
+def _version() -> str:
+    # VERSION lives at the project root, one level up from this file.
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "VERSION")
+    try:
+        with open(path) as f:
+            return f.read().strip() or "0.0.0"
+    except OSError:
+        return "0.0.0"
+
+
+VERSION = _version()
+TOKEN = os.environ.get("ARTEXNX_AGENT_TOKEN", "")
+BIND = os.environ.get("ARTEXNX_AGENT_BIND", "0.0.0.0")
+PORT = int(os.environ.get("ARTEXNX_AGENT_PORT", "8799"))
+ALLOW_BASH = os.environ.get("ARTEXNX_ALLOW_BASH", "0") == "1"
+TIMEOUT = int(os.environ.get("ARTEXNX_TOOL_TIMEOUT", "900"))
+DEFAULT_WORDLIST = os.environ.get(
+    "ARTEXNX_WORDLIST", "/usr/share/seclists/Discovery/Web-Content/common.txt")
+
+# Binaries the guarded bash tool may invoke (defense in depth; scope is enforced
+# harness-side, this is the on-box allowlist).
+BASH_ALLOWED_BINS = {
+    "nmap", "httpx", "nuclei", "katana", "ffuf", "dalfox", "sqlmap", "curl",
+    "subfinder", "whatweb", "dig", "whois", "host", "openssl", "nikto", "wafw00f",
+    "gobuster", "wget", "jq", "grep", "awk", "sed", "cat", "head", "echo", "cut",
+}
+BASH_DENY_SUBSTR = ["rm ", "mkfs", "dd ", ":(){", "shutdown", "reboot", ">/dev/",
+                    "iptables", "curl http://169.254"]
+
+
+def flags_list(args: dict) -> list[str]:
+    raw = args.get("flags", "")
+    if isinstance(raw, list):
+        return [str(x) for x in raw]
+    return shlex.split(str(raw)) if raw else []
+
+
+def build_argv(tool: str, args: dict) -> tuple[list[str], dict | None]:
+    """Return (argv, traffic_spec). traffic_spec is set for HTTP tools."""
+    target = str(args.get("target", "")).strip()
+    f = flags_list(args)
+
+    # Exclusions the harness deemed suitable for this tool (host/IP based).
+    excl = args.get("exclude") or []
+    excl = [str(x) for x in excl] if isinstance(excl, list) else []
+
+    if tool == "nmap":
+        ex = ["--exclude", ",".join(excl)] if excl else []
+        return (["nmap", "-Pn", "-T3", *ex, *f, target], None)
+    if tool == "httpx":
+        return (["httpx", "-silent", "-title", "-tech-detect", "-status-code",
+                 "-u", target, *f], None)
+    if tool == "nuclei":
+        tags = args.get("tags")
+        extra = ["-tags", str(tags)] if tags else []
+        if excl:
+            extra += ["-exclude-hosts", ",".join(excl)]
+        return (["nuclei", "-silent", "-u", target, *extra, *f], None)
+    if tool == "katana":
+        return (["katana", "-silent", "-u", target, *f], None)
+    if tool == "subfinder":
+        return (["subfinder", "-silent", "-d", target, *f], None)
+    if tool == "whatweb":
+        return (["whatweb", "--color=never", target, *f], None)
+    if tool == "dalfox":
+        return (["dalfox", "url", target, *f], None)
+    if tool == "sqlmap":
+        return (["sqlmap", "-u", target, "--batch", *f], None)
+    if tool == "ffuf":
+        wl = args.get("wordlist") or DEFAULT_WORDLIST
+        url = target if "FUZZ" in target else target.rstrip("/") + "/FUZZ"
+        return (["ffuf", "-s", "-w", wl, "-u", url, *f], None)
+    if tool == "curl":
+        method = str(args.get("method", "GET")).upper()
+        argv = ["curl", "-sS", "-i", "-m", "60", "-X", method]
+        for k, v in (args.get("headers") or {}).items():
+            argv += ["-H", f"{k}: {v}"]
+        if args.get("data"):
+            argv += ["--data", str(args["data"])]
+        argv.append(target)
+        return (argv, {"method": method, "url": target,
+                       "req_headers": args.get("headers") or {},
+                       "req_body": str(args.get("data", ""))})
+    if tool == "bash":
+        if not ALLOW_BASH:
+            raise PermissionError("bash tool disabled (set ARTEXNX_ALLOW_BASH=1)")
+        cmd = str(args.get("cmd", "")).strip()
+        low = cmd.lower()
+        for bad in BASH_DENY_SUBSTR:
+            if bad in low:
+                raise PermissionError(f"command blocked by deny rule: {bad!r}")
+        toks = shlex.split(cmd)
+        if not toks or toks[0].split("/")[-1] not in BASH_ALLOWED_BINS:
+            raise PermissionError(f"binary not allowlisted: {toks[0] if toks else '(empty)'}")
+        return (["bash", "-c", cmd], None)
+    raise ValueError(f"unknown tool {tool!r}")
+
+
+def parse_curl_evidence(stdout: str, spec: dict) -> dict:
+    """curl -i prints headers then body; split them into structured traffic."""
+    status = 0
+    headers: dict[str, str] = {}
+    body = stdout
+    # take the LAST header block (handles redirects)
+    parts = stdout.split("\r\n\r\n")
+    if len(parts) == 1:
+        parts = stdout.split("\n\n")
+    if len(parts) >= 2:
+        head = parts[-2]
+        body = parts[-1]
+        for i, line in enumerate(head.splitlines()):
+            if i == 0 and line.upper().startswith("HTTP/"):
+                bits = line.split()
+                if len(bits) >= 2 and bits[1].isdigit():
+                    status = int(bits[1])
+            elif ":" in line:
+                k, _, v = line.partition(":")
+                headers[k.strip()] = v.strip()
+    out = dict(spec)
+    out.update({"status_code": status, "resp_headers": headers,
+                "resp_body": body[:262144]})
+    return out
+
+
+def run_tool(tool: str, args: dict) -> dict:
+    try:
+        argv, traffic_spec = build_argv(tool, args)
+    except (PermissionError, ValueError) as e:
+        return {"ok": False, "error": str(e), "argv": [], "stdout": "",
+                "stderr": "", "exit_code": -1, "duration_ms": 0}
+
+    binary = argv[0]
+    if binary != "bash" and shutil.which(binary) is None:
+        return {"ok": False, "error": f"{binary} not installed on this host",
+                "argv": argv, "stdout": "", "stderr": "", "exit_code": 127,
+                "duration_ms": 0}
+
+    start = time.time()
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT)
+        dur = int((time.time() - start) * 1000)
+        result = {
+            "ok": True, "argv": argv, "stdout": proc.stdout[:400000],
+            "stderr": proc.stderr[:50000], "exit_code": proc.returncode,
+            "duration_ms": dur, "error": "",
+        }
+        if traffic_spec is not None:
+            result["traffic"] = parse_curl_evidence(proc.stdout, traffic_spec)
+        return result
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": f"timeout after {TIMEOUT}s", "argv": argv,
+                "stdout": "", "stderr": "", "exit_code": -1,
+                "duration_ms": int((time.time() - start) * 1000)}
+
+
+AVAILABLE_TOOLS = ["nmap", "httpx", "nuclei", "katana", "ffuf", "dalfox",
+                   "sqlmap", "curl", "subfinder", "whatweb"] + (["bash"] if ALLOW_BASH else [])
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = f"artexnx-tool-agent/{VERSION}"
+
+    def _auth_ok(self) -> bool:
+        if not TOKEN:
+            return False
+        got = self.headers.get("Authorization", "")
+        return got == f"Bearer {TOKEN}"
+
+    def _send(self, code: int, payload: dict):
+        data = json.dumps(payload).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, fmt, *a):  # quieter logging
+        print(f"[tool-agent] {self.address_string()} {fmt % a}", flush=True)
+
+    def do_GET(self):
+        if self.path == "/health":
+            if not self._auth_ok():
+                return self._send(401, {"error": "unauthorized"})
+            installed = [t for t in AVAILABLE_TOOLS
+                         if t == "bash" or shutil.which(t)]
+            return self._send(200, {"ok": True, "version": VERSION, "tools": installed,
+                                    "bash_enabled": ALLOW_BASH})
+        self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        if not self._auth_ok():
+            return self._send(401, {"error": "unauthorized"})
+        if self.path != "/run":
+            return self._send(404, {"error": "not found"})
+        length = int(self.headers.get("Content-Length", "0"))
+        try:
+            body = json.loads(self.rfile.read(length).decode())
+        except Exception:  # noqa: BLE001
+            return self._send(400, {"error": "invalid json"})
+        tool = body.get("tool", "")
+        args = body.get("args", {}) or {}
+        print(f"[tool-agent] run {tool} {json.dumps(args)[:200]}", flush=True)
+        self._send(200, run_tool(tool, args))
+
+
+def main():
+    if not TOKEN:
+        raise SystemExit("ARTEXNX_AGENT_TOKEN is required (see install.sh)")
+    srv = ThreadingHTTPServer((BIND, PORT), Handler)
+    print(f"[tool-agent] listening on {BIND}:{PORT}  bash={'on' if ALLOW_BASH else 'off'}",
+          flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        srv.shutdown()
+
+
+if __name__ == "__main__":
+    main()
