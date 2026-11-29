@@ -67,6 +67,13 @@ BASH_ALLOWED_BINS = {
 BASH_DENY_SUBSTR = ["rm ", "mkfs", "dd ", ":(){", "shutdown", "reboot", ">/dev/",
                     "iptables", "curl http://169.254"]
 
+# github-dork bounds. Code search is rate-limited by GitHub (~10 req/min), so the
+# per-query result count is capped; pack fan-out is bounded by the playbook caps.
+GITHUB_DORK_MAX_LIMIT = 100
+# A single search term / qualifier token must match this (no leading '-' so it can
+# never be read as a gh flag; no shell metacharacters by construction).
+GITHUB_DORK_TOKEN_RE = re.compile(r"[\w.:/@*+#=,\"' -]{1,120}")
+
 
 def flags_list(args: dict) -> list[str]:
     raw = args.get("flags", "")
@@ -125,6 +132,34 @@ def build_argv(tool: str, args: dict) -> tuple[list[str], dict | None]:
         raw = rtypes if isinstance(rtypes, list) else str(rtypes).replace(",", " ").split()
         types = [str(t).upper() for t in raw if re.fullmatch(r"[A-Za-z]{1,10}", str(t))]
         return (["dig", "+nocmd", "+noall", "+answer", target, *(types or ["A"]), *f], None)
+    if tool == "github-dork":
+        # Discovery-only GitHub code search for secrets referencing an in-scope
+        # domain. `target` is that domain (scope-gated harness-side); `pattern`
+        # adds GitHub search qualifiers/terms. We do NOT authenticate against any
+        # vendor to confirm a found key is live — that is a separate, higher-risk
+        # action a human decides on. gh reads GH_TOKEN/GITHUB_TOKEN from the env.
+        if not target:
+            raise ValueError("github-dork needs a target (in-scope domain)")
+        try:
+            limit = int(args.get("limit", 30))
+        except (TypeError, ValueError):
+            limit = 30
+        limit = max(1, min(limit, GITHUB_DORK_MAX_LIMIT))
+        pattern = args.get("pattern", "")
+        raw = pattern if isinstance(pattern, list) else shlex.split(str(pattern))
+        pat_tokens = []
+        for tok in raw:
+            tok = str(tok)
+            if tok.startswith("-"):
+                raise PermissionError(
+                    f"github-dork pattern token may not start with '-': {tok!r}")
+            if not GITHUB_DORK_TOKEN_RE.fullmatch(tok):
+                raise PermissionError(
+                    f"github-dork pattern token has illegal characters: {tok!r}")
+            pat_tokens.append(tok)
+        return (["gh", "search", "code", target, *pat_tokens,
+                 "--limit", str(limit),
+                 "--json", "repository,path,sha,textMatches,url"], None)
     if tool == "dalfox":
         return (["dalfox", "url", target, *f], None)
     if tool == "sqlmap":
@@ -295,7 +330,7 @@ def run_tool(tool: str, args: dict) -> dict:
 
 AVAILABLE_TOOLS = ["nmap", "httpx", "nuclei", "katana", "ffuf", "dalfox",
                    "sqlmap", "curl", "subfinder", "whatweb", "dig",
-                   "tls-cert"] + (["bash"] if ALLOW_BASH else [])
+                   "tls-cert", "github-dork"] + (["bash"] if ALLOW_BASH else [])
 
 
 class Handler(BaseHTTPRequestHandler):

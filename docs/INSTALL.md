@@ -258,7 +258,11 @@ the service, so you don't need to touch the unit to rotate credentials.
 
 Agent env keys: `ARTEXNX_AGENT_TOKEN`, `ARTEXNX_AGENT_BIND`, `ARTEXNX_AGENT_PORT`,
 `ARTEXNX_ALLOW_BASH` (`1` enables the guarded shell tool), `ARTEXNX_TOOL_TIMEOUT`,
-`ARTEXNX_WORDLIST`. Edit the file then `sudo systemctl restart artexnx-agent`.
+`ARTEXNX_WORDLIST`, and `GH_TOKEN` (the GitHub token the `github-dork` tool hands
+to the `gh` CLI; a fine-grained PAT with public-repo read is enough — leave it
+unset to disable `github-dork`). Set it at install time with `--gh-token`
+(or `ARTEXNX_GH_TOKEN`), or edit the file. Edit the file then
+`sudo systemctl restart artexnx-agent`.
 
 ---
 

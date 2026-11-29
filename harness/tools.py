@@ -32,12 +32,16 @@ TOOL_CATALOGUE = {
     "whatweb": "Web tech fingerprint. args: {target, flags?}",
     "dig":     "DNS lookup (A/AAAA/CNAME/MX/TXT/NS/...). args: {target, type?, flags?}",
     "tls-cert": "Fetch & parse the TLS certificate (subject/issuer/validity/SANs). args: {target, port?}",
+    "github-dork": "Search public GitHub code for leaked secrets referencing an in-scope domain (discovery only; does NOT validate found keys). args: {target (in-scope domain), pattern? (GitHub search qualifier/term, e.g. filename:.env), limit?}",
     "bash":    "Guarded shell command on the tools host (allowlisted binaries only). args: {cmd}",
 }
 
-# tools whose target must pass the scope gate
+# tools whose target must pass the scope gate. github-dork's target is the
+# in-scope DOMAIN the search is restricted to, so it is gated like any host:
+# the worker may only dork for the client's own identifiers.
 TARGETED_TOOLS = {"nmap", "httpx", "nuclei", "katana", "ffuf", "dalfox",
-                  "sqlmap", "curl", "subfinder", "whatweb", "dig", "tls-cert"}
+                  "sqlmap", "curl", "subfinder", "whatweb", "dig", "tls-cert",
+                  "github-dork"}
 
 
 @dataclass

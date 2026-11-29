@@ -72,6 +72,8 @@ Common options:
   --password PASS       WebUI password (generated if binding off-loopback and unset)
   --agent-url URL       (web mode) URL of the remote tool agent, e.g. http://10.0.0.5:8799
   --agent-token TOKEN   (web mode) bearer token printed by the agent install
+  --gh-token TOKEN      (agent/all) GitHub token for the github-dork tool
+                        (or ARTEXNX_GH_TOKEN; falls back to GH_TOKEN/GITHUB_TOKEN)
 
 Source options (where the code comes from):
   --ref REF             branch or tag to download (default main; e.g. dev, v0.24.0)
@@ -107,6 +109,9 @@ init_settings() {
   WEB_THEME="${ARTEXNX_WEB_THEME:-}"
   AGENT_URL="${ARTEXNX_AGENT_URL:-}"
   AGENT_TOKEN="${ARTEXNX_AGENT_TOKEN:-}"
+  # Token the agent hands to the `gh` CLI for the github-dork tool. Prefer an
+  # explicit ARTEXNX_GH_TOKEN; fall back to a GH_TOKEN/GITHUB_TOKEN already in env.
+  GH_TOKEN="${ARTEXNX_GH_TOKEN:-${GH_TOKEN:-${GITHUB_TOKEN:-}}}"
   RUN_USER="${ARTEXNX_RUN_USER:-}"
   REPO="${ARTEXNX_REPO:-${DEFAULT_REPO}}"
   REF="${ARTEXNX_REF:-main}"
@@ -155,6 +160,8 @@ parse_args() {
       --agent-url=*)   AGENT_URL="${1#*=}" ;;
       --agent-token)   AGENT_TOKEN="${2:?--agent-token needs a value}"; shift ;;
       --agent-token=*) AGENT_TOKEN="${1#*=}" ;;
+      --gh-token)      GH_TOKEN="${2:?--gh-token needs a value}"; shift ;;
+      --gh-token=*)    GH_TOKEN="${1#*=}" ;;
       --ref)           REF="${2:?--ref needs a value}"; REF_GIVEN=1; shift ;;
       --ref=*)         REF="${1#*=}"; REF_GIVEN=1 ;;
       --repo)          REPO="${2:?--repo needs a value}"; shift ;;
@@ -332,6 +339,17 @@ resolve_settings() {
       [[ -n "${AGENT_TOKEN}" ]] || die "web mode needs --agent-token (or ARTEXNX_AGENT_TOKEN)"
     fi
   fi
+
+  # agent/all modes: optionally capture a GitHub token for the github-dork tool.
+  # Skipped if one was given on the CLI/env or the existing agent env already has
+  # a real one; blank answer leaves github-dork disabled (it just fails per-call).
+  if [[ ( "${MODE}" == "agent" || "${MODE}" == "all" ) && -z "${GH_TOKEN}" \
+        && "${ASSUME_YES}" -eq 0 && "${DRYRUN}" -eq 0 ]]; then
+    if ! { [[ -r "${AGENT_ENV}" ]] && grep -q '^GH_TOKEN=.' "${AGENT_ENV}"; }; then
+      printf 'GitHub token for the github-dork tool (optional, Enter to skip): ' >&2
+      read -r GH_TOKEN </dev/tty 2>/dev/null || true
+    fi
+  fi
 }
 
 _loopback() { [[ "${WEB_BIND}" == "127.0.0.1" || "${WEB_BIND}" == "localhost" || "${WEB_BIND}" == "::1" ]]; }
@@ -438,10 +456,21 @@ make_agent_token() {   # sets TOKEN; reuses the one in AGENT_ENV if present
   fi
 }
 
-write_agent_env() {   # $1 = bind address. Existing file is kept (only the port is synced).
+upsert_gh_token() {   # keep/replace the GH_TOKEN line in AGENT_ENV without clobbering it
+  [[ -n "${GH_TOKEN}" ]] || return 0
+  if grep -q '^#*GH_TOKEN=' "${AGENT_ENV}"; then
+    sed -i "s|^#*GH_TOKEN=.*|GH_TOKEN=${GH_TOKEN}|" "${AGENT_ENV}"
+  else
+    printf 'GH_TOKEN=%s\n' "${GH_TOKEN}" >> "${AGENT_ENV}"
+  fi
+  say "Set GH_TOKEN in ${AGENT_ENV} (github-dork enabled)"
+}
+
+write_agent_env() {   # $1 = bind address. Existing file is kept (port + gh-token synced).
   local bind="$1"
   if [[ -f "${AGENT_ENV}" ]] && grep -q ARTEXNX_AGENT_TOKEN "${AGENT_ENV}"; then
     sed -i "s/^ARTEXNX_AGENT_PORT=.*/ARTEXNX_AGENT_PORT=${AGENT_PORT}/" "${AGENT_ENV}"
+    upsert_gh_token
     return 0
   fi
   cat > "${AGENT_ENV}" <<EOF
@@ -453,6 +482,10 @@ ARTEXNX_AGENT_PORT=${AGENT_PORT}
 ARTEXNX_ALLOW_BASH=0
 ARTEXNX_TOOL_TIMEOUT=900
 ARTEXNX_WORDLIST=/usr/share/seclists/Discovery/Web-Content/common.txt
+# Token the \`gh\` CLI uses for the github-dork tool (public-repo read is enough).
+# Leave unset to disable github-dork; it then fails per-call without affecting
+# any other tool.
+$( [[ -n "${GH_TOKEN}" ]] && printf 'GH_TOKEN=%s' "${GH_TOKEN}" || printf '#GH_TOKEN=' )
 EOF
   chmod 600 "${AGENT_ENV}"
   say "Wrote ${AGENT_ENV}"
@@ -705,6 +738,7 @@ install_agent() {
    Service : systemctl status artexnx-agent
    Port    : ${AGENT_PORT}   (bind 0.0.0.0)
    Token   : ${TOKEN}
+   github-dork : $( [[ -n "${GH_TOKEN}" ]] && echo "enabled (GH_TOKEN set)" || echo "disabled — add GH_TOKEN to ${AGENT_ENV} and restart" )
 
  On the harness/web host, install with:
    curl -fsSL https://raw.githubusercontent.com/${REPO}/${REF}/install.sh | sudo bash -s -- \\

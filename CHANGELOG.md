@@ -4,6 +4,34 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.33.0 — 2026-11-29
+
+- **New `github-dork` tool + `secrets-recon` playbook pack.** Searches public
+  GitHub code (`gh search code`) for leaked credentials that reference an
+  in-scope domain. The tool's `target` is the domain, so it passes the same
+  `ScopeGate.check()` as any host — a worker can only dork for the client's own
+  identifiers, never an arbitrary org. Args: `{target, pattern?, limit?}`;
+  `pattern` tokens are charset-validated and can never start with `-` (no gh-flag
+  smuggling), `limit` is capped at 100. Output is framed untrusted like every
+  tool result. **Discovery only:** a hit is reported as a finding with the
+  repo/path/line as evidence; the harness never authenticates the found key
+  against its vendor — verifying whether a key is live is left to a human.
+- The `secrets-recon` default pack fans the common exposure classes (`.env`
+  files, `api_key`/`password` references, AWS/GitHub/Slack token prefixes) out
+  over every in-scope `root_domain`/`subdomain`, each ANDed with the domain.
+  GitHub code search is rate-limited (~10 req/min); playbook caps bound the
+  fan-out, and large scopes should trim the enabled rule set.
+- `gh` (GitHub CLI) added to `tool-agent/install-tools.sh`; it reads
+  `GH_TOKEN`/`GITHUB_TOKEN` from the agent environment.
+- **Installer wiring:** `install.sh` (agent/all modes) now takes `--gh-token`
+  (or `ARTEXNX_GH_TOKEN`, falling back to a `GH_TOKEN`/`GITHUB_TOKEN` in env),
+  prompts for it interactively when unset, and writes/updates `GH_TOKEN` in
+  `/etc/artexnx-agent.env` (fresh installs get a commented placeholder; re-runs
+  upsert without clobbering the agent token or duplicating the line). The agent
+  install banner reports whether `github-dork` is enabled.
+- Tests: `tests/test_github_dork.py` (argv build, limit cap, flag/charset
+  rejection, scope gating of the domain, pack loads & rules fire).
+
 ## 0.32.0 — 2026-11-29
 
 - **New: whole-instance backup & restore** (Settings → Backup & restore, API
