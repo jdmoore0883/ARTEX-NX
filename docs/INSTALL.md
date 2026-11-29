@@ -57,14 +57,44 @@ If you'd rather run a **fully local model** instead, skip the Claude login and s
 
 ## A. All-in-one install (recommended)
 
-Copy the whole project to the tools host and run one script:
+One command, with no checkout needed. The installer downloads the source itself:
 
 ```bash
-scp -r artex-nx user@host:/home/user/artex-nx
-ssh user@host
-cd artex-nx
-sudo ./install.sh --all      # or: sudo ./install.sh  (interactive menu)
+curl -fsSL https://raw.githubusercontent.com/JDMoore0883/ARTEX-NX/main/install.sh | sudo bash -s -- --all
+# interactive menu instead:   curl -fsSL https://raw.githubusercontent.com/JDMoore0883/ARTEX-NX/main/install.sh | sudo bash
+# a branch or tag:            ... | sudo bash -s -- --all --ref dev     (or --ref v0.24.0)
+# preview only:               ... | bash -s -- --all --dry-run
 ```
+
+From a checkout it works the same way and uses the local tree:
+`sudo ./install.sh --all`. You can always read the script before running it:
+`curl -fsSL https://raw.githubusercontent.com/JDMoore0883/ARTEX-NX/main/install.sh -o install.sh; less install.sh; sudo bash install.sh --all`.
+
+### Updating
+
+Run the **same one-liner again**, or use the copy the installer leaves in the
+install folder:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/JDMoore0883/ARTEX-NX/main/install.sh | sudo bash        # detects the install and updates it
+sudo /opt/artexnx/install.sh --update        # same thing; always downloads fresh code
+sudo /opt/artexnx/install.sh --update --ref dev
+```
+
+An update replaces the code and restarts the services. It **keeps**:
+
+- `config.json`. New default keys are added; your values are never overwritten.
+- The database. `init_db` applies schema additions.
+- The agent token in `/etc/artexnx-agent.env`.
+- The WebUI bind, port, username, password and theme.
+- The run user.
+
+A flag you pass (e.g. `--bind`, `--password`) overrides the kept value. Code is
+copied over the old tree rather than wiped, so custom themes, custom bounty
+importers and playbooks survive. The `artexnx-web` unit file is regenerated,
+so put any extra environment you add by hand in a drop-in
+(`sudo systemctl edit artexnx-web`), not in the unit itself. The scanner
+toolchain is not re-run on update unless you pass `--tools`.
 
 > **One unified installer.** `install.sh` has three modes — `--all` (this
 > section), `--agent` (tools host only, §C), and `--web` (harness + WebUI pointing
@@ -305,8 +335,8 @@ If you want the harness/WebUI on a different host than the tools host:
 **On the tools host** (agent only) — the same unified installer, `--agent` mode:
 
 ```bash
-cd artex-nx
-sudo ./install.sh --agent   # installs + starts artexnx-agent (bind 0.0.0.0:8799),
+curl -fsSL https://raw.githubusercontent.com/JDMoore0883/ARTEX-NX/main/install.sh | sudo bash -s -- --agent
+                            # installs + starts artexnx-agent (bind 0.0.0.0:8799),
                             # offers the scanner toolchain, and prints token + URL
 sudo ufw allow from <HARNESS_HOST_IP> to any port 8799 proto tcp
 ```
@@ -315,8 +345,7 @@ sudo ufw allow from <HARNESS_HOST_IP> to any port 8799 proto tcp
 `artexnx-web` systemd service, installs the Claude Code CLI, and initialises the DB):
 
 ```bash
-cd artex-nx
-sudo ./install.sh --web \
+curl -fsSL https://raw.githubusercontent.com/JDMoore0883/ARTEX-NX/main/install.sh | sudo bash -s -- --web \
      --agent-url http://<tools-host-ip>:8799 \
      --agent-token <token-printed-by-the-agent-install>
 # then sign the reasoning backend in once as the run user (see the printed steps).
