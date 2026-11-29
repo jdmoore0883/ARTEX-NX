@@ -64,6 +64,20 @@ Flask UI: targets CRUD + tasks + findings + reports + playbooks + logs + Setting
   drive a page-local poller that skips updates while text is selected. Force
   rotation calls `logkit.force_rotate()`.
 
+## Responsive / mobile
+
+The whole UI must stay usable on a phone (~390px) and tablet. It's handled
+globally in `STRUCTURAL_CSS` + `BASE`, so new pages get it for free if they use the
+standard building blocks (`.card`, `.row`, `.inline`, tables, `.hint`):
+- Header collapses to a ☰ menu at ≤860px (`toggleNav`, `#mainnav`).
+- Every `<table>` is auto-wrapped in a `.tscroll` horizontal-scroll box by
+  `wrapTables()` (MutationObserver covers JS-rendered tables) — don't add your own.
+- `.hint` tooltips open as a tap popover (`#tip-pop`) since touch has no hover.
+- Queue reordering has ▲/▼ `.qmove` buttons on touch devices (HTML5 drag-and-drop
+  doesn't fire on touch); keep `_QMOVE_HTML` and JS `QMOVE` in sync.
+- Avoid fixed `width:`/`min-width:` in px wider than ~300px and `white-space:nowrap`
+  on long text. Check a new page at 390px wide before calling it done.
+
 ## How to add a theme
 
 Drop `webui/themes/<name>.css` defining the `:root` palette variables (see

@@ -4,6 +4,20 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.28.0 — 2026-11-29
+
+- **Responsive WebUI — fully usable from a phone or tablet.**
+  - Header collapses into a ☰ menu on narrow screens (≤860px) and wraps
+    instead of overflowing on mid-size screens. Desktop layout unchanged.
+  - Every table scrolls horizontally inside its card instead of widening the
+    page; table text wraps between words only, so columns stay readable.
+  - Inline form rows wrap on phones; inputs use 16px text so iOS doesn't
+    zoom on focus; long paths/code wrap instead of running off-screen.
+  - `?` help hints open as a tap popover (touch screens have no hover).
+  - Run queue: ▲/▼ buttons to reorder queued tasks on touch devices, where
+    drag-and-drop doesn't work.
+  - Bigger tap targets for small buttons and pagers on touch devices.
+
 ## 0.27.1 — 2026-11-28
 
 - Docs: removed a note from `CLAUDE.md` that referred to private, out-of-tree

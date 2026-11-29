@@ -806,7 +806,7 @@ TIP = {
     "status": ("created → queued → running → done. 'queued' means another run is "
                "in progress; this one starts when it finishes."),
     "queue": ("Tasks run one at a time. The running task is on top; queued tasks "
-              "run top-to-bottom. Drag a queued task to move it earlier or later."),
+              "run top-to-bottom. Drag a queued task (or tap ▲/▼ on a touch screen) to move it earlier or later."),
     "auth": ("WebUI login. Stored as a salted hash in a credentials file; "
              "changing it here takes effect immediately (no restart)."),
     "updates": ("Checks the GitHub repo this install came from for every branch and the "
@@ -1095,6 +1095,55 @@ STRUCTURAL_CSS = """
  .pager button.cur{background:var(--accent);color:var(--accent-txt);border-color:var(--accent)}
  .pager button:disabled{opacity:.4;cursor:default}
  .pager .pinfo{color:var(--muted);font-size:12px;margin-left:auto}
+ /* ---- Responsive layout (phones / tablets) ---- */
+ header{flex-wrap:wrap;row-gap:6px}
+ .hbrand{display:flex;align-items:center;gap:10px}
+ #mainnav{display:flex;flex-wrap:wrap;gap:6px 16px;align-items:center;flex:1}
+ .hmeta{display:flex;gap:10px;align-items:center;margin-left:auto}
+ .navtoggle{display:none;width:auto;padding:4px 12px;font-size:18px;line-height:1.2}
+ .tscroll{overflow-x:auto;-webkit-overflow-scrolling:touch;max-width:100%}
+ .card,.flash{overflow-wrap:anywhere} code,pre{overflow-wrap:anywhere}
+ /* Badges and column headers must not break mid-word inside narrow table cells. */
+ .pill,.st,th,td button,td .btn,td select{white-space:nowrap;overflow-wrap:normal}
+ /* Table text breaks between words only (break-word doesn't shrink min-content),
+    so columns never collapse to a letter wide; .tscroll scrolls any excess. */
+ table{overflow-wrap:break-word}
+ img,video{max-width:100%}
+ .qmove{display:none;background:var(--ghost);color:var(--txt);border:1px solid var(--line);
+   border-radius:6px;padding:4px 10px;font-size:13px;width:auto}
+ #tip-pop{position:absolute;z-index:100;max-width:min(320px,calc(100vw - 16px));
+   background:var(--panel);color:var(--txt);border:1px solid var(--accent);border-radius:8px;
+   padding:8px 10px;font-size:12px;line-height:1.45;box-shadow:0 6px 24px rgba(0,0,0,.35)}
+ @media (max-width:860px){
+   header{padding:10px 14px}
+   .hbrand{width:100%} .navtoggle{display:inline-block;margin-left:auto}
+   #mainnav{display:none;flex-direction:column;align-items:stretch;gap:0;width:100%;
+     max-height:calc(100vh - 60px);overflow-y:auto}
+   header.navopen #mainnav{display:flex}
+   #mainnav a{padding:10px 4px;border-bottom:1px solid var(--line)}
+   header a.navactive{border-bottom:1px solid var(--line);border-left:3px solid var(--accent);padding-left:8px}
+   .hmeta{margin:8px 0 2px;flex-wrap:wrap}
+   .hagent{flex-basis:100%;font-size:12px}
+ }
+ @media (max-width:640px){
+   .wrap{padding:12px} .card{padding:12px;border-radius:8px}
+   /* 16px inputs stop iOS from zooming the page when a field gets focus */
+   input,select,textarea{font-size:16px}
+   .inline{flex-wrap:wrap}
+   .inline>*{flex:1 1 140px;min-width:0}
+   .inline>button,.inline>.btn,.inline>input[type=submit]{flex:0 0 auto}
+   .row>div{min-width:min(160px,100%)}
+   td,th{padding:6px 6px}
+   /* Text cells keep a readable width; the .tscroll wrapper scrolls the rest. */
+   td{min-width:4.5em} td:has(>input[type=checkbox]:only-child){min-width:0}
+   .pager .pinfo{margin-left:0;flex-basis:100%}
+ }
+ @media (hover:none),(pointer:coarse){
+   .btn.sm{padding:7px 12px} .pager button{padding:6px 11px;min-width:36px}
+   .hint{width:22px;height:22px;line-height:22px;font-size:12px}
+   .qmove{display:inline-block} ul.queue .qgrip{display:none}
+   ul.queue li.queued{cursor:default}
+ }
 """
 
 BASE = """
@@ -1108,7 +1157,11 @@ BASE = """
    document.documentElement.setAttribute('data-theme',t);}}catch(e){}})();
 </script>
 <style>{{ structural_css }}</style></head><body>
-<header><b>ARTEX-NX</b> <span class="muted" style="font-size:11px">v{{ version }}</span>
+<header id="topbar">
+ <div class="hbrand"><b>ARTEX-NX</b> <span class="muted" style="font-size:11px">v{{ version }}</span>
+  <button type="button" class="navtoggle btn ghost" aria-label="Menu" aria-controls="mainnav"
+    aria-expanded="false" onclick="toggleNav()">☰</button></div>
+ <nav id="mainnav">
  <a href="{{ url_for('index') }}" class="{{ 'navactive' if active=='targets' }}">Targets</a>
  <a href="{{ url_for('tasks') }}" class="{{ 'navactive' if active=='tasks' }}">Tasks</a>
  <a href="{{ url_for('findings_all') }}" class="{{ 'navactive' if active=='findings' }}">Findings</a>
@@ -1119,10 +1172,11 @@ BASE = """
  <a href="{{ url_for('help_page') }}" class="{{ 'navactive' if active=='help' }}">Help</a>
  <a href="{{ url_for('settings') }}" class="{{ 'navactive' if active=='settings' }}">Settings</a>
  <a href="{{ url_for('api_docs') }}" target="_blank" title="REST API explorer (Swagger UI)">API</a>
- <span class="muted" style="margin-left:auto">agent: {{ agent }}</span>
+ <span class="hmeta"><span class="muted hagent">agent: {{ agent }}</span>
  <select id="themeSel" title="Theme" onchange="applyTheme(this.value)"></select>
  <button class="btn sm ghost themebtn" title="Toggle dark / light"
-   onclick="toggleMode()">◐</button>
+   onclick="toggleMode()">◐</button></span>
+ </nav>
 </header>
 <div class="wrap">
  {% with msgs = get_flashed_messages() %}{% for m in msgs %}<div class="flash">{{ m }}</div>{% endfor %}{% endwith %}
@@ -1147,6 +1201,46 @@ BASE = """
    }
    applyTheme(THEMES[(THEMES.indexOf(c)+1)%THEMES.length]);
  }
+ // ---- Responsive helpers: mobile nav, scrollable tables, tap-to-show hints ----
+ function toggleNav(force){
+   var h=document.getElementById('topbar'); if(!h) return;
+   var open=(force===undefined)?!h.classList.contains('navopen'):!!force;
+   h.classList.toggle('navopen',open);
+   var b=h.querySelector('.navtoggle'); if(b) b.setAttribute('aria-expanded',open?'true':'false');
+ }
+ function wrapTables(root){
+   // Wrap every table in a horizontal-scroll box so wide tables never widen the page.
+   // The table element itself is kept (pollers patch it by id), only re-parented.
+   [].forEach.call((root||document).querySelectorAll('table'),function(t){
+     var p=t.parentElement; if(!p || p.classList.contains('tscroll')) return;
+     var w=document.createElement('div'); w.className='tscroll';
+     p.insertBefore(w,t); w.appendChild(t);
+   });
+ }
+ wrapTables(document);
+ try{ new MutationObserver(function(ms){
+     for(var i=0;i<ms.length;i++){ if(ms[i].addedNodes.length){ wrapTables(document); return; } }
+   }).observe(document.body,{childList:true,subtree:true}); }catch(e){}
+ function hideTip(){var p=document.getElementById('tip-pop'); if(p) p.hidden=true;}
+ document.addEventListener('click',function(e){
+   var t=e.target, h=t.closest?t.closest('.hint'):null;
+   if(!h){ if(!(t.closest&&t.closest('#tip-pop'))) hideTip(); return; }
+   // Tooltips are title= attributes, which touch screens never show: tap opens a popover.
+   e.preventDefault(); e.stopPropagation();
+   var txt=h.getAttribute('title')||h.getAttribute('data-tip')||'';
+   if(!txt) return;
+   var p=document.getElementById('tip-pop');
+   if(!p){ p=document.createElement('div'); p.id='tip-pop'; p.setAttribute('role','tooltip');
+     document.body.appendChild(p); }
+   if(!p.hidden && p._for===h){ hideTip(); return; }
+   p._for=h; p.textContent=txt; p.hidden=false;
+   var r=h.getBoundingClientRect(), pw=p.offsetWidth, vw=document.documentElement.clientWidth;
+   var left=Math.max(8, Math.min(r.left, vw-pw-8));
+   p.style.left=(left+window.scrollX)+'px'; p.style.top=(r.bottom+window.scrollY+6)+'px';
+ }, true);
+ window.addEventListener('resize',function(){ hideTip();
+   if(window.innerWidth>860) toggleNav(false); });
+ document.addEventListener('keydown',function(e){ if(e.key==='Escape'){ hideTip(); toggleNav(false);} });
  (function(){
    var sel=document.getElementById('themeSel');
    THEMES.forEach(function(n){var o=document.createElement('option');o.value=n;
@@ -1245,6 +1339,17 @@ BASE = """
      li.addEventListener('dragleave', function(){ li.classList.remove('qdragover'); });
    });
  }
+ var QMOVE='<button type="button" class="qmove" title="Move up" aria-label="Move up" onclick="queueMove(this,-1)">▲</button>'
+   +'<button type="button" class="qmove" title="Move down" aria-label="Move down" onclick="queueMove(this,1)">▼</button>';
+ function queueMove(btn, dir){
+   // Touch-friendly reorder: swap with the neighbouring queued row, then save.
+   var li=btn.closest('li.queued'), ul=li&&li.parentElement; if(!ul) return;
+   var sib=dir<0?li.previousElementSibling:li.nextElementSibling;
+   if(!sib||!sib.classList.contains('queued')) return;
+   if(dir<0) ul.insertBefore(li,sib); else ul.insertBefore(sib,li);
+   [].forEach.call(ul.querySelectorAll('li.queued .qpos'),function(s,i){s.textContent='#'+(i+1);});
+   qSuppressUntil=Date.now()+2500; queueSave();
+ }
  function renderQueue(list){
    var ul=document.getElementById('queue-list'); if(!ul) return;
    if(qDragging || Date.now()<qSuppressUntil){ markQLive(); return; }
@@ -1260,7 +1365,7 @@ BASE = """
          +'<span class="st st-running" style="margin-left:auto">● running</span></li>';
      return '<li class="qrow queued" draggable="true" data-tid="'+t.id+'"><span class="qgrip" title="Drag to reorder">⠿</span>'
        +'<a href="/task/'+t.id+'">'+esc(t.title)+'</a>'
-       +'<span class="muted qpos" style="margin-left:auto">#'+t.queue_position+'</span></li>';
+       +'<span class="muted qpos" style="margin-left:auto">#'+t.queue_position+'</span>'+QMOVE+'</li>';
    }).join('');
    ul.innerHTML = html || '<li class="muted" style="border:0">Nothing running or queued.</li>';
    queueAttach(); markQLive();
@@ -1987,6 +2092,15 @@ def add_task(cid):
     return redirect(url_for("task_view", tid=r["id"]))
 
 
+# Up/down buttons for reordering queued tasks on touch screens, where HTML5
+# drag-and-drop doesn't fire. CSS shows them only on (hover:none)/(pointer:coarse).
+# Keep in sync with QMOVE in BASE.
+_QMOVE_HTML = ("<button type='button' class='qmove' title='Move up' aria-label='Move up' "
+               "onclick='queueMove(this,-1)'>▲</button>"
+               "<button type='button' class='qmove' title='Move down' aria-label='Move down' "
+               "onclick='queueMove(this,1)'>▼</button>")
+
+
 def _queue_li(item: dict) -> str:
     if item["state"] == "running":
         return (f"<li class='qrow running' data-tid='{item['id']}'>"
@@ -1996,7 +2110,8 @@ def _queue_li(item: dict) -> str:
     return (f"<li class='qrow queued' draggable='true' data-tid='{item['id']}'>"
             f"<span class='qgrip' title='Drag to reorder'>⠿</span>"
             f"<a href='{url_for('task_view', tid=item['id'])}'>{_html_escape(item['title'])}</a>"
-            f"<span class='muted qpos' style='margin-left:auto'>#{item['pos']}</span></li>")
+            f"<span class='muted qpos' style='margin-left:auto'>#{item['pos']}</span>"
+            f"{_QMOVE_HTML}</li>")
 
 
 def _render_queue_card(db) -> str:
@@ -2008,7 +2123,7 @@ def _render_queue_card(db) -> str:
             f"<span id='q-live' class='live' style='margin-left:10px'></span></h2>"
             f"<ul id='queue-list' class='queue'>{inner}</ul>"
             f"<div class='muted' style='font-size:12px'>Runs are serialized — one at a "
-            f"time. Drag a queued task to move it forward or back in line.</div></div>")
+            f"time. Drag a queued task (or tap ▲/▼ on a touch screen) to move it forward or back in line.</div></div>")
 
 
 @app.route("/tasks")
