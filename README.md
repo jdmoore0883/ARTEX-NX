@@ -69,7 +69,7 @@ prints the one remaining step. Run the same command again later to **update**.
 Your config, data, token and login are kept.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/JDMoore0883/ARTEX-NX/main/install.sh | sudo bash -s -- --all
+curl -fsSL https://raw.githubusercontent.com/jdmoore0883/ARTEX-NX/main/install.sh | sudo bash -s -- --all
 # (or from a checkout:  sudo ./install.sh --all)
 
 # one interactive step — sign the reasoning backend in (no API key):
