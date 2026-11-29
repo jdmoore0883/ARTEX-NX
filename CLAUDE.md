@@ -19,9 +19,6 @@ other personal or internal identifying detail.
 - This applies to programmers and to Claude. If you're tempted to add a real
   name "just as an example," use a placeholder instead.
 
-(There is one specific operator org name that must never appear in this project
-unless explicitly requested in the moment — see the imported project-memory file.)
-
 ## Versioning — read this first
 
 The version lives in the top-level **`VERSION`** file, read at runtime by

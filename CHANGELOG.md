@@ -4,6 +4,11 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.27.1 — 2026-11-28
+
+- Docs: removed a note from `CLAUDE.md` that referred to private, out-of-tree
+  material. No functional change.
+
 ## 0.27.0 — 2026-11-28
 
 - **Update ARTEX-NX from the WebUI** (Settings → Software updates).
