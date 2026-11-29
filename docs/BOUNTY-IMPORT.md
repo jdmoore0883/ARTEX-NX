@@ -51,7 +51,7 @@ output files, then import them in the WebUI.
 | `intigriti` | Official Researcher API | `INTIGRITI_TOKEN` (or `--token`) | yes | tier "Out Of Scope" → exclude |
 | `yeswehack` (`ywh`) | `api.yeswehack.com` (the API behind their web app) | optional `YWH_TOKEN` | with token | public programs work anonymously; out-of-scope is often prose |
 | `bugcrowd` (`bc`) | researcher-facing program pages | optional `BUGCROWD_COOKIE` | with cookie | **experimental**: undocumented endpoints that change; `--program CODE` skips the listing |
-| `bounty-targets-data` (`btd`) | community dataset [arkadiyt/bounty-targets-data](https://github.com/arkadiyt/bounty-targets-data) | none | **no** | HackerOne, Bugcrowd, Intigriti, YesWeHack, HackenProof, Federacy; `--platform`, `--source` (offline copy), `--bounty-only` |
+| `bounty-targets-data` (`btd`) | community dataset [arkadiyt/bounty-targets-data](https://github.com/arkadiyt/bounty-targets-data) | none | **no** | HackerOne, Bugcrowd, Intigriti, YesWeHack (`hackenproof`/`federacy` still accepted for old offline copies — the dataset no longer publishes them); `--platform`, `--source` (offline copy), `--bounty-only` |
 | `file` (`csv`, `burp`) | local files | none | n/a | CSV, Burp Suite scope config JSON, or plain-text list; `--name` merges files into one target |
 
 Check each platform's terms before automating, especially for the

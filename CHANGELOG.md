@@ -4,6 +4,18 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.26.2 — 2026-11-28
+
+- **Fix `bounty-targets-data` importer failing with HTTP 404.** The upstream
+  dataset no longer publishes `hackenproof_data.json` or `federacy_data.json`,
+  and one missing file aborted the whole **Fetch programs** job.
+  - Default platforms are now the four the dataset still publishes
+    (HackerOne, Bugcrowd, Intigriti, YesWeHack).
+  - `hackenproof` / `federacy` are still accepted by `--platform` (useful with
+    an old `--source` copy).
+  - A platform file that returns 404 is skipped with a warning instead of
+    failing the job; other HTTP errors still fail.
+
 ## 0.26.1 — 2026-11-28
 
 - **Log the requested tool args on every tool call**, so a failed or refused
