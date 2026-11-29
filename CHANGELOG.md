@@ -4,6 +4,31 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.23.0 — 2026-11-28
+
+- **Modular bug-bounty scope importers** (`scripts/import-bounty.py` +
+  `scripts/bounty_importers/`, stdlib only). One sub-command per platform:
+  `hackerone` (official API), `intigriti` (official Researcher API),
+  `yeswehack` (public anonymously, token for private), `bugcrowd`
+  (experimental, unofficial pages), `bounty-targets-data` (public scopes of six
+  platforms, no credentials, offline `--source` supported) and `file`
+  (CSV, Burp Suite scope config JSON, or plain-text list; `--name` merges files).
+  Shared options: `--out`, `--handle`, `--only-open`, `--list`,
+  `--guess-untyped`, `--bare-hosts`.
+- **Custom importers**: any `Importer` subclass in
+  `scripts/bounty_importers/custom/` (git-ignored except README/template),
+  `$ARTEXNX_BOUNTY_IMPORTERS` or `--importers-dir` is auto-discovered as a new
+  sub-command. Template `custom/_example.py`; guide in `docs/BOUNTY-IMPORT.md`.
+- **Safer scope mapping (all importers)**: an exact in-scope host is now written
+  as `https://host` because a bare host rule also matches every subdomain (the
+  0.22.0 HackerOne importer widened scope this way). Untyped/"other" in-scope
+  items are skipped unless `--guess-untyped`. Everything not imported is
+  listed with a reason in the `.scope.txt`.
+- `scripts/import-hackerone.py` is now a compatibility wrapper for
+  `import-bounty.py hackerone`. Output files are now named
+  `<importer>-<handle>.*` (were `<handle>.*`).
+- `bounty-export/` is git-ignored.
+
 ## 0.22.0 — 2026-11-28
 
 - **HackerOne scope importer** (`scripts/import-hackerone.py`, stdlib only). Uses

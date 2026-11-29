@@ -81,6 +81,7 @@ area's file first.**
 | Storage / export | `.claude/rules/storage.md` | per-target layout, export/import bundles |
 | Logging | `.claude/rules/logging.md` | logkit, levels, rotation |
 | Installers | `.claude/rules/install.md` | install.sh modes, ensure-claude.sh |
+| Bounty import | `.claude/rules/bounty-import.md` | importer framework, custom importers, scope-mapping safety |
 
 ## Top-level layout
 
@@ -89,7 +90,8 @@ harness/      the engine (graph, scope, tools, orchestrator, playbooks, reports,
 tool-agent/   stdlib HTTP server that RUNS tools on the tools host
 webui/        Flask UI (app.py) + themes/
 scripts/      run_task.py CLI, reset-auth.py, init_db.py, ensure-claude.sh,
-              import-hackerone.py (H1 Hacker API -> target/scope import files)
+              import-bounty.py + bounty_importers/ (modular bug-bounty scope
+              importers -> target/scope import files; import-hackerone.py = wrapper)
 install.sh    THE unified installer (--all / --agent / --web)
 run-all.sh    no-systemd foreground launcher
 docs/         INSTALL / USAGE / ARCHITECTURE / THEMING

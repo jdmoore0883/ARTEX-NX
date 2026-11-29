@@ -1,5 +1,12 @@
 # ARTEX-NX — Usage
 
+## Importing bug-bounty programs
+
+`scripts/import-bounty.py` exports program scopes from HackerOne, Intigriti,
+YesWeHack, Bugcrowd, the public bounty-targets-data dataset, or a local
+CSV / Burp config / text list, into files you import via **Targets → Import**.
+Custom importers can be added. See [BOUNTY-IMPORT.md](BOUNTY-IMPORT.md).
+
 ## Data segregation, export, import, delete
 
 Every target/engagement is **segregated** on disk, organized **per task** (like

@@ -7,6 +7,11 @@ logs/
 uploads/
 targets/
 hackerone-export/
+bounty-export/
+# private custom bounty importers (keep the template + README)
+scripts/bounty_importers/custom/*
+!scripts/bounty_importers/custom/README.md
+!scripts/bounty_importers/custom/_example.py
 logrotate.conf
 *.db
 *.db-wal
