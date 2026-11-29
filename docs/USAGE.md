@@ -263,6 +263,13 @@ The tool agent is a separate service; its request log is in journald
 (`journalctl -u artexnx-agent -f`). The harness/engine activity (the useful part
 for diagnosing a run) is in `artexnx.log`.
 
+## Updating ARTEX-NX from the WebUI
+
+**Settings → Software updates**: check GitHub for every branch and its version,
+pick a branch (`main`, `dev`, or any other), and apply now or schedule it. The
+services restart on their own. Details and how it works: `docs/INSTALL.md`
+("Updating from the WebUI"). API: `/api/v1/updates/*`.
+
 ## Managing WebUI access (login)
 
 The WebUI gates on a username + password (HTTP Basic). Credentials are stored as a

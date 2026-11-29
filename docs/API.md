@@ -103,6 +103,21 @@ curl -s $AUTH -F 'payload={"all":true,"options":{"name":"Acme Corp"}}' \
 | `POST /bounty/exports/{importer}/{stem}/scope` | add `.scope.txt` to `{"target_id": ...}` |
 | `DELETE /bounty/exports/{importer}/{stem}` | delete an export's files |
 
+### Update endpoints
+
+| Endpoint | Does |
+|---|---|
+| `GET /updates/status` | running/installed version, repo + installed branch, `can_apply`/`reason`, `status` of the root updater, `pending` request, cached `last_check` (no network) |
+| `POST /updates/check` | fetch every branch's `VERSION` from GitHub; each branch gets `compare` = newer / same / older / unknown |
+| `POST /updates/apply` | `{"ref": "dev", "run_at": "now" \| Unix time \| ISO-8601, "force": false}` (202). 409 if an update is running, or tasks are active and `force` is false |
+| `DELETE /updates/pending` | cancel a pending/scheduled update |
+
+```bash
+curl -s $AUTH -X POST $API/updates/check
+curl -s $AUTH -H 'Content-Type: application/json' \
+  -d '{"ref":"main","run_at":"2026-12-01T02:00:00Z"}' $API/updates/apply
+```
+
 ## Keeping parity
 
 The WebUI form routes and the API call the same shared functions in

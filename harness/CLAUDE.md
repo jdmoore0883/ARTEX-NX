@@ -33,6 +33,8 @@ uisettings.py     Runtime settings store (webui_settings.json): log_level,
                   log_retention_days, org_name, org_logo_path/mime, automation defaults.
 branding.py       Logo upload storage (uploads/ next to the db) + data_uri() for reports.
 version.py        Reads the top-level VERSION file.
+updater.py        WebUI side of self-update: GitHub branch/VERSION check, request +
+                  status files. The root side is scripts/artexnx-updater.py.
 ```
 
 ## Data model (SQLite, see graph.py SCHEMA)

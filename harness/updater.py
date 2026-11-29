@@ -1,0 +1,258 @@
+"""
+WebUI side of the self-updater (stdlib only).
+
+The WebUI runs as an unprivileged user, but an update needs root (it rewrites
+systemd units, may apt-install packages, and restarts services). So the WebUI
+never updates anything itself. It only:
+
+  * checks GitHub for the repo's branches and the VERSION on each one,
+  * writes a small request file ({"ref": ..., "run_at": ...}) into REQUEST_DIR,
+  * reads the status file the root updater writes.
+
+The root side is `scripts/artexnx-updater.py`, installed by install.sh as
+/usr/local/sbin/artexnx-updater and run by the root-owned
+`artexnx-update.service` — started by `artexnx-update.path` the moment the
+request file changes ("apply now") and by `artexnx-update.timer` every minute
+(scheduled requests). That updater downloads the requested branch of the repo
+named in /etc/artexnx-update.conf and runs its `install.sh --update`, which
+restarts the services.
+
+Both sides read /etc/artexnx-update.conf (written by install.sh). With no conf
+file (a dev checkout / run-all.sh), the version check still works but applying
+an update is unavailable.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import time
+import urllib.error
+import urllib.request
+
+DEFAULT_REPO = "jdmoore0883/ARTEX-NX"
+CONF_PATH = os.environ.get("ARTEXNX_UPDATE_CONF", "/etc/artexnx-update.conf")
+DEFAULT_STATUS_FILE = "/var/lib/artexnx-update/status.json"
+REQUEST_NAME = "request.json"
+# Branch names we accept (and the root updater re-validates the same way).
+REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
+REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+# Branches shown first, in this order; any others follow alphabetically, so a
+# new alpha/beta/release branch appears automatically.
+PREFERRED_ORDER = ("main", "dev")
+CACHE_SECONDS = 300
+HTTP_TIMEOUT = 10
+USER_AGENT = "artexnx-updater"
+
+_cache: dict = {"at": 0.0, "repo": "", "data": None}
+_cache_lock = threading.Lock()
+
+
+class UpdateError(Exception):
+    pass
+
+
+def valid_ref(ref: str) -> bool:
+    return bool(ref and REF_RE.match(ref) and ".." not in ref and "//" not in ref
+                and not ref.endswith((".lock", "/", ".")))
+
+
+def load_conf(path: str | None = None) -> dict:
+    """KEY=VALUE lines from /etc/artexnx-update.conf ({} if absent/unreadable)."""
+    out: dict = {}
+    try:
+        with open(path or CONF_PATH) as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                out[k.strip()] = v.strip().strip('"')
+    except OSError:
+        return {}
+    return out
+
+
+def repo(conf: dict | None = None) -> str:
+    r = (conf if conf is not None else load_conf()).get("REPO", "") or DEFAULT_REPO
+    return r if REPO_RE.match(r) else DEFAULT_REPO
+
+
+def installed_ref(conf: dict | None = None) -> str:
+    r = (conf if conf is not None else load_conf()).get("REF", "")
+    return r if valid_ref(r) else ""
+
+
+def status_file(conf: dict | None = None) -> str:
+    return (conf if conf is not None else load_conf()).get("STATUS_FILE") or DEFAULT_STATUS_FILE
+
+
+def request_path(conf: dict | None = None) -> str:
+    d = (conf if conf is not None else load_conf()).get("REQUEST_DIR", "")
+    return os.path.join(d, REQUEST_NAME) if d else ""
+
+
+# --------------------------------------------------------------------------- #
+#  Versions
+# --------------------------------------------------------------------------- #
+def parse_version(v: str) -> tuple:
+    """'0.26.2' -> (0, 26, 2). Non-numeric parts sort as -1 (unknown)."""
+    parts = []
+    for p in re.split(r"[.+-]", (v or "").strip().lstrip("vV"))[:3]:
+        parts.append(int(p) if p.isdigit() else -1)
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts)
+
+
+def compare_versions(a: str, b: str) -> int:
+    """-1 if a < b, 0 if equal, 1 if a > b."""
+    pa, pb = parse_version(a), parse_version(b)
+    return (pa > pb) - (pa < pb)
+
+
+def _get(url: str) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT,
+                                               "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as r:
+        return r.read(2_000_000)
+
+
+def _sort_branches(names: list[str]) -> list[str]:
+    pref = [b for b in PREFERRED_ORDER if b in names]
+    return pref + sorted(n for n in names if n not in PREFERRED_ORDER)
+
+
+def fetch_branches(repo_name: str) -> list[dict]:
+    """Every branch of the repo with the VERSION file on it. Raises UpdateError
+    if the branch list can't be fetched; a branch whose VERSION can't be read
+    is still listed, with `error` set."""
+    names: list[str] = []
+    page = 1
+    while page <= 5:   # 500 branches is plenty
+        url = f"https://api.github.com/repos/{repo_name}/branches?per_page=100&page={page}"
+        try:
+            batch = json.loads(_get(url))
+        except urllib.error.HTTPError as e:
+            hint = (" (GitHub API rate limit — try again later)" if e.code in (403, 429)
+                    else "")
+            raise UpdateError(f"GitHub returned HTTP {e.code} listing branches{hint}") from e
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            raise UpdateError(f"could not reach GitHub: {getattr(e, 'reason', e)}") from e
+        if not isinstance(batch, list):
+            raise UpdateError("unexpected reply from GitHub listing branches")
+        names += [b.get("name", "") for b in batch if isinstance(b, dict)]
+        if len(batch) < 100:
+            break
+        page += 1
+    out = []
+    for name in _sort_branches([n for n in names if valid_ref(n)]):
+        item = {"name": name, "version": "", "error": ""}
+        try:
+            raw = _get(f"https://raw.githubusercontent.com/{repo_name}/{name}/VERSION")
+            item["version"] = raw.decode("utf-8", "replace").strip()[:40]
+        except (urllib.error.URLError, OSError) as e:
+            item["error"] = f"no VERSION file ({getattr(e, 'code', '') or getattr(e, 'reason', e)})"
+        out.append(item)
+    return out
+
+
+def cached() -> dict | None:
+    """The last check result, however old (never touches the network)."""
+    with _cache_lock:
+        return _cache["data"]
+
+
+def check(force: bool = False, conf: dict | None = None) -> dict:
+    """Cached branch/version lookup: {"repo", "checked_at", "branches", "error"}."""
+    conf = conf if conf is not None else load_conf()
+    r = repo(conf)
+    with _cache_lock:
+        fresh = (_cache["data"] is not None and _cache["repo"] == r
+                 and time.time() - _cache["at"] < CACHE_SECONDS)
+        if fresh and not force:
+            return _cache["data"]
+    try:
+        data = {"repo": r, "checked_at": int(time.time()), "branches": fetch_branches(r),
+                "error": ""}
+    except UpdateError as e:
+        data = {"repo": r, "checked_at": int(time.time()), "branches": [], "error": str(e)}
+    with _cache_lock:
+        _cache.update(at=time.time(), repo=r, data=data)
+    return data
+
+
+# --------------------------------------------------------------------------- #
+#  Request / status files
+# --------------------------------------------------------------------------- #
+def availability(conf: dict | None = None) -> dict:
+    """Can this install apply updates from the WebUI? {"can_apply", "reason"}."""
+    conf = conf if conf is not None else load_conf()
+    if not conf:
+        return {"can_apply": False, "reason": (
+            "The root updater is not installed (no /etc/artexnx-update.conf). It is "
+            "set up by install.sh; re-run the installer once to enable WebUI updates.")}
+    rp = request_path(conf)
+    if not rp:
+        return {"can_apply": False, "reason": "REQUEST_DIR missing from the updater config."}
+    d = os.path.dirname(rp)
+    if not os.path.isdir(d) or not os.access(d, os.W_OK):
+        return {"can_apply": False, "reason": (
+            f"The update request directory {d} is missing or not writable by the "
+            "WebUI user. Re-run install.sh to repair it.")}
+    return {"can_apply": True, "reason": ""}
+
+
+def read_status(conf: dict | None = None) -> dict:
+    """The root updater's status file ({} if none yet)."""
+    try:
+        with open(status_file(conf)) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def read_request(conf: dict | None = None) -> dict:
+    """The pending (not yet picked up) request, or {}."""
+    rp = request_path(conf)
+    if not rp:
+        return {}
+    try:
+        with open(rp) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_request(ref: str, run_at: int, requested_by: str, from_version: str,
+                  conf: dict | None = None) -> dict:
+    """Atomically write the request file (replaces any pending request)."""
+    conf = conf if conf is not None else load_conf()
+    avail = availability(conf)
+    if not avail["can_apply"]:
+        raise UpdateError(avail["reason"])
+    if not valid_ref(ref):
+        raise UpdateError(f"invalid branch name: {ref!r}")
+    req = {"ref": ref, "run_at": int(run_at), "requested_at": int(time.time()),
+           "requested_by": (requested_by or "")[:64], "from_version": from_version[:40]}
+    rp = request_path(conf)
+    tmp = f"{rp}.tmp{os.getpid()}"
+    with open(tmp, "w") as f:
+        json.dump(req, f)
+    os.replace(tmp, rp)
+    return req
+
+
+def cancel_request(conf: dict | None = None) -> bool:
+    rp = request_path(conf)
+    if not rp:
+        return False
+    try:
+        os.unlink(rp)
+        return True
+    except FileNotFoundError:
+        return False

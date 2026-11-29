@@ -96,6 +96,39 @@ so put any extra environment you add by hand in a drop-in
 (`sudo systemctl edit artexnx-web`), not in the unit itself. The scanner
 toolchain is not re-run on update unless you pass `--tools`.
 
+### Updating from the WebUI (Settings → Updates)
+
+All-in-one and web installs can also update from the browser. **Settings →
+Software updates** shows the running version, the branch it was installed
+from, and — after **Check for updates** — every branch of the repo with the
+version on it (newer / current / older). `main` and `dev` are listed first;
+any other branch (an `alpha` or `beta`, say) appears automatically. Pick a
+branch, then **Apply now** or **Schedule** a date/time (your browser's time
+zone). A pending schedule can be cancelled. Running/queued tasks block
+"apply now" unless you tick the box to interrupt them (restart them
+afterwards; they continue where they stopped).
+
+How it works: the WebUI runs unprivileged, so it only writes a request file to
+`<prefix>/data/update/request.json`. The installer sets up a root-owned
+updater that does the work:
+
+| Piece | Role |
+|---|---|
+| `/usr/local/sbin/artexnx-updater` | downloads `github.com/<repo>/archive/refs/heads/<branch>.tar.gz` and runs that tree's `install.sh --update` (same as above: settings kept, services restarted) |
+| `artexnx-update.path` | starts it the moment a request is written ("apply now") |
+| `artexnx-update.timer` | starts it every minute, so a scheduled request runs within a minute of its time |
+| `/etc/artexnx-update.conf` | repo, installed branch, prefix (written by `install.sh`; the repo is never taken from the request) |
+| `/var/lib/artexnx-update/status.json` | last/current result + history, shown in the WebUI |
+| `/var/log/artexnx-update.log` | full installer output (root-only: it contains the WebUI password) |
+
+The updater never runs code from the install folder (the run user can write
+there), only from the freshly downloaded tree, and it accepts only a strictly
+validated branch name and a time from the request file. In web mode the
+remote tool agent is not updated; update it on its own host. Installs made
+before 0.27.0 get the updater the next time you run the installer. Diagnose a
+failed update with `sudo tail -n 100 /var/log/artexnx-update.log` or
+`journalctl -u artexnx-update`.
+
 > **One unified installer.** `install.sh` has three modes — `--all` (this
 > section), `--agent` (tools host only, §C), and `--web` (harness + WebUI pointing
 > at a remote agent). Run it with no flags for an interactive menu, or add

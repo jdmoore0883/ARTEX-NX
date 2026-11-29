@@ -48,6 +48,7 @@ import webauth                           # noqa: E402
 import logkit                            # noqa: E402
 import uisettings                        # noqa: E402
 import branding                          # noqa: E402
+import updater                           # noqa: E402
 import playbooks                         # noqa: E402
 import learning                          # noqa: E402
 from version import get_version          # noqa: E402
@@ -536,6 +537,119 @@ def svc_rotate_logs() -> str:
     return ts
 
 
+# ---- Software updates (Settings → Updates) ----------------------------------
+# The WebUI only writes a request file; the root-owned artexnx-update.service
+# applies it (see harness/updater.py for the full design).
+RUNNING_VERSION = get_version()   # what THIS process loaded; VERSION on disk may be newer
+_UPDATE_MAX_AHEAD = 366 * 86400
+
+
+def _active_runs() -> list[str]:
+    return [t for t, st in RUN_STATE.items() if st in ("running", "queued")]
+
+
+def svc_update_check(force: bool = False) -> dict:
+    """Branches of the update repo with their VERSION, each compared with the
+    running version. Cached ~5 min unless force."""
+    return _decorate_check(updater.check(force=force), log_errors=True)
+
+
+def _decorate_check(data: dict, log_errors: bool = False) -> dict:
+    if data.get("error") and log_errors:
+        LOG.error("update check failed — %s", logkit.kv(
+            repo=data.get("repo"), error=data["error"],
+            hint="the WebUI host needs outbound HTTPS to api.github.com and "
+                 "raw.githubusercontent.com; a 403 is the GitHub API rate limit"))
+    out = dict(data)
+    out["branches"] = []
+    for b in data.get("branches", []):
+        cmp = updater.compare_versions(b["version"], RUNNING_VERSION) if b["version"] else None
+        out["branches"].append({**b, "compare": {1: "newer", 0: "same", -1: "older"}.get(
+            cmp, "unknown")})
+    return out
+
+
+def svc_update_state() -> dict:
+    """Everything the Updates card shows, minus the (network) branch check."""
+    conf = updater.load_conf()
+    disk = get_version()
+    cached = updater.cached()
+    return {
+        "running_version": RUNNING_VERSION, "installed_version": disk,
+        "restart_pending": disk != RUNNING_VERSION,
+        "repo": updater.repo(conf), "installed_ref": updater.installed_ref(conf),
+        "mode": conf.get("MODE", ""),
+        **updater.availability(conf),
+        "pending": updater.read_request(conf), "status": updater.read_status(conf),
+        "active_runs": len(_active_runs()),
+        "last_check": _decorate_check(cached) if cached else None,
+    }
+
+
+def _parse_run_at(run_at) -> int:
+    """None/''/'now' -> now; int epoch; or ISO-8601 (naive = server local time)."""
+    from datetime import datetime
+    now = int(_time.time())
+    if run_at in (None, "", "now", 0):
+        return now
+    if isinstance(run_at, (int, float)) and not isinstance(run_at, bool):
+        ts = int(run_at)
+    else:
+        try:
+            ts = int(datetime.fromisoformat(str(run_at).strip()).timestamp())
+        except ValueError:
+            raise ServiceError("run_at must be 'now', a Unix time, or an ISO-8601 date/time.")
+    if ts < now - 120:
+        raise ServiceError("The scheduled time is in the past.")
+    if ts > now + _UPDATE_MAX_AHEAD:
+        raise ServiceError("The scheduled time is more than a year ahead.")
+    return max(ts, now)
+
+
+def svc_update_apply(ref: str, run_at=None, force: bool = False, user: str = "") -> dict:
+    """Queue an update to branch `ref`, now or at `run_at`. Running/queued tasks
+    block an immediate update unless force (the restart would interrupt them)."""
+    ref = (ref or "").strip()
+    if not updater.valid_ref(ref):
+        raise ServiceError("Choose a valid branch.")
+    st = updater.read_status()
+    if st.get("state") == "running":
+        raise ServiceError("An update is already running.", 409)
+    known = [b["name"] for b in (updater.cached() or {}).get("branches", [])]
+    if known and ref not in known:
+        raise ServiceError(f"Branch '{ref}' is not in the repository's branch list. "
+                           "Check for updates again.", 404)
+    ts = _parse_run_at(run_at)
+    immediate = ts <= _time.time() + 30
+    if immediate and _active_runs() and not force:
+        raise ServiceError(
+            f"{len(_active_runs())} task(s) are running or queued; updating restarts the "
+            "WebUI and interrupts them. Schedule the update for later, or confirm "
+            "interrupting them.", 409)
+    try:
+        req = updater.write_request(ref, ts, user or _display_user(), RUNNING_VERSION)
+    except (updater.UpdateError, OSError) as e:
+        LOG.error("update request failed — %s", logkit.kv(
+            ref=ref, error=str(e), hint="re-run install.sh to (re)install the updater "
+                                        "units and the request directory"), exc_info=True)
+        raise ServiceError(f"Could not request the update: {e}", 503)
+    LOG.warning("update %s — %s", "requested" if immediate else "scheduled", logkit.kv(
+        ref=ref, run_at=_time.strftime("%Y-%m-%d %H:%M:%S", _time.localtime(ts)),
+        from_version=RUNNING_VERSION, user=req["requested_by"], forced=bool(force)))
+    return {**req, "immediate": immediate}
+
+
+def svc_update_cancel() -> bool:
+    """Cancel a pending (scheduled or not-yet-started) update."""
+    try:
+        removed = updater.cancel_request()
+    except OSError as e:
+        raise ServiceError(f"Could not cancel: {e}", 500)
+    if removed:
+        LOG.warning("scheduled update cancelled — %s", logkit.kv(user=_display_user()))
+    return removed
+
+
 def _task_state(t: dict) -> str:
     """Best status for a task: live RUN_STATE if present, else DB status."""
     return RUN_STATE.get(t["id"], t["status"])
@@ -695,6 +809,16 @@ TIP = {
               "run top-to-bottom. Drag a queued task to move it earlier or later."),
     "auth": ("WebUI login. Stored as a salted hash in a credentials file; "
              "changing it here takes effect immediately (no restart)."),
+    "updates": ("Checks the GitHub repo this install came from for every branch and the "
+                "version on each. Applying an update downloads that branch and runs its "
+                "installer as root (via the artexnx-update systemd units), keeping your "
+                "config, data and login, then restarts the services."),
+    "update_branch": ("Any branch of the repo: main = production, dev = in-progress work; "
+                      "other branches (e.g. alpha/beta) appear here automatically. "
+                      "Switching to an older version is allowed."),
+    "update_when": ("Apply now, or pick a date/time (your browser's time zone). A scheduled "
+                    "update starts within a minute of that time; running tasks are "
+                    "interrupted and can be restarted afterwards."),
     "auth_user": "The username required to sign in to this WebUI.",
     "auth_pass": "The new password. Stored hashed; the plaintext is never saved.",
     "report": ("Generate a shareable report of this task's findings from an "
@@ -3608,7 +3732,7 @@ def settings():
       </div>
     </div>"""
 
-    body = org_card + f"""
+    body = org_card + _update_card() + f"""
     <div class="card"><h2>Authentication
       <span class="hint" title="{TIP['auth']}">?</span></h2>
       <div class="muted">Current username: <b>{_display_user()}</b> ·
@@ -3646,6 +3770,207 @@ def settings_save():
     flash("Credentials updated. Your browser will re-authenticate with the new "
           "username/password on the next action.")
     return redirect(url_for("settings"))
+
+
+def _fmt_ts(ts) -> str:
+    try:
+        return _time.strftime("%Y-%m-%d %H:%M %Z", _time.localtime(int(ts))) if ts else ""
+    except (TypeError, ValueError, OverflowError):
+        return ""
+
+
+_CMP_BADGE = {"newer": "<span class='st st-done'>newer</span>",
+              "same": "<span class='st'>current</span>",
+              "older": "<span class='st st-queued'>older</span>",
+              "unknown": "<span class='st'>?</span>"}
+
+
+def _update_card() -> str:
+    s = svc_update_state()
+    esc = _html_escape
+    ref = s["installed_ref"]
+    head = (f"Running <b>{esc(s['running_version'])}</b> · installed from "
+            f"<code>{esc(s['repo'])}</code> @ <b>{esc(ref or 'unknown branch')}</b>")
+    if s["restart_pending"]:
+        head += (f" · <span class='st st-queued'>version {esc(s['installed_version'])} is "
+                 "on disk — restart artexnx-web to load it</span>")
+    if s["mode"] == "web":
+        head += ("<br>This host runs the web + logic services only; updating here does "
+                 "not update the remote tool agent (update it on that host).")
+
+    st = s["status"]
+    status_html = ""
+    if st.get("state") == "running":
+        status_html = (
+            f"<div style='margin-top:10px'><span class='st st-running'>● updating</span> "
+            f"to <b>{esc(st.get('ref', ''))}</b> ({esc(st.get('from_version', ''))} → "
+            f"{esc(st.get('to_version') or '…')}) · {esc(st.get('phase', ''))} · started "
+            f"{_fmt_ts(st.get('started_at'))}<div class='muted'>The services restart "
+            "during the update; this page reconnects by itself.</div></div>")
+    elif st.get("state") in ("success", "failed"):
+        badge = ("<span class='st st-done'>✓ last update succeeded</span>"
+                 if st["state"] == "success" else
+                 "<span class='st st-failed'>✕ last update failed</span>")
+        status_html = (f"<div style='margin-top:10px'>{badge} {esc(st.get('message', ''))} "
+                       f"<span class='muted'>({_fmt_ts(st.get('finished_at'))})</span></div>")
+    hist = st.get("history") or []
+    if hist:
+        rows = "".join(
+            f"<tr><td>{_fmt_ts(h.get('finished_at'))}</td><td>{esc(str(h.get('state')))}</td>"
+            f"<td>{esc(str(h.get('ref') or ''))}</td>"
+            f"<td>{esc(str(h.get('from_version') or ''))} → {esc(str(h.get('to_version') or ''))}</td>"
+            f"<td>{esc(str(h.get('requested_by') or ''))}</td>"
+            f"<td class='muted'>{esc(str(h.get('message') or ''))}</td></tr>" for h in hist[:10])
+        status_html += ("<details style='margin-top:6px'><summary class='muted'>Update history"
+                        "</summary><table><tr><th>Finished</th><th>Result</th><th>Branch</th>"
+                        f"<th>Version</th><th>By</th><th>Message</th></tr>{rows}</table></details>")
+
+    pend = s["pending"]
+    pend_html = ""
+    if pend.get("ref"):
+        when = ("now (starting…)" if int(pend.get("run_at", 0)) <= _time.time() + 30
+                else _fmt_ts(pend.get("run_at")))
+        pend_html = (
+            f"<div style='margin-top:10px' class='inline'><span class='st st-queued'>"
+            f"⏲ update to <b>{esc(str(pend['ref']))}</b> scheduled for {esc(when)}</span>"
+            f"<span class='muted'>by {esc(str(pend.get('requested_by') or '?'))}</span>"
+            f"<form method='post' action='{url_for('update_cancel')}' class='inline'>"
+            f"<button class='btn sm ghost'>Cancel</button></form></div>")
+
+    chk = s["last_check"]
+    check_html = (f"<form method='post' action='{url_for('update_check')}' class='inline' "
+                  f"style='margin-top:12px'><button class='btn ghost sm'>Check for updates</button>"
+                  f"<span class='muted'>"
+                  f"{('last checked ' + _fmt_ts(chk['checked_at'])) if chk else 'not checked yet'}"
+                  f"</span></form>")
+    table_html = form_html = ""
+    if chk and chk.get("error"):
+        table_html = f"<div class='st st-failed' style='margin-top:8px'>{esc(chk['error'])}</div>"
+    elif chk:
+        rows = "".join(
+            f"<tr><td><code>{esc(b['name'])}</code>"
+            f"{' <span class=muted>(installed)</span>' if b['name'] == ref else ''}</td>"
+            f"<td>{esc(b['version']) or '<span class=muted>' + esc(b['error']) + '</span>'}</td>"
+            f"<td>{_CMP_BADGE[b['compare']]}</td></tr>" for b in chk["branches"])
+        table_html = ("<table style='margin-top:8px'><tr><th>Branch</th><th>Version</th>"
+                      f"<th>vs running {esc(s['running_version'])}</th></tr>{rows}</table>")
+        usable = [b for b in chk["branches"] if b["version"]]
+        if not s["can_apply"]:
+            form_html = f"<div class='muted' style='margin-top:10px'>{esc(s['reason'])}</div>"
+        elif st.get("state") == "running":
+            form_html = ""
+        elif usable:
+            default = ref if any(b["name"] == ref for b in usable) else usable[0]["name"]
+            opts = "".join(
+                f"<option value='{esc(b['name'])}'{' selected' if b['name'] == default else ''}>"
+                f"{esc(b['name'])} — {esc(b['version'])} ({b['compare']})</option>"
+                for b in usable)
+            force_html = ""
+            if s["active_runs"]:
+                force_html = (
+                    f"<div style='margin-top:6px'><label style='display:inline'>"
+                    f"<input type='checkbox' name='force' value='1' style='width:auto'> "
+                    f"Interrupt the {s['active_runs']} running/queued task(s) if applying now "
+                    "(they can be restarted afterwards)</label></div>")
+            form_html = f"""
+      <form method="post" action="{url_for('update_apply')}" id="upd-form" style="margin-top:12px">
+        <div class="row">
+          <div style="max-width:320px"><label title="{TIP['update_branch']}">Branch</label>
+            <select name="ref">{opts}</select></div>
+          <div><label title="{TIP['update_when']}">When</label>
+            <div class="inline">
+              <label style="display:inline"><input type="radio" name="when" value="now"
+                checked style="width:auto"> Apply now</label>
+              <label style="display:inline"><input type="radio" name="when" value="schedule"
+                style="width:auto"> Schedule</label>
+              <input type="datetime-local" name="run_at_local" id="upd-at" style="max-width:220px">
+            </div></div>
+        </div>
+        <input type="hidden" name="run_at" id="upd-run-at" value="now">
+        {force_html}
+        <div style="margin-top:10px"><button>Apply update</button>
+          <span class="muted">Services restart automatically.</span></div>
+      </form>"""
+
+    live = st.get("state") == "running" or bool(pend.get("ref"))
+    script = f"""
+    <script>
+    (function(){{
+      var f=document.getElementById('upd-form');
+      if(f){{ f.addEventListener('submit',function(ev){{
+        var when=f.querySelector('input[name=when]:checked').value;
+        var hid=document.getElementById('upd-run-at');
+        if(when==='schedule'){{
+          var v=document.getElementById('upd-at').value;
+          if(!v){{ ev.preventDefault(); alert('Pick a date and time for the update.'); return; }}
+          hid.value=new Date(v).toISOString();   // browser-local time -> UTC
+        }} else {{
+          hid.value='now';
+          if(!confirm('Update now? The ARTEX-NX services will restart.')) ev.preventDefault();
+        }}
+      }}); }}
+      var live={'true' if live else 'false'};
+      if(!live) return;
+      var running={json.dumps(RUNNING_VERSION)}, seen={json.dumps(st.get('updated_at', 0))};
+      var el=document.getElementById('upd-live');
+      function poll(){{
+        fetch('{url_for('api_v1.get_update_status')}',{{headers:{{'Accept':'application/json'}}}})
+          .then(function(r){{ if(!r.ok) throw r; return r.json(); }})
+          .then(function(d){{
+            var st=d.status||{{}};
+            if(d.running_version!==running || (st.updated_at||0)!==seen){{ location.reload(); return; }}
+            el.textContent=st.state==='running' ? 'Updating ('+(st.phase||'')+')…' : '';
+            setTimeout(poll, (d.pending&&d.pending.ref&&d.pending.run_at*1000-Date.now()>120000)?30000:3000);
+          }})
+          .catch(function(){{ el.textContent='WebUI restarting — reconnecting…'; setTimeout(poll,3000); }});
+      }}
+      setTimeout(poll,3000);
+    }})();
+    </script>"""
+
+    return f"""
+    <div class="card" id="updates"><h2>Software updates
+      <span class="hint" title="{TIP['updates']}">?</span></h2>
+      <div class="muted">{head}</div>
+      {status_html}{pend_html}
+      <div class="muted" id="upd-live"></div>
+      {check_html}{table_html}{form_html}
+    </div>{script}"""
+
+
+@app.route("/settings/update/check", methods=["POST"])
+def update_check():
+    data = svc_update_check(force=True)
+    if data.get("error"):
+        flash(f"Update check failed: {data['error']}")
+    else:
+        newer = [b["name"] for b in data["branches"] if b["compare"] == "newer"]
+        flash(f"Newer version available on: {', '.join(newer)}." if newer
+              else "No newer version on any branch.")
+    return redirect(url_for("settings") + "#updates")
+
+
+@app.route("/settings/update/apply", methods=["POST"])
+def update_apply():
+    try:
+        r = svc_update_apply(request.form.get("ref") or "", request.form.get("run_at") or "now",
+                             force=request.form.get("force") == "1")
+    except ServiceError as e:
+        flash(str(e)); return redirect(url_for("settings") + "#updates")
+    flash(f"Update to '{r['ref']}' starting — the services will restart shortly."
+          if r["immediate"] else
+          f"Update to '{r['ref']}' scheduled for {_fmt_ts(r['run_at'])}.")
+    return redirect(url_for("settings") + "#updates")
+
+
+@app.route("/settings/update/cancel", methods=["POST"])
+def update_cancel():
+    try:
+        flash("Scheduled update cancelled." if svc_update_cancel()
+              else "No update was pending.")
+    except ServiceError as e:
+        flash(str(e))
+    return redirect(url_for("settings") + "#updates")
 
 
 @app.route("/settings/org", methods=["POST"])

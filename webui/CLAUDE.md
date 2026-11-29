@@ -53,6 +53,13 @@ Flask UI: targets CRUD + tasks + findings + reports + playbooks + logs + Setting
   (`bounty-export/`), reviewed before `svc_bounty_create_target` /
   `svc_bounty_add_scope`. Saved settings (incl. tokens) are in
   `bounty_importers.json` next to the DB, mode 600; secrets are never echoed.
+- **Settings → Software updates** (`_update_card`, `svc_update_*`, routes
+  `update_check|apply|cancel`, API `/api/v1/updates/*`): logic in
+  `harness/updater.py`. The WebUI is unprivileged and NEVER updates itself; it
+  writes `REQUEST_DIR/request.json` and the root `artexnx-update.service`
+  (`scripts/artexnx-updater.py`, run via `.path` + minutely `.timer`) applies it
+  with `install.sh --update`. Page loads never hit GitHub (cached check only).
+  Keep that split; never run anything as root from the run-user-writable prefix.
 - **Logs** page is static by default (no `POLL`); a Refresh button + Live checkbox
   drive a page-local poller that skips updates while text is selected. Force
   rotation calls `logkit.force_rotate()`.

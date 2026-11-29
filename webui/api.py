@@ -1175,6 +1175,53 @@ def put_credentials():
 
 
 # --------------------------------------------------------------------------- #
+#  Software updates
+# --------------------------------------------------------------------------- #
+@op("GET", "/updates/status", "Running version, updater status, pending update",
+    "Updates", ui=["settings"])
+def get_update_status():
+    """No network call: `last_check` is the cached result of the last
+    `POST /updates/check` (null if none). `can_apply`/`reason` say whether this
+    install has the root updater (set up by install.sh). `status` is the root
+    updater's last/current run; `pending` is a requested-but-not-started update."""
+    return ok(M.svc_update_state())
+
+
+@op("POST", "/updates/check", "Check GitHub for branches and their versions", "Updates",
+    ui=["update_check"])
+def check_updates():
+    """Lists every branch of the update repo with its VERSION and `compare`
+    (newer / same / older / unknown) against the running version. On failure
+    `error` is set and `branches` is empty (HTTP 200)."""
+    return ok(M.svc_update_check(force=True))
+
+
+@op("POST", "/updates/apply", "Apply an update now or schedule it", "Updates",
+    ui=["update_apply"], json_body=obj({
+        "ref": {**STR, "description": "Branch name, e.g. main or dev"},
+        "run_at": {**STR, "description": "'now' (default), Unix time, or ISO-8601 "
+                   "(e.g. 2026-12-01T02:00:00Z; no offset = server local time)"},
+        "force": {**BOOL, "description": "Apply now even if tasks are running/queued "
+                  "(they are interrupted)"}}, ["ref"]))
+def apply_update():
+    """Writes the update request; the root updater applies it (immediately, or
+    within a minute of `run_at`) and restarts the services. Replaces any pending
+    request. 409 if an update is running, or tasks are active and force is not set."""
+    data = body()
+    run_at = data.get("run_at", "now")
+    if not isinstance(run_at, (str, int, float)) or isinstance(run_at, bool):
+        raise ApiError("run_at must be a string or number.")
+    return ok(M.svc_update_apply(need(data, "ref"), run_at, force=bool(data.get("force"))),
+              202)
+
+
+@op("DELETE", "/updates/pending", "Cancel a pending/scheduled update", "Updates",
+    ui=["update_cancel"])
+def cancel_update():
+    return ok({"cancelled": M.svc_update_cancel()})
+
+
+# --------------------------------------------------------------------------- #
 #  Logs
 # --------------------------------------------------------------------------- #
 @op("GET", "/logs", "Log tail, level, retention and files", "Logs",
@@ -1252,7 +1299,8 @@ def openapi_spec() -> dict:
         "security": [{"basicAuth": []}],
         "tags": [{"name": n} for n in (
             "Meta", "Targets", "Scope", "Assets", "Contacts", "Tasks", "Findings",
-            "Reports", "Report templates", "Bounty import", "Playbooks", "Settings", "Logs")],
+            "Reports", "Report templates", "Bounty import", "Playbooks", "Settings", "Updates",
+            "Logs")],
         "paths": _PATHS,
         "components": {
             "securitySchemes": {"basicAuth": {"type": "http", "scheme": "basic"}},

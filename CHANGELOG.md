@@ -4,6 +4,33 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.27.0 — 2026-11-28
+
+- **Update ARTEX-NX from the WebUI** (Settings → Software updates).
+  - **Version check**: shows the running version and the branch it was
+    installed from; **Check for updates** lists every branch of the GitHub
+    repo with its `VERSION` and whether it is newer, current or older.
+  - **Branch selection**: `main` and `dev` first, then any other branch
+    (e.g. `alpha`, `beta`) automatically — nothing to change when a branch
+    is added. Switching to an older version is allowed.
+  - **Apply now or schedule** a date/time (browser time zone); a pending
+    schedule can be cancelled. "Apply now" is refused while tasks are
+    running/queued unless you confirm interrupting them.
+  - The services restart automatically. The page shows progress, reconnects
+    while the WebUI restarts, and keeps an update history.
+  - REST API: `GET /updates/status`, `POST /updates/check`,
+    `POST /updates/apply`, `DELETE /updates/pending`.
+- **New root updater, set up by `install.sh`** (all-in-one and web modes):
+  `/usr/local/sbin/artexnx-updater` plus `artexnx-update.service` / `.path` /
+  `.timer` and `/etc/artexnx-update.conf`. The unprivileged WebUI only writes a
+  request file. The updater validates it, downloads the chosen branch, and runs
+  that tree's `install.sh --update`. It never runs code from the install
+  folder. Installer output goes to the root-only
+  `/var/log/artexnx-update.log`. `uninstall.sh` removes all of it.
+  Existing installs get the updater the next time the installer runs.
+- `install.sh` records the installed branch (`--ref`, or the checkout's git
+  branch).
+
 ## 0.26.2 — 2026-11-28
 
 - **Fix `bounty-targets-data` importer failing with HTTP 404.** The upstream
