@@ -1,0 +1,70 @@
+# harness/ — engine notes
+
+Loaded when working in `harness/`. Core rules (RULE 0, invariants, JSON protocol)
+are in the root `CLAUDE.md`. Topic files that load on their own paths:
+playbooks, reports, storage/export, logging — see `.claude/rules/`.
+
+## File map
+
+```
+graph.py          SQLite dual-graph store (asset graph + exploration graph). ALL state.
+scope.py          ScopeGate (include/exclude, domains+CIDR) + argv deny rules. Deterministic.
+tools.py          ToolDispatcher: scope-checks a tool call, then HTTP to the tool agent.
+                  Adding a tool: see tool-agent/CLAUDE.md.
+agents/llm.py     ClaudeDriver: runs `claude -p` (or ARTEXNX_LLM_CMD), parses JSON out. NO API.
+agents/rules.py   RuleDriver: the DETERMINISTIC reasoner. Emits the SAME JSON decisions
+                  as ClaudeDriver from playbook rules, or abstains (None). Consulted
+                  BEFORE the LLM in run_worker. Also classify_llm_action() for learning.
+playbooks.py      Pack engine (load/parse/write packs, normalization, rule matching,
+                  arg templating, fingerprint, seeding, promotion).
+learning.py       Candidate promotion/dismiss + guardrailed auto-promotion (auto mode).
+playbooks_default/  Shipped default packs, SEEDED into the data-dir playbooks/.
+orchestrator.py   Engine: the loop. run_task / run_worker / run_retester. The only
+                  place that mutates the graph from model decisions. frame_untrusted() here.
+                  run_worker consults the RuleDriver first (assist/auto) before the LLM.
+reports.py        Mustache-ish renderer + build_context + md->html.
+report_templates/ *.md templates (technical, executive, bug-bounty). Operator-editable.
+prompts/          planner.md / worker.md / retester.md — the agent system prompts.
+config.py         config.json + env overrides. Defaults to loopback agent.
+storage.py        On-disk per-target/per-task layout, scans/evidence, export bundles.
+webauth.py        Shared WebUI credential store (salted PBKDF2 in web_auth.json, env fallback).
+logkit.py         Local logging (see .claude/rules/logging.md).
+uisettings.py     Runtime settings store (webui_settings.json): log_level,
+                  log_retention_days, org_name, org_logo_path/mime, automation defaults.
+branding.py       Logo upload storage (uploads/ next to the db) + data_uri() for reports.
+version.py        Reads the top-level VERSION file.
+```
+
+## Data model (SQLite, see graph.py SCHEMA)
+
+- **Asset graph (shared):** `companies → scopes → assets` (root_domain|subdomain|ip|
+  service|app|endpoint), dedup `(company,kind,value)`.
+- **Exploration graph (per task):** `tasks → intents → facts / findings`.
+- **anchors**(node_kind,node_id,asset_id) link exploration nodes ↔ assets → coverage.
+- **traffic** = captured request/response evidence. **traces** = every tool exec.
+  **retests**, **llm_calls** (turn/token accounting).
+- A "target/engagement" in the UI == a `company` with scope + assets.
+
+## Scope exclusions & tool suitability (0.13)
+
+`scope.py` classifies each rule (url/cidr/ip/host). Exclusions are precise:
+`_rule_matches` blocks a URL exclusion at path level (same host + path prefix), so
+excluding one URL does not exclude the host. `ScopeGate.tool_exclude_values(tool)`
+returns only the exclusion TYPES a tool can use (`TOOL_EXCLUDE_TYPES`); the
+dispatcher injects them as `args['exclude']`, and the agent's `build_argv` maps
+them to `--exclude` (nmap) / `-exclude-hosts` (nuclei). URL exclusions are never
+passed to host/IP tools. When adding a tool with an exclude flag, add it to both
+`TOOL_EXCLUDE_TYPES` (scope) and `build_argv` (agent).
+
+## Task health & restart (0.13)
+
+Orphaned "running" tasks (after a crash) are reconciled to `interrupted` on
+startup (`_reconcile_orphans`); a watchdog logs stalls (no progress past
+`ARTEXNX_STALL_SECONDS`). Restart/continue (`restart_task`) calls
+`reset_claimed_intents` (claimed→frontier) + `extend_budget` if exhausted, then
+enqueues — the engine resumes from graph state, it does not restart from zero.
+
+## Gotchas
+
+- `claude -p --output-format json` wraps the reply in an envelope; `llm.py` reads
+  `.result`. A custom `ARTEXNX_LLM_CMD` is expected to print raw text.

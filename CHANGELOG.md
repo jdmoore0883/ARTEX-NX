@@ -4,6 +4,15 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.21.1 — 2026-11-28
+
+- **Split Claude handoff notes by area to cut per-session context.** The root
+  `CLAUDE.md` now holds only what applies everywhere (RULE 0, versioning,
+  invariants, JSON protocol, a "where the detail lives" index). Area detail moved
+  to `harness/CLAUDE.md`, `tool-agent/CLAUDE.md`, `webui/CLAUDE.md` (loaded only
+  when working in that folder) and path-scoped `.claude/rules/` files (playbooks,
+  reports, storage/export, logging, installers). No code changes.
+
 ## 0.21.0 — 2026-11-28
 
 - **Playbooks rule suggestions: in-place actions, pagination, and bulk select.**
