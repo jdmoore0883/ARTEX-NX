@@ -75,7 +75,7 @@ area's file first.**
 |---|---|---|
 | Engine | `harness/CLAUDE.md` | harness file map, data model, protocol parsing, scope exclusions, task health/restart |
 | Tool agent | `tool-agent/CLAUDE.md` | agent server, allowlist, **how to add a tool** |
-| WebUI | `webui/CLAUDE.md` | app.py structure, polling/run queue, auth, themes, pages |
+| WebUI | `webui/CLAUDE.md` | app.py structure, polling/run queue, auth, themes, pages, **REST API parity** (`api.py`, Swagger) |
 | Playbooks | `.claude/rules/playbooks.md` | rule engine, modes, learning, packs |
 | Reports | `.claude/rules/reports.md` | templates, renderer, context keys, PDF |
 | Storage / export | `.claude/rules/storage.md` | per-target layout, export/import bundles |
@@ -90,11 +90,12 @@ harness/      the engine (graph, scope, tools, orchestrator, playbooks, reports,
 tool-agent/   stdlib HTTP server that RUNS tools on the tools host
 webui/        Flask UI (app.py) + themes/
 scripts/      run_task.py CLI, reset-auth.py, init_db.py, ensure-claude.sh,
+              check-api-parity.py (fails if a WebUI route lacks an API op),
               import-bounty.py + bounty_importers/ (modular bug-bounty scope
               importers -> target/scope import files; import-hackerone.py = wrapper)
 install.sh    THE unified installer (--all / --agent / --web)
 run-all.sh    no-systemd foreground launcher
-docs/         INSTALL / USAGE / ARCHITECTURE / THEMING
+docs/         INSTALL / USAGE / API / ARCHITECTURE / THEMING
 ```
 
 ## The JSON action protocol (what the model returns)

@@ -4,6 +4,32 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.25.0 — 2026-11-28
+
+- **REST API with full WebUI feature parity** at `/api/v1` (70 operations):
+  targets (create/import/export/rename/delete, client name, logo), scope (add,
+  bulk import, delete), seed assets and asset exclusion, contacts and contact
+  methods, per-target and global automation, tasks (create/run/restart, full
+  state with intents/facts/findings), run-queue view and reorder, findings
+  (filter, status), report generation and saved-report downloads, report
+  templates, playbook packs (CRUD/import/export), KPIs and candidate
+  promote/dismiss, org branding, credentials, and logs (tail, level,
+  retention, rotation, download). Docs: `docs/API.md`.
+- **Swagger UI explorer** at `/api/docs` (new **API** link in the header) and
+  an OpenAPI 3 spec at `/api/v1/openapi.json`. Both require the same HTTP Basic
+  login as the WebUI. The Swagger assets come from a pinned jsDelivr build;
+  override with `ARTEXNX_SWAGGER_UI_CDN` for offline hosts.
+- API hardening: state-changing requests with a cross-origin `Origin` are
+  refused (403), JSON bodies must be `application/json` (415), and errors and
+  401s on `/api/*` are JSON. Child resources are checked against their parent
+  target (e.g. you can't delete another target's scope rule through its URL).
+- Refactor: every WebUI action's logic moved into shared `svc_*` functions in
+  `webui/app.py`, used by both the form routes and the API so they can't drift.
+  Small behaviour fixes from this: **Run** on a nonexistent task id now reports
+  "No such task" instead of queueing it; renaming a target to an empty name is
+  rejected; changing credentials is logged.
+- `scripts/check-api-parity.py`: fails if any WebUI route has no API equivalent.
+
 ## 0.24.1 — 2026-11-28
 
 - Use the canonical lowercase GitHub owner `jdmoore0883` in the installer's
