@@ -4,6 +4,27 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.24.0 — 2026-11-28
+
+- **Install and update with `curl | bash`.** `install.sh` now works when piped:
+  `curl -fsSL https://raw.githubusercontent.com/JDMoore0883/ARTEX-NX/main/install.sh | sudo bash -s -- --all`.
+  With no local source tree, it downloads the source tarball from GitHub
+  (`--ref` branch/tag, default `main`; `--repo`; `--source DIR` / `--fetch` to
+  force local or download). The script is now all function definitions plus a
+  final `main` call, so a pipe can never execute a partial script, and child
+  processes get an empty stdin so they can't swallow the rest of it.
+- **Re-running updates in place.** An existing install is detected from its
+  systemd units (mode, prefix, run user). Code is replaced and the services are
+  **restarted** (previously `enable --now` left the old code running).
+  `config.json` is merged instead of overwritten. The agent token, WebUI
+  bind/port/login/theme and run user are kept unless a flag overrides them, so
+  an update no longer regenerates the password or resets the bind. New
+  `--update` flag; installs leave `install.sh` in the prefix
+  (`sudo /opt/artexnx/install.sh --update` always fetches fresh code). Updates
+  don't re-run the scanner toolchain unless `--tools` is given.
+- Agent-only installs now also keep `install-tools.sh` in their prefix.
+- Docs: one-liner install/update in README and INSTALL.md (new "Updating" section).
+
 ## 0.23.0 — 2026-11-28
 
 - **Modular bug-bounty scope importers** (`scripts/import-bounty.py` +

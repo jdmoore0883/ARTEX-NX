@@ -62,15 +62,15 @@ for the full walkthrough; the quick version is below.
 
 ## Quick start (all on one tools host — recommended)
 
-Copy the project to your tools host and run one installer. It installs
+One command on your tools host. It downloads ARTEX-NX, installs the
 prerequisites (python, flask, node, the Claude Code CLI), sets up the agent and
-WebUI as systemd services (agent on loopback), initialises the DB, and prints the
-one remaining step.
+the WebUI as systemd services (agent on loopback), initialises the DB, and
+prints the one remaining step. Run the same command again later to **update**.
+Your config, data, token and login are kept.
 
 ```bash
-scp -r artex-nx user@host:/home/user/artex-nx
-ssh user@host && cd artex-nx
-sudo ./install.sh --all          # or: sudo ./install.sh  (interactive menu)
+curl -fsSL https://raw.githubusercontent.com/JDMoore0883/ARTEX-NX/main/install.sh | sudo bash -s -- --all
+# (or from a checkout:  sudo ./install.sh --all)
 
 # one interactive step — sign the reasoning backend in (no API key):
 sudo -iu <run-user>; claude;  exit        # complete login, then /exit
