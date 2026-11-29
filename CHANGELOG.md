@@ -4,6 +4,23 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.26.1 — 2026-11-28
+
+- **Log the requested tool args on every tool call**, so a failed or refused
+  call can be traced back to what was actually attempted. Before, only the
+  built `argv` was recorded, and a call the tool agent refuses before building
+  one (e.g. `bash` while `ARTEXNX_ALLOW_BASH=0`) left no record of its command.
+  - `tool failed` / `tool blocked` / `tool dispatch` log lines now carry
+    `args=` (JSON, capped at 2000 chars). `tool failed` also adds `intent=`,
+    `argv=` and a `hint=`.
+  - New `traces.args` column (added automatically to existing DBs; carried in
+    export bundles; older bundles import with `{}`).
+  - Per-task scan files get an `# args :` header line. When nothing was
+    executed, the file and `_commands.log` show `<tool> <args>  [not executed]`
+    instead of a bare tool name.
+  - The tool agent prints the full args (was cut at 200 chars) and adds a
+    `refused/failed` journal line with the reason when a call doesn't run.
+
 ## 0.26.0 — 2026-11-28
 
 - **Bounty tab in the WebUI** for the bug-bounty scope importers. It lists

@@ -162,6 +162,7 @@ CREATE TABLE IF NOT EXISTS traces (
     role        TEXT NOT NULL,     -- planner|worker|retester
     tool        TEXT,
     argv        TEXT DEFAULT '[]',
+    args        TEXT DEFAULT '{}', -- requested tool args (kept even if never executed)
     stdout      TEXT DEFAULT '',
     stderr      TEXT DEFAULT '',
     exit_code   INTEGER,
@@ -274,6 +275,9 @@ class Graph:
                           ("logo_mime", "TEXT DEFAULT ''")):
             if name not in cols:
                 self._conn.execute(f"ALTER TABLE companies ADD COLUMN {name} {ddl}")
+        tcols = {r["name"] for r in self._conn.execute("PRAGMA table_info(traces)")}
+        if "args" not in tcols:
+            self._conn.execute("ALTER TABLE traces ADD COLUMN args TEXT DEFAULT '{}'")
 
     # ------- low level -------
     @contextmanager
@@ -639,12 +643,15 @@ class Graph:
 
     def add_trace(self, task_id: str, role: str, tool: str, argv: list,
                   stdout: str, stderr: str, exit_code: int, duration_ms: int,
-                  intent_id: Optional[str] = None) -> str:
+                  intent_id: Optional[str] = None,
+                  args: Optional[dict] = None) -> str:
         tid = _id()
         with self.tx() as c:
-            c.execute("INSERT INTO traces(id,task_id,intent_id,role,tool,argv,stdout,stderr,"
-                      "exit_code,duration_ms,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            c.execute("INSERT INTO traces(id,task_id,intent_id,role,tool,argv,args,stdout,"
+                      "stderr,exit_code,duration_ms,created_at)"
+                      " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                       (tid, task_id, intent_id, role, tool, json.dumps(argv),
+                       json.dumps(args or {}, default=str)[:50_000],
                        stdout[:200_000], stderr[:50_000], exit_code, duration_ms, now()))
         return tid
 
@@ -830,10 +837,12 @@ class Graph:
                            f.get("evidence", ""), nid(f.get("traffic_id")),
                            f.get("created_at", now()), f.get("updated_at", now())))
             for tr in data.get("traces", []):
-                c.execute("INSERT INTO traces(id,task_id,intent_id,role,tool,argv,stdout,stderr,"
-                          "exit_code,duration_ms,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                c.execute("INSERT INTO traces(id,task_id,intent_id,role,tool,argv,args,stdout,"
+                          "stderr,exit_code,duration_ms,created_at)"
+                          " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                           (nid(tr["id"]), nid(tr["task_id"]), nid(tr.get("intent_id")),
                            tr.get("role", "worker"), tr.get("tool"), tr.get("argv", "[]"),
+                           tr.get("args") or "{}",   # absent in pre-0.26.1 bundles
                            tr.get("stdout", ""), tr.get("stderr", ""), tr.get("exit_code"),
                            tr.get("duration_ms"), tr.get("created_at", now())))
             for an in data.get("anchors", []):
