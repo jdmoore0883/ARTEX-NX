@@ -1629,11 +1629,15 @@ BASE = """
        return '<tr data-idx="'+i+'">'
          +'<td><input type="checkbox" class="cand-cb" style="width:auto"></td>'
          +'<td><code>'+esc(c.signature)+'</code> → <b>'+esc(c.tool)+'</b>'
-           +'<br><span class="muted" style="font-size:11px">'+esc(c.args_sig)+'</span></td>'
+           +'<br><span class="muted" style="font-size:11px">'+esc(c.args_sig)+'</span>'
+           +(c.promotable===false?'<br><span style="font-size:11px;color:var(--warn)">not promotable: '
+             +esc(c.blocked_reason||'')+'</span>':'')+'</td>'
          +'<td>'+c.times_seen+'</td><td>'+c.distinct_targets+'</td>'
          +'<td>'+nfmt(c.avg_tokens)+'</td><td>'+nfmt(c.total_tokens)+'</td>'
          +'<td>'+c.yield_count+'× <span class="muted" style="font-size:11px">'+c.scope_blocks+' blocked</span></td>'
-         +'<td><button class="btn sm cand-promote">promote</button> '
+         +'<td>'+(c.promotable===false
+             ?'<button class="btn sm cand-promote" disabled title="'+esc(c.blocked_reason||'')+'">promote</button> '
+             :'<button class="btn sm cand-promote">promote</button> ')
            +'<button class="btn sm ghost cand-dismiss">dismiss</button></td></tr>';
      }).join('');
      [].forEach.call(body.querySelectorAll('tr[data-idx]'), function(tr){
@@ -1690,7 +1694,10 @@ BASE = """
      body:JSON.stringify({action:action, items:items.map(function(c){
        return {signature:c.signature, tool:c.tool, args_sig:c.args_sig};})})})
      .then(function(r){return r.json();})
-     .then(function(){ items.forEach(function(c){delete candSel[candKey(c)];}); loadCandidates(); })
+     .then(function(d){ items.forEach(function(c){delete candSel[candKey(c)];});
+       var info=document.getElementById('cand-selinfo');
+       if(info && d && d.errors && d.errors.length) info.textContent=d.errors.join(' · ');
+       loadCandidates(); })
      .catch(function(){});
  }
  function candActionSelected(action){
@@ -3838,7 +3845,7 @@ def playbooks_candidate_dismiss():
 
 @app.route("/api/playbooks/candidates")
 def api_playbooks_candidates():
-    return jsonify({"candidates": g().candidate_stats(min_recurrence=1)})
+    return jsonify({"candidates": learning.candidates(g())})
 
 
 @app.route("/api/playbooks/candidates/action", methods=["POST"])

@@ -1096,7 +1096,7 @@ CANDIDATE_ITEM = obj({"signature": STR, "tool": STR, "args_sig": STR},
 @op("GET", "/playbooks/candidates", "List learned-rule candidates", "Playbooks",
     ui=["api_playbooks_candidates", "playbooks_page"])
 def list_candidates():
-    return ok(_db().candidate_stats(min_recurrence=1))
+    return ok(M.learning.candidates(_db()))
 
 
 @op("POST", "/playbooks/candidates/action", "Promote or dismiss candidates", "Playbooks",

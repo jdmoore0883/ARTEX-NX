@@ -4,6 +4,42 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.31.0 — 2026-11-29
+
+- **Fix: learned rules no longer bake in a fixed target.** A model decision
+  that couldn't be tied to a known asset was recorded as signature `unknown`
+  with its raw args, and promoting it created a rule aimed at that one host on
+  every engagement. New `playbooks.promotable()` gate: candidates that are
+  `unknown`, have no `{host}/{url}/...` placeholder, glue a placeholder into a
+  larger name (`www.{url}`, `{host}.evil`) or prefix a scheme to `{url}`/`{value}`
+  (`https://{url}`) are refused by Promote and skipped by auto-promote. The
+  candidate list (UI + `GET /api/v1/playbooks/candidates`) now carries
+  `promotable` / `blocked_reason`; the UI shows the reason, disables Promote for
+  those rows (Dismiss still works) and shows promote errors.
+- **Fix: placeholders spliced into URLs (`https://www.{url}`).** Asset matching
+  and arg canonicalization used plain substring replacement, so asset
+  `acme.test` matched inside `www.acme.test`, and a host's scheme-less `url` won
+  over `{host}`. Both are now hostname-boundary aware, the most specific
+  matching asset wins, `{host}` is preferred for scheme-less values, and
+  `bash` `cmd` is also inspected for the target (`harness/agents/rules.py`,
+  `harness/playbooks.py`).
+- Tests extended in `tests/test_playbook_promote.py`.
+
+## 0.30.1 — 2026-11-29
+
+- **Fix: promoting a learned rule could corrupt the pack** (`could not parse
+  pack (toml): Illegal character '\n'`). The TOML writer (`_toml_str` in
+  `harness/playbooks.py`) only escaped `\` and `"`, so a model-chosen arg
+  containing a newline/tab/control char (e.g. curl `headers` as
+  `"K: V\nK: V"`) was written raw, and the next read of the pack failed. It now
+  escapes all control characters, quotes non-bare dict keys, maps `None` to
+  `""`, and `dump_pack_toml` re-parses its own output before anything is
+  written, so a bad serialization can no longer reach disk.
+- **Fix: curl `headers` given as a string or list no longer crash the tool
+  agent.** `build_argv` assumed a dict; it now also accepts `"K: V"` lines or a
+  list of them (`tool-agent/agent_server.py _norm_headers`).
+- Tests: `tests/test_playbook_promote.py`.
+
 ## 0.30.0 — 2026-11-29
 
 - **Fix: reasoning failures are no longer logged with a blank message.**

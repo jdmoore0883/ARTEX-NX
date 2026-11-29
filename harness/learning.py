@@ -25,6 +25,17 @@ import playbooks
 from tools import TOOL_CATALOGUE
 
 
+def candidates(db, min_recurrence: int = 1) -> list[dict]:
+    """graph.candidate_stats() plus `promotable` / `blocked_reason` per row
+    (see playbooks.promotable): fixed-target or badly templated candidates can
+    still be dismissed but never become rules."""
+    rows = db.candidate_stats(min_recurrence=min_recurrence)
+    for c in rows:
+        ok, why = playbooks.promotable(c["signature"], c.get("args_sig") or "{}")
+        c["promotable"], c["blocked_reason"] = ok, why
+    return rows
+
+
 def promote(cfg: dict, db, signature: str, tool: str, args_sig: str,
             pack: str = playbooks.LEARNED_PACK) -> str:
     """Manually promote one candidate to a rule. Returns the new rule id."""
@@ -50,7 +61,9 @@ def auto_promote(cfg: dict, db, automation: dict) -> list[str]:
     max_blocks = int(automation.get("pb_auto_max_scope_blocks", 0))
     require_allow = bool(automation.get("pb_auto_require_allowlisted", True))
     promoted = []
-    for c in db.candidate_stats(min_recurrence=n):
+    for c in candidates(db, min_recurrence=n):
+        if not c["promotable"]:
+            continue
         if c["distinct_targets"] < m:
             continue
         if (c["scope_blocks"] or 0) > max_blocks:

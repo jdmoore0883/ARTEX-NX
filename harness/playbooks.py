@@ -204,27 +204,97 @@ def render_args(template_args: dict, vars: dict) -> dict:
     return out
 
 
+# A concrete value only counts as "present" in an arg when it isn't glued to
+# more hostname characters: "example.com" is NOT in "www.example.com" or
+# "example.com.evil". Edge checks apply only where the value itself starts/ends
+# with a word char, so "https://x/a/" still matches in "https://x/a/FUZZ".
+_HOSTCH = r"A-Za-z0-9_\-"
+
+
+def _bounded_re(concrete: str) -> re.Pattern:
+    left = f"(?<![{_HOSTCH}.])" if re.match(r"\w", concrete) else ""
+    right = f"(?![{_HOSTCH}]|\\.[{_HOSTCH}])" if re.search(r"\w$", concrete) else ""
+    return re.compile(left + re.escape(concrete) + right)
+
+
+def bounded_in(concrete: str, text: str) -> bool:
+    return bool(concrete) and _bounded_re(concrete).search(text or "") is not None
+
+
+def _token_subs(vars: dict) -> list[tuple[str, str]]:
+    """(concrete, "{token}") pairs to abstract, longest first. When several
+    tokens share one concrete string, keep the one that renders back correctly
+    on *other* assets: a scheme-less string is a {host} (a host asset's url is
+    just its host, so "https://{url}" would become "https://https://..." on an
+    asset that has a scheme); a string with a scheme is a {url}/{value}."""
+    owner: dict[str, str] = {}
+    for concrete in {str(vars.get(t, "")) for t in VAR_TOKENS if vars.get(t)}:
+        order = (("url", "value", "host", "ip", "port", "scheme") if "://" in concrete
+                 else ("host", "ip", "port", "scheme", "value", "url"))
+        for t in order:
+            if str(vars.get(t, "")) == concrete:
+                owner[concrete] = "{" + t + "}"
+                break
+    return sorted(owner.items(), key=lambda kv: len(kv[0]), reverse=True)
+
+
 def canonicalize_args(args: dict, vars: dict) -> str:
     """Reverse of render_args: turn a concrete LLM-chosen arg dict into a
     comparable template signature by abstracting host/url/value/port back to
-    their tokens. Returns a stable JSON string."""
-    # longest values first so url (which contains host) is replaced before host
-    subs = sorted(
-        ((str(vars.get(t, "")), "{" + t + "}") for t in VAR_TOKENS if vars.get(t)),
-        key=lambda kv: len(kv[0]), reverse=True)
+    their tokens (only at hostname boundaries, see _bounded_re). Returns a
+    stable JSON string."""
+    subs = [(_bounded_re(c), tok) for c, tok in _token_subs(vars)]
     out = {}
     for k, val in (args or {}).items():
         if k == "exclude":            # dispatcher-injected; not part of identity
             continue
         if isinstance(val, str):
             s = val
-            for concrete, tok in subs:
-                if concrete:
-                    s = s.replace(concrete, tok)
+            for rx, tok in subs:
+                s = rx.sub(lambda _m, t=tok: t, s)
             out[k] = s
         else:
             out[k] = val
     return json.dumps(out, sort_keys=True)
+
+
+_TOKEN_RE = re.compile(r"\{(" + "|".join(VAR_TOKENS) + r")\}")
+
+
+def promotable(signature: str, args) -> tuple[bool, str]:
+    """Can this candidate safely become a rule? Returns (ok, reason).
+
+    A rule must be a *template*: it fires on every matching asset of every
+    target, so its args have to say where to aim via {host}/{url}/... tokens.
+    Refused: decisions we couldn't tie to an asset (signature 'unknown'), args
+    with no token at all (a fixed target), and tokens spliced into a larger
+    name/URL ("www.{host}", "https://{url}"), which render to wrong targets."""
+    if isinstance(args, str):
+        try:
+            args = json.loads(args or "{}")
+        except (TypeError, ValueError):
+            return False, "unreadable args"
+    if not signature or signature == "unknown":
+        return False, ("not tied to a known asset, so the args name a fixed target "
+                       "(would run against that target on every engagement)")
+    strs = [v for v in (args or {}).values() if isinstance(v, str)]
+    if not any(_TOKEN_RE.search(v) for v in strs):
+        return False, "no {host}/{url}/... placeholder: the args name a fixed target"
+    for v in strs:
+        for m in _TOKEN_RE.finditer(v):
+            tok, before, after = m.group(1), v[:m.start()], v[m.end():]
+            # glued before: "www.{host}"; glued after: "{host}.evil"/"{host}x".
+            # {url}/{value} may be followed by a path ("{value}FUZZ"), so only a
+            # ".label" suffix counts as glued for them.
+            glued_after = (r"[A-Za-z0-9_-]|\.[A-Za-z0-9]" if tok in ("host", "ip")
+                           else r"\.[A-Za-z0-9]")
+            if tok in ("host", "ip", "value", "url") and (
+                    re.search(r"[A-Za-z0-9_.-]$", before) and not before.endswith("://")
+                    or re.match(glued_after, after)):
+                return False, f"placeholder {{{tok}}} is spliced into a larger name in {v!r}"
+            if tok in ("url", "value") and before.endswith("://"):
+                return False, f"{{{tok}}} already carries a scheme; {v!r} would double it"
+    return True, ""
 
 
 def fingerprint(tool: str, args: dict) -> str:
@@ -279,17 +349,41 @@ def parse_pack(text: str, fmt: str) -> dict:
     }
 
 
+_TOML_ESC = {"\\": "\\\\", '"': '\\"', "\b": "\\b", "\t": "\\t",
+             "\n": "\\n", "\f": "\\f", "\r": "\\r"}
+_BARE_KEY = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
 def _toml_str(s: str) -> str:
-    return '"' + str(s).replace("\\", "\\\\").replace('"', '\\"') + '"'
+    """A TOML basic string. Control characters (U+0000-U+001F, U+007F) are
+    illegal raw inside one, so escape them -- learned args come from the model
+    and can contain e.g. newline-separated curl headers."""
+    out = []
+    for ch in str(s):
+        if ch in _TOML_ESC:
+            out.append(_TOML_ESC[ch])
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            out.append(f"\\u{ord(ch):04X}")
+        else:
+            out.append(ch)
+    return '"' + "".join(out) + '"'
+
+
+def _toml_key(k) -> str:
+    k = str(k)
+    return k if _BARE_KEY.match(k) else _toml_str(k)
 
 
 def _toml_value(v) -> str:
+    if v is None:
+        return '""'               # TOML has no null
     if isinstance(v, bool):
         return "true" if v else "false"
     if isinstance(v, (int, float)):
         return str(v)
     if isinstance(v, dict):
-        return "{ " + ", ".join(f"{k} = {_toml_value(val)}" for k, val in v.items()) + " }"
+        return "{ " + ", ".join(f"{_toml_key(k)} = {_toml_value(val)}"
+                                for k, val in v.items()) + " }"
     if isinstance(v, list):
         return "[" + ", ".join(_toml_value(x) for x in v) + "]"
     return _toml_str(v)
@@ -313,7 +407,11 @@ def dump_pack_toml(pack: dict) -> str:
         lines.append(f"when = {_toml_value(r.get('when', {}))}")
         lines.append(f"then = {_toml_value(r.get('then', {}))}")
         lines.append("")
-    return "\n".join(lines).rstrip() + "\n"
+    text = "\n".join(lines).rstrip() + "\n"
+    # never hand back text we can't read ourselves (a bad write would
+    # brick the whole pack in the UI and the engine)
+    parse_pack(text, "toml")
+    return text
 
 
 def dump_pack_json(pack: dict) -> str:
@@ -517,6 +615,9 @@ def promote_candidate(cfg: dict, candidate: dict, pack: str = LEARNED_PACK) -> s
         args = json.loads(candidate.get("args_sig") or "{}")
     except (TypeError, ValueError):
         args = {}
+    ok, why = promotable(sig, args)
+    if not ok:
+        raise ValueError(f"cannot promote {tool} on {sig}: {why}")
     when = _when_from_signature(sig)
     rid = _slug(f"learned-{sig}-{tool}")
     p = _pack_path(cfg, pack)

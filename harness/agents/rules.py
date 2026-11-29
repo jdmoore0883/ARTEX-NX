@@ -80,22 +80,30 @@ def classify_llm_action(rules: list, assets: list, tool: str, args: dict) -> dic
     - covering_rule is the id of an active rule that would have produced the same
       command (empty when none) — i.e. would-be coverage / savings.
     """
-    target = str((args or {}).get("target", "") or (args or {}).get("url", "") or "")
-    chosen = None
+    args = args or {}
+    # where the aim lives: target/url for most tools, the command for bash
+    target = " ".join(str(args.get(k) or "") for k in ("target", "url", "cmd")).strip()
+    # Pick the most specific asset the args actually name. Matches are
+    # boundary-aware (P.bounded_in), so asset "example.com" is not picked for
+    # "www.example.com" -- that used to yield templates like "https://www.{url}".
+    chosen, best = None, (0, 0)
     for a in assets:
         v = P.asset_vars(a)
         host, url, value = v.get("host", ""), v.get("url", ""), v.get("value", "")
-        if (host and host in target) or (url and url and url in target) or \
-           (value and value == target):
-            chosen = (a, v)
-            break
+        if value and value == target:
+            score = (2, len(value))
+        else:
+            hits = [c for c in (value, url, host) if P.bounded_in(c, target)]
+            score = (1, max(len(c) for c in hits)) if hits else (0, 0)
+        if score > best:
+            chosen, best = (a, v), score
     if not chosen:
-        clean = {k: v for k, v in (args or {}).items() if k != "exclude"}
+        clean = {k: v for k, v in args.items() if k != "exclude"}
         return {"signature": "unknown", "args_sig": json.dumps(clean, sort_keys=True),
                 "covering_rule": ""}
     asset, vars = chosen
     sig = P.signature_for(asset, vars)
-    args_sig = P.canonicalize_args(args or {}, vars)
+    args_sig = P.canonicalize_args(args, vars)
     covering = ""
     for r in rules:
         if r.tool == tool and P.rule_matches(r, asset, vars):

@@ -75,6 +75,22 @@ def flags_list(args: dict) -> list[str]:
     return shlex.split(str(raw)) if raw else []
 
 
+def _norm_headers(h) -> dict:
+    """Accept curl headers as a dict, a list of "K: V" strings, or one
+    newline-separated "K: V" string (the model sends all three)."""
+    if not h:
+        return {}
+    if isinstance(h, dict):
+        return {str(k): str(v) for k, v in h.items()}
+    lines = h.splitlines() if isinstance(h, str) else [str(x) for x in h]
+    out = {}
+    for line in lines:
+        k, sep, v = line.partition(":")
+        if sep and k.strip():
+            out[k.strip()] = v.strip()
+    return out
+
+
 def build_argv(tool: str, args: dict) -> tuple[list[str], dict | None]:
     """Return (argv, traffic_spec). traffic_spec is set for HTTP tools."""
     target = str(args.get("target", "")).strip()
@@ -120,13 +136,14 @@ def build_argv(tool: str, args: dict) -> tuple[list[str], dict | None]:
     if tool == "curl":
         method = str(args.get("method", "GET")).upper()
         argv = ["curl", "-sS", "-i", "-m", "60", "-X", method]
-        for k, v in (args.get("headers") or {}).items():
+        headers = _norm_headers(args.get("headers"))
+        for k, v in headers.items():
             argv += ["-H", f"{k}: {v}"]
         if args.get("data"):
             argv += ["--data", str(args["data"])]
         argv.append(target)
         return (argv, {"method": method, "url": target,
-                       "req_headers": args.get("headers") or {},
+                       "req_headers": headers,
                        "req_body": str(args.get("data", ""))})
     if tool == "bash":
         if not ALLOW_BASH:
