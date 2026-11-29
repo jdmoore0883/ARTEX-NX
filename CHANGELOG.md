@@ -4,6 +4,13 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.24.1 — 2026-11-28
+
+- Use the canonical lowercase GitHub owner `jdmoore0883` in the installer's
+  default repo, its help text, and the README / INSTALL.md one-liners. The old
+  mixed-case URLs still redirect, so nothing broke; this just stops relying on
+  the redirect.
+
 ## 0.24.0 — 2026-11-28
 
 - **Install and update with `curl | bash`.** `install.sh` now works when piped:

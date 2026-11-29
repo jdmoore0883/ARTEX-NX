@@ -4,8 +4,8 @@
 #
 # One-liner (no checkout needed; the source is downloaded for you):
 #
-#   curl -fsSL https://raw.githubusercontent.com/JDMoore0883/ARTEX-NX/main/install.sh | sudo bash
-#   curl -fsSL https://raw.githubusercontent.com/JDMoore0883/ARTEX-NX/main/install.sh | sudo bash -s -- --all --yes
+#   curl -fsSL https://raw.githubusercontent.com/jdmoore0883/ARTEX-NX/main/install.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/jdmoore0883/ARTEX-NX/main/install.sh | sudo bash -s -- --all --yes
 #
 # From a checkout:
 #
@@ -30,7 +30,7 @@
 set -euo pipefail
 
 SCRIPT_PATH="${BASH_SOURCE[0]:-}"
-DEFAULT_REPO="JDMoore0883/ARTEX-NX"
+DEFAULT_REPO="jdmoore0883/ARTEX-NX"
 INSTALLED_MARKER=".artexnx-installed"
 
 say()  { echo "==> $*"; }
@@ -42,8 +42,8 @@ ARTEX-NX unified installer — also the updater.
 
 One-liner (no checkout needed; the source is downloaded for you):
 
-  curl -fsSL https://raw.githubusercontent.com/JDMoore0883/ARTEX-NX/main/install.sh | sudo bash
-  curl -fsSL https://raw.githubusercontent.com/JDMoore0883/ARTEX-NX/main/install.sh | sudo bash -s -- --all --yes
+  curl -fsSL https://raw.githubusercontent.com/jdmoore0883/ARTEX-NX/main/install.sh | sudo bash
+  curl -fsSL https://raw.githubusercontent.com/jdmoore0883/ARTEX-NX/main/install.sh | sudo bash -s -- --all --yes
 
 From a checkout:
 
@@ -74,7 +74,7 @@ Common options:
 
 Source options (where the code comes from):
   --ref REF             branch or tag to download (default main; e.g. dev, v0.24.0)
-  --repo OWNER/NAME     GitHub repo to download from (default JDMoore0883/ARTEX-NX)
+  --repo OWNER/NAME     GitHub repo to download from (default jdmoore0883/ARTEX-NX)
   --source DIR          use this local source tree, never download
   --fetch               always download, even when run from a checkout
   -h, --help            this help
