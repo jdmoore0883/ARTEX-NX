@@ -2,10 +2,12 @@
 
 ## Importing bug-bounty programs
 
-`scripts/import-bounty.py` exports program scopes from HackerOne, Intigriti,
-YesWeHack, Bugcrowd, the public bounty-targets-data dataset, or a local
-CSV / Burp config / text list, into files you import via **Targets → Import**.
-Custom importers can be added. See [BOUNTY-IMPORT.md](BOUNTY-IMPORT.md).
+The **Bounty** tab in the WebUI (or `scripts/import-bounty.py` on the command
+line) pulls program scopes from HackerOne, Intigriti, YesWeHack, Bugcrowd, the
+public bounty-targets-data dataset, or a local CSV / Burp config / text list.
+You review each mapped scope, then create a target from it or add it to an
+existing one. Each platform is a plug-in importer; custom importers can be
+added. See [BOUNTY-IMPORT.md](BOUNTY-IMPORT.md).
 
 ## Data segregation, export, import, delete
 

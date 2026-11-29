@@ -33,6 +33,9 @@ class AcmeBounty(Importer):
     description = "Acme Bounty platform API (example)"
     official = True                      # False if you use undocumented endpoints
     needs_credentials = True
+    # WebUI only (optional): which options are secrets (password field, never
+    # echoed back). By default any dest containing "token"/"cookie"/... is.
+    secret_args = ("token",)
 
     # --- CLI options ---------------------------------------------------- #
     def add_arguments(self, p):

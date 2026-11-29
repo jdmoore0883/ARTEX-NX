@@ -45,6 +45,14 @@ Flask UI: targets CRUD + tasks + findings + reports + playbooks + logs + Setting
 - **Reports** tab lists saved reports grouped by target → task (`report_file` route
   serves them, path-guarded). Report HTML/PDF open in a new tab (`target=_blank`);
   PDF/MD download. Renderer/template details: `.claude/rules/reports.md`.
+- **Bounty** tab (`/bounty*`): UI over `scripts/bounty_importers/service.py`
+  (same code as the CLI). Importer forms are GENERATED from each importer's
+  `add_arguments()` — never hand-write a per-importer form. Fetch/export run as
+  in-memory background jobs (`BOUNTY_JOBS`, max 2 running, polled via
+  `/api/bounty/job/<id>`); results are files in `BOUNTY_EXPORT_ROOT`
+  (`bounty-export/`), reviewed before `svc_bounty_create_target` /
+  `svc_bounty_add_scope`. Saved settings (incl. tokens) are in
+  `bounty_importers.json` next to the DB, mode 600; secrets are never echoed.
 - **Logs** page is static by default (no `POLL`); a Refresh button + Live checkbox
   drive a page-local poller that skips updates while text is selected. Force
   rotation calls `logkit.force_rotate()`.

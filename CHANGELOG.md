@@ -4,6 +4,31 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.26.0 — 2026-11-28
+
+- **Bounty tab in the WebUI** for the bug-bounty scope importers. It lists
+  every importer (built-in and drop-in custom modules, with load errors shown),
+  has per-importer settings (enable/disable, credentials, mapping defaults),
+  and runs **Fetch programs** → pick → **Export selected** as background jobs.
+  You then review each `.scope.txt` and **create a target** or **add the scope
+  to an existing target**. The export list also shows files written by the CLI.
+- Modular like report templates: each importer's settings form is generated
+  from its own `add_arguments()`, so a custom importer dropped into
+  `scripts/bounty_importers/custom/` gets a working UI with no extra code.
+  Optional `Importer.secret_args` / `upload_args` override the field
+  guesses.
+- Saved importer settings go to `bounty_importers.json` next to the database
+  (mode 600; `$ARTEXNX_BOUNTY_CONFIG`). Secrets are never echoed back by the
+  page or the API; a blank secret keeps the saved one, and env vars still work
+  as a fallback. Export folder: `bounty-export/` (`$ARTEXNX_BOUNTY_EXPORT`).
+- REST API parity: 13 new `/api/v1/bounty/...` operations (importers, config,
+  list/export jobs, export files, create target, add scope, delete). Upload
+  importers take multipart `payload` + `files`. See `docs/API.md`.
+- Refactor: new `bounty_importers/service.py` holds the run logic shared by
+  the CLI and the WebUI (filtering, export, common options). CLI output is
+  unchanged. `discover()` can also return load warnings, and `Importer.warn()`
+  can be captured per thread.
+
 ## 0.25.0 — 2026-11-28
 
 - **REST API with full WebUI feature parity** at `/api/v1` (70 operations):

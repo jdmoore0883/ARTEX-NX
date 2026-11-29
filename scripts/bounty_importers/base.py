@@ -20,12 +20,18 @@ import ipaddress
 import json
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Optional
+
+# Per-thread warning sink, so the WebUI can show an importer's warnings for the
+# job that produced them (see capture_warnings()).
+_SINK = threading.local()
 
 # Generic UA — never put the operator's name/email/handle here (RULE 0 / privacy).
 USER_AGENT = "ARTEX-NX-bounty-import/1"
@@ -95,6 +101,13 @@ class Importer:
     aliases: tuple = ()         # extra sub-command names
     official: bool = True       # False = unofficial endpoints / may break
     needs_credentials: bool = False
+    # WebUI form hints (optional). The WebUI builds each importer's form from
+    # add_arguments(); these override its guesses. secret_args: option dests
+    # shown as password fields and never echoed back (default: dests containing
+    # token/cookie/password/secret/key). upload_args: dests filled from file
+    # uploads (default: a positional nargs='+' with metavar FILE).
+    secret_args: tuple = ()
+    upload_args: tuple = ()
 
     def __init__(self):
         self.args = None
@@ -125,6 +138,20 @@ class Importer:
     @staticmethod
     def warn(msg: str) -> None:
         sys.stderr.write(f"  warning: {msg}\n")
+        sink = getattr(_SINK, "lines", None)
+        if sink is not None:
+            sink.append(str(msg))
+
+
+@contextmanager
+def capture_warnings():
+    """Collect Importer.warn() messages raised in this thread into a list."""
+    prev = getattr(_SINK, "lines", None)
+    _SINK.lines = lines = []
+    try:
+        yield lines
+    finally:
+        _SINK.lines = prev
 
 
 # --------------------------------------------------------------------------- #

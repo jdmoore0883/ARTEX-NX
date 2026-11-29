@@ -745,6 +745,14 @@ TIP = {
                        "so a chain can't run away."),
     "pb_chain_depth": ("Per-intent cap on chained rule runs before the model gets a "
                        "turn to interpret results. Also bounds how deep a chain goes."),
+    "bounty": ("Import bug-bounty program scopes as targets. Each importer is a "
+               "plug-in module (built-in or scripts/bounty_importers/custom/*.py); its "
+               "settings form is generated from its own options."),
+    "bounty_guess": ("Also import in-scope items whose type is unknown/'other' when "
+                     "they parse as a host/URL/IP. Review the result!"),
+    "bounty_bare": ("Keep exact in-scope hosts bare. NB: a bare host rule also "
+                    "matches every subdomain, so this widens scope."),
+    "bounty_open": ("Only programs accepting submissions (unknown status is dropped)."),
     "pb_automation": ("Per-engagement automation. Inherits the global defaults "
                       "(Playbooks page) unless you override them here."),
 }
@@ -874,6 +882,24 @@ safe to hand to a colleague or commit to a shared repo.</p>
 global defaults live on the Playbooks page and are inherited unless overridden.</p>
 </div>
 
+<div class="card" id="bounty"><h2>Bounty import: program scope → targets</h2>
+<p class="muted">The <b>Bounty</b> tab pulls a bug-bounty program's scope from a
+platform (HackerOne, Intigriti, YesWeHack, Bugcrowd, the public
+bounty-targets-data set) or from a file (CSV / Burp config / text list), and turns
+it into a target with scope rules. Each platform is a separate <b>importer</b>
+module; drop a <code>.py</code> into <code>scripts/bounty_importers/custom/</code>
+and it shows up with its own settings form (docs/BOUNTY-IMPORT.md).</p>
+<p class="muted"><b>Flow:</b> open an importer → save its credentials/defaults →
+<b>Fetch programs</b> → tick the programs → <b>Export selected</b> → review each
+<code>.scope.txt</code> → <b>Create target</b> or <b>Add to target</b>.</p>
+<p class="muted"><b>Safety:</b> scope is never widened. Non-network assets are
+skipped, untyped ones only with "guess untyped", and exact hosts are pinned to
+<code>https://host</code> because a bare host rule also matches its subdomains.
+Everything not imported is listed at the bottom of the scope file — review it.
+Saved tokens/cookies are stored in a mode-600 file next to the database and are
+never shown again.</p>
+</div>
+
 <div class="card"><h2>More</h2>
 <p class="muted">Full docs ship in <code>docs/</code>: INSTALL, USAGE, ARCHITECTURE,
 THEMING. Reports are generated from editable templates in
@@ -963,6 +989,7 @@ BASE = """
  <a href="{{ url_for('tasks') }}" class="{{ 'navactive' if active=='tasks' }}">Tasks</a>
  <a href="{{ url_for('findings_all') }}" class="{{ 'navactive' if active=='findings' }}">Findings</a>
  <a href="{{ url_for('reports_page') }}" class="{{ 'navactive' if active=='reports' }}">Reports</a>
+ <a href="{{ url_for('bounty_page') }}" class="{{ 'navactive' if active=='bounty' }}">Bounty</a>
  <a href="{{ url_for('playbooks_page') }}" class="{{ 'navactive' if active=='playbooks' }}">Playbooks</a>
  <a href="{{ url_for('logs_page') }}" class="{{ 'navactive' if active=='logs' }}">Logs</a>
  <a href="{{ url_for('help_page') }}" class="{{ 'navactive' if active=='help' }}">Help</a>
@@ -1318,6 +1345,8 @@ def _active_tab() -> str:
         return "reports"
     if p.startswith("/playbooks"):
         return "playbooks"
+    if p.startswith(("/bounty", "/api/bounty")):
+        return "bounty"
     if p.startswith("/logs") or p.startswith("/api/logs"):
         return "logs"
     if p.startswith("/help"):
@@ -2259,6 +2288,819 @@ def reports_generate():
 
 
 # ---- Playbooks: the deterministic token-reduction engine --------------------
+# ---- Bounty import (bug-bounty scope importers) -------------------------------
+# The importers live in scripts/bounty_importers/ (built-ins + drop-in custom
+# modules). Everything here goes through bounty_importers.service, the same code
+# the CLI (scripts/import-bounty.py) uses. Fetch/export run as background jobs
+# (platform APIs are throttled and can take minutes); results are files in
+# BOUNTY_EXPORT_ROOT, which the operator reviews before creating a target.
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+import bounty_importers as _bi                      # noqa: E402
+from bounty_importers import service as _bis        # noqa: E402
+from bounty_importers.base import (ImporterError as _BIError,  # noqa: E402
+                                   capture_warnings as _bi_capture)
+
+BOUNTY_EXPORT_ROOT = os.path.abspath(
+    os.environ.get("ARTEXNX_BOUNTY_EXPORT") or os.path.join(ROOT, "bounty-export"))
+BOUNTY_JOBS: dict = {}
+_BJ_LOCK = threading.Lock()
+_BJ_MAX_RUNNING = 2
+_BJ_KEEP = 20
+_BJ_UPLOAD_MAX = 5_000_000
+
+
+def _bounty_cfg_path() -> str:
+    return (os.environ.get("ARTEXNX_BOUNTY_CONFIG")
+            or os.path.join(os.path.dirname(uisettings.settings_path(CFG)),
+                            "bounty_importers.json"))
+
+
+def _bounty_registry(warnings: list | None = None) -> dict:
+    return _bi.discover(warnings=warnings)
+
+
+def _bounty_cls(name: str, registry: dict | None = None):
+    reg = registry if registry is not None else _bounty_registry()
+    cls = reg.get(name)
+    if cls is None:   # accept an alias too
+        cls = next((c for c in reg.values() if name in getattr(c, "aliases", ())), None)
+    if cls is None:
+        raise ServiceError("No such importer.", 404)
+    return cls
+
+
+def _bounty_info(name: str, cls, cfg_all: dict) -> dict:
+    conf = _bis.importer_config(cfg_all, name)
+    fields = []
+    for f in _bis.importer_fields(cls, name):
+        saved = conf["options"].get(f["dest"])
+        if f["secret"]:
+            f["saved_set"] = bool(saved)
+            f["configured"] = bool(saved) or bool(f["default_set"])
+        else:
+            f["saved"] = saved
+        fields.append(f)
+    secrets = [f for f in fields if f["secret"]]
+    src = getattr(cls, "_source", "built-in")
+    mod = sys.modules.get(cls.__module__)
+    return {
+        "name": name, "title": cls.title or name, "description": cls.description,
+        "aliases": list(cls.aliases), "official": bool(cls.official),
+        "needs_credentials": bool(cls.needs_credentials),
+        "source": "built-in" if src == "built-in" else "custom",
+        "path": "" if src == "built-in" else src,
+        "doc": ((mod.__doc__ if mod else "") or "").strip(),
+        "enabled": conf["enabled"], "common": conf["common"], "fields": fields,
+        "credentials_ready": (not cls.needs_credentials)
+        or any(f["configured"] for f in secrets),
+    }
+
+
+def svc_bounty_importers() -> dict:
+    warnings: list = []
+    reg = _bounty_registry(warnings)
+    cfg_all = _bis.load_config(_bounty_cfg_path())
+    return {"importers": [_bounty_info(n, c, cfg_all) for n, c in reg.items()],
+            "load_warnings": warnings, "custom_dirs": _bi.custom_dirs(),
+            "export_root": BOUNTY_EXPORT_ROOT}
+
+
+def svc_bounty_importer(name: str) -> dict:
+    reg = _bounty_registry()
+    cls = _bounty_cls(name, reg)
+    return _bounty_info(cls.name, cls, _bis.load_config(_bounty_cfg_path()))
+
+
+def _bounty_merge_options(cls, name: str, saved: dict, given: dict | None) -> dict:
+    """given over saved; a blank secret keeps the saved value."""
+    merged = dict(saved)
+    if not given:
+        return merged
+    try:
+        cleaned = _bis.clean_options(cls, name, given)
+    except _BIError as e:
+        raise ServiceError(str(e))
+    secret = {f["dest"] for f in _bis.importer_fields(cls, name) if f["secret"]}
+    for k, v in cleaned.items():
+        if k in secret and v == "":
+            continue
+        merged[k] = v
+    return merged
+
+
+def svc_bounty_save_config(name: str, *, enabled=None, options: dict | None = None,
+                           common: dict | None = None, clear: list | None = None) -> dict:
+    """Save an importer's defaults. Secrets left blank keep their saved value;
+    list them in `clear` to remove them."""
+    cls = _bounty_cls(name)
+    name = cls.name
+    path = _bounty_cfg_path()
+    cfg_all = _bis.load_config(path)
+    conf = _bis.importer_config(cfg_all, name)
+    opts = _bounty_merge_options(cls, name, conf["options"], options)
+    for k in clear or []:
+        opts.pop(k, None)
+    if common is not None:
+        conf["common"] = {k: bool(common.get(k)) for k in _bis.COMMON_SAVED}
+    if enabled is not None:
+        conf["enabled"] = bool(enabled)
+    cfg_all[name] = {"enabled": conf["enabled"], "options": opts, "common": conf["common"]}
+    try:
+        _bis.save_config(path, cfg_all)
+    except OSError as e:
+        LOG.error("bounty config save failed — %s", logkit.kv(
+            importer=name, error=str(e), hint=f"check write permission on {path}"),
+            exc_info=True)
+        raise ServiceError(f"Could not save settings: {e}", 500)
+    LOG.info("bounty importer settings saved — %s", logkit.kv(importer=name))
+    return _bounty_info(name, cls, cfg_all)
+
+
+# ---- jobs ----
+def _bj_public(job: dict) -> dict:
+    return {k: v for k, v in job.items() if not k.startswith("_")}
+
+
+def _bj_prune() -> None:
+    """Keep the newest _BJ_KEEP finished jobs (caller holds _BJ_LOCK)."""
+    import shutil as _sh
+    done = sorted((j for j in BOUNTY_JOBS.values() if j["status"] != "running"),
+                  key=lambda j: j["started"])
+    busy_parents = {j.get("parent") for j in BOUNTY_JOBS.values() if j["status"] == "running"}
+    for j in done[:max(0, len(done) - _BJ_KEEP)]:
+        if j["id"] in busy_parents:
+            continue
+        if j.get("_tmpdir"):
+            _sh.rmtree(j["_tmpdir"], ignore_errors=True)
+        BOUNTY_JOBS.pop(j["id"], None)
+
+
+def _bj_new(kind: str, importer: str, parent: str = "", tmpdir: str = "") -> dict:
+    import uuid
+    with _BJ_LOCK:
+        if sum(1 for j in BOUNTY_JOBS.values() if j["status"] == "running") >= _BJ_MAX_RUNNING:
+            raise ServiceError("Too many bounty jobs running; wait for one to finish.", 409)
+        _bj_prune()
+        job = {"id": uuid.uuid4().hex[:12], "kind": kind, "importer": importer,
+               "status": "running", "started": _time.time(), "finished": None,
+               "parent": parent, "log": [], "warnings": [], "error": "",
+               "programs": [], "notes": [], "result": None, "_tmpdir": tmpdir}
+        BOUNTY_JOBS[job["id"]] = job
+    return job
+
+
+def _bj_spawn(job: dict, fn) -> None:
+    def run():
+        try:
+            with _bi_capture() as w:
+                job["warnings"] = w          # live: the page shows them while running
+                fn()
+            job["status"] = "done"
+        except _BIError as e:
+            job.update(status="error", error=str(e))
+            LOG.error("bounty job failed — %s", logkit.kv(
+                job=job["id"], importer=job["importer"], kind=job["kind"], error=str(e),
+                hint="check the importer's credentials/options on the Bounty tab"))
+        except NotImplementedError as e:
+            job.update(status="error", error=f"importer is incomplete — {e}")
+            LOG.error("bounty job failed — %s", logkit.kv(
+                job=job["id"], importer=job["importer"], error=str(e),
+                hint="the importer module is missing list_programs/fetch_scope"))
+        except Exception as e:  # noqa: BLE001 — a broken plug-in must not kill the UI
+            job.update(status="error", error=f"{type(e).__name__}: {e}")
+            LOG.error("bounty job crashed — %s", logkit.kv(
+                job=job["id"], importer=job["importer"], kind=job["kind"], error=str(e),
+                hint="bug in the importer module? run it with scripts/import-bounty.py "
+                     "to see the traceback"), exc_info=True)
+        finally:
+            job["finished"] = _time.time()
+    threading.Thread(target=run, daemon=True, name=f"bounty-{job['id']}").start()
+
+
+def _bj_save_uploads(cls, name: str, uploads: list | None) -> tuple[str, dict]:
+    """Store uploaded files in a private temp dir for the first 'files' field."""
+    import re as _re
+    import tempfile
+    uploads = [(fn, data) for fn, data in (uploads or []) if fn]
+    if not uploads:
+        return "", {}
+    dest = next((f["dest"] for f in _bis.importer_fields(cls, name)
+                 if f["kind"] == "files"), None)
+    if not dest:
+        raise ServiceError("This importer does not take file uploads.")
+    tmp = tempfile.mkdtemp(prefix="artexnx-bounty-")
+    paths, used = [], set()
+    for fn, data in uploads:
+        if len(data) > _BJ_UPLOAD_MAX:
+            raise ServiceError(f"{fn}: file too large (max {_BJ_UPLOAD_MAX // 1_000_000} MB).")
+        base = _re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(fn)).strip("._") or "scope"
+        stem, ext = os.path.splitext(base)
+        cand, i = base, 1
+        while cand in used:
+            i += 1
+            cand = f"{stem}-{i}{ext}"
+        used.add(cand)
+        path = os.path.join(tmp, cand)
+        with open(path, "wb") as f:
+            f.write(data)
+        paths.append(path)
+    return tmp, {dest: paths}
+
+
+def _bj_export(job: dict, imp, cls, programs: list, common: dict) -> None:
+    name = cls.name
+    job["result"] = _bis.export_programs(
+        imp, name, cls.title or name, programs, os.path.join(BOUNTY_EXPORT_ROOT, name),
+        guess_untyped=bool(common.get("guess_untyped")),
+        bare_hosts=bool(common.get("bare_hosts")), progress=job["log"].append)
+    LOG.info("bounty export done — %s", logkit.kv(
+        job=job["id"], importer=name, programs=len(programs),
+        failed=job["result"]["failed"]))
+
+
+def _bounty_prepare(name: str, options, common, handles, uploads, list_only: bool):
+    cls = _bounty_cls(name)
+    name = cls.name
+    conf = _bis.importer_config(_bis.load_config(_bounty_cfg_path()), name)
+    if not conf["enabled"]:
+        raise ServiceError(f"Importer '{name}' is disabled (enable it in its settings).", 409)
+    opts = _bounty_merge_options(cls, name, conf["options"], options)
+    com = dict(conf["common"])
+    if common is not None:
+        com.update({k: bool(common.get(k)) for k in _bis.COMMON_SAVED})
+    tmp, up = _bj_save_uploads(cls, name, uploads)
+    try:
+        ns = _bis.make_namespace(cls, name, opts, com, up, handles=handles,
+                                 list_only=list_only)
+    except _BIError as e:
+        if tmp:
+            import shutil as _sh
+            _sh.rmtree(tmp, ignore_errors=True)
+        raise ServiceError(str(e))
+    return cls, ns, com, tmp
+
+
+def svc_bounty_start_list(name: str, *, options: dict | None = None,
+                          common: dict | None = None, handles: list | None = None,
+                          uploads: list | None = None) -> dict:
+    """Start a background 'fetch programs' job; returns the job."""
+    cls, ns, com, tmp = _bounty_prepare(name, options, common, handles, uploads, True)
+    job = _bj_new("list", cls.name, tmpdir=tmp)
+
+    def work():
+        imp = cls()
+        imp.setup(ns)
+        progs = imp.list_programs()
+        progs, unknown = _bis.filter_programs(progs, ns.handle, ns.only_open)
+        if unknown:
+            job["notes"].append(f"{unknown} program(s) with unknown status were dropped "
+                                "by 'only open'.")
+        job["_imp"], job["_programs"], job["_common"] = imp, progs, com
+        job["programs"] = [_bis.program_dict(p) for p in progs]
+        job["log"].append(f"{len(progs)} program(s) found.")
+    _bj_spawn(job, work)
+    return _bj_public(job)
+
+
+def svc_bounty_start_export(job_id: str, handles: list) -> dict:
+    """Export the chosen programs of a finished 'fetch programs' job."""
+    parent = BOUNTY_JOBS.get(job_id)
+    if not parent or parent["kind"] != "list":
+        raise ServiceError("No such program list (it may have expired — fetch again).", 404)
+    if parent["status"] != "done" or "_imp" not in parent:
+        raise ServiceError("That program list has not finished successfully.", 409)
+    wanted = {h for h in (handles or []) if h}
+    progs = [p for p in parent["_programs"] if p.handle in wanted]
+    if not progs:
+        raise ServiceError("Select at least one program.")
+    cls = _bounty_cls(parent["importer"])
+    job = _bj_new("export", cls.name, parent=job_id)
+    _bj_spawn(job, lambda: _bj_export(job, parent["_imp"], cls, progs, parent["_common"]))
+    return _bj_public(job)
+
+
+def svc_bounty_start_export_direct(name: str, *, handles: list | None = None,
+                                   export_all: bool = False, options: dict | None = None,
+                                   common: dict | None = None,
+                                   uploads: list | None = None) -> dict:
+    """List + filter + export in one job (API convenience)."""
+    if not handles and not export_all:
+        raise ServiceError("Give 'handles', or set 'all' to export every matching program.")
+    cls, ns, com, tmp = _bounty_prepare(name, options, common, handles, uploads, False)
+    job = _bj_new("export", cls.name, tmpdir=tmp)
+
+    def work():
+        imp = cls()
+        imp.setup(ns)
+        progs, _unknown = _bis.filter_programs(imp.list_programs(), ns.handle, ns.only_open)
+        job["programs"] = [_bis.program_dict(p) for p in progs]
+        if not progs:
+            raise _BIError("no matching programs")
+        _bj_export(job, imp, cls, progs, com)
+    _bj_spawn(job, work)
+    return _bj_public(job)
+
+
+def svc_bounty_job(job_id: str) -> dict:
+    job = BOUNTY_JOBS.get(job_id)
+    if not job:
+        raise ServiceError("No such job (jobs are kept in memory and reset on restart).", 404)
+    return _bj_public(job)
+
+
+def svc_bounty_jobs() -> list:
+    return [_bj_public(j) for j in sorted(BOUNTY_JOBS.values(),
+                                          key=lambda j: j["started"], reverse=True)]
+
+
+# ---- export files ----
+def svc_bounty_exports() -> list:
+    return _bis.list_exports(BOUNTY_EXPORT_ROOT)
+
+
+def _bounty_file(importer: str, filename: str) -> str:
+    path = _bis.export_path(BOUNTY_EXPORT_ROOT, importer, filename)
+    if not path:
+        raise ServiceError("No such export file.", 404)
+    return path
+
+
+def svc_bounty_export_file(importer: str, filename: str) -> tuple[bytes, str]:
+    path = _bounty_file(importer, filename)
+    mime = ("application/json" if filename.endswith(".json") else
+            "text/markdown" if filename.endswith(".md") else "text/plain")
+    with open(path, "rb") as f:
+        return f.read(), mime
+
+
+def svc_bounty_create_target(importer: str, stem: str) -> str:
+    """Create a NEW target (name + scope rules) from an export's .target.json."""
+    with open(_bounty_file(importer, f"{stem}.target.json"), "rb") as f:
+        raw = f.read()
+    cid = svc_import_target(raw)
+    LOG.info("target created from bounty export — %s", logkit.kv(
+        target=cid[:8], importer=importer))
+    return cid
+
+
+def svc_bounty_add_scope(importer: str, stem: str, cid: str) -> dict:
+    """Add an export's .scope.txt rules to an EXISTING target (dupes skipped)."""
+    with open(_bounty_file(importer, f"{stem}.scope.txt"), encoding="utf-8",
+              errors="replace") as f:
+        text = f.read(2_000_000)
+    return svc_import_scope(cid, text, "include")
+
+
+def svc_bounty_delete_export(importer: str, stem: str) -> int:
+    if not _bis.safe_name(stem):
+        raise ServiceError("No such export.", 404)
+    n = _bis.delete_export(BOUNTY_EXPORT_ROOT, importer, stem)
+    if not n:
+        raise ServiceError("No such export.", 404)
+    return n
+
+
+# ---- pages ----
+_BJ_STATE = {"running": "running", "done": "done", "error": "failed"}
+
+
+def _bounty_subnav(current: str = "") -> str:
+    return (f"<div class='inline' style='gap:14px;margin-bottom:12px'>"
+            f"<a href='{url_for('bounty_page')}'>Importers &amp; exports</a>"
+            + (f" · <b>{_html_escape(current)}</b>" if current else "") + "</div>")
+
+
+def _bounty_target_opts() -> str:
+    return "".join(f"<option value='{c['id']}'>{_html_escape(c['name'])}</option>"
+                   for c in g().list_companies())
+
+
+def _bounty_export_actions(importer: str, stem: str, target_opts: str) -> str:
+    imp, st = _html_escape(importer), _html_escape(stem)
+    add = (f"<form method='post' action='{url_for('bounty_add_scope', importer=imp, stem=st)}'"
+           f" class='inline' style='display:inline-flex;gap:4px'>"
+           f"<select name='target_id' style='width:auto;padding:3px 6px;font-size:12px'>"
+           f"{target_opts}</select><button class='btn sm ghost' "
+           f"title='Add these scope rules to an existing target (duplicates skipped)'>"
+           f"add to target</button></form>") if target_opts else ""
+    return (
+        f"<a class='btn sm ghost' target='_blank' href='"
+        f"{url_for('bounty_export_file', importer=imp, filename=st + '.scope.txt')}'"
+        f" title='Review the mapped rules and what was NOT imported'>review scope</a> "
+        f"<form method='post' action='{url_for('bounty_create_target', importer=imp, stem=st)}'"
+        f" style='display:inline'><button class='btn sm' title='Create a new target with "
+        f"this name and scope'>create target</button></form> {add} "
+        f"<a class='btn sm ghost' href='"
+        f"{url_for('bounty_export_file', importer=imp, filename=st + '.target.json', dl=1)}'"
+        f">.json</a> "
+        f"<form method='post' action='{url_for('bounty_export_delete', importer=imp, stem=st)}'"
+        f" style='display:inline' onsubmit=\"return confirm('Delete the export files for "
+        f"{st}?');\"><button class='btn sm ghost'>delete</button></form>")
+
+
+def _bounty_link(url) -> str:
+    url = str(url or "")
+    if not url.startswith(("https://", "http://")):
+        return ""
+    return f"<a target='_blank' rel='noopener' href='{_html_escape(url)}'>page</a>"
+
+
+def _bounty_counts(e: dict) -> str:
+    extra = (f" · <span title='listed at the bottom of the scope file'>"
+             f"{e['not_imported']} not imported</span>") if e.get("not_imported") else ""
+    return f"<span class='muted'>{e['include']} in / {e['exclude']} out{extra}</span>"
+
+
+@app.route("/bounty")
+def bounty_page():
+    import datetime as _dt
+    data = svc_bounty_importers()
+    rows = ""
+    for i in data["importers"]:
+        cred = ("<span class='st st-done'>ready</span>" if i["credentials_ready"] else
+                "<span class='st st-queued'>needs credentials</span>")
+        if not i["needs_credentials"] and not any(f["secret"] for f in i["fields"]):
+            cred = "<span class='muted'>none needed</span>"
+        tags = ("" if i["official"] else " <span class='pill sev-medium'>unofficial</span>")
+        tags += (" <span class='pill'>custom</span>" if i["source"] == "custom" else "")
+        state = ("" if i["enabled"] else " <span class='pill sev-high'>disabled</span>")
+        rows += (f"<tr><td><a href='{url_for('bounty_importer', name=i['name'])}'><b>"
+                 f"{_html_escape(i['title'])}</b></a>{tags}{state}<br>"
+                 f"<code class='muted'>{_html_escape(i['name'])}</code></td>"
+                 f"<td class='muted'>{_html_escape(i['description'])}</td><td>{cred}</td>"
+                 f"<td><a class='btn sm' href='{url_for('bounty_importer', name=i['name'])}'>"
+                 f"open</a></td></tr>")
+    warn = "".join(f"<div class='flash'>⚠ {_html_escape(w)}</div>"
+                   for w in data["load_warnings"])
+    dirs = "".join(f"<li><code>{_html_escape(d)}</code>"
+                   + ("" if os.path.isdir(d) else " <span class='muted'>(missing)</span>")
+                   + "</li>" for d in data["custom_dirs"])
+
+    jobs = svc_bounty_jobs()
+    job_rows = "".join(
+        f"<tr><td><a href='{url_for('bounty_job', jid=j['id'])}'><code>{j['id']}</code></a></td>"
+        f"<td>{_html_escape(j['importer'])}</td><td>{'fetch programs' if j['kind'] == 'list' else 'export'}</td>"
+        f"<td>{status_badge(_BJ_STATE[j['status']])}</td>"
+        f"<td class='muted'>{_dt.datetime.fromtimestamp(j['started']).strftime('%H:%M:%S')}</td></tr>"
+        for j in jobs[:10])
+    jobs_card = (f"<div class='card'><h2>Recent jobs</h2><table><tr><th>Job</th><th>Importer"
+                 f"</th><th>Kind</th><th>Status</th><th>Started</th></tr>{job_rows}</table>"
+                 "<div class='muted' style='margin-top:6px'>Kept in memory; cleared on "
+                 "restart. The exported files stay.</div></div>") if jobs else ""
+
+    exports = svc_bounty_exports()
+    topts = _bounty_target_opts()
+    by_imp: dict = {}
+    for e in exports:
+        by_imp.setdefault(e["importer"], []).append(e)
+    ex_html = ""
+    for imp_name, items in sorted(by_imp.items()):
+        ex_rows = "".join(
+            f"<tr><td><b>{_html_escape(e['name'])}</b><br><code class='muted'>"
+            f"{_html_escape(e['stem'])}</code><br>{_bounty_counts(e)} · <span class='muted'>"
+            f"{_dt.datetime.fromtimestamp(e['mtime']).strftime('%Y-%m-%d %H:%M')}</span></td>"
+            f"<td>{_bounty_export_actions(imp_name, e['stem'], topts)}</td></tr>"
+            for e in items)
+        ex_html += (f"<h3 style='margin-top:10px'>{_html_escape(imp_name)} "
+                    f"<span class='muted'>· {len(items)}</span></h3>"
+                    f"<table><tr><th>Program</th><th></th></tr>{ex_rows}</table>")
+    ex_html = ex_html or "<div class='muted'>No exports yet — open an importer above.</div>"
+
+    body = f"""
+    {warn}
+    <div class="card"><h2>Bounty importers <span class="hint" title="{TIP['bounty']}">?</span></h2>
+      <table><tr><th>Importer</th><th>Source</th><th>Credentials</th><th></th></tr>{rows}</table>
+      <div class="muted" style="margin-top:10px">Importers are modules. Add your own by
+        dropping a <code>.py</code> file (start from <code>_example.py</code>) into one of:
+        <ul style="margin:4px 0">{dirs}</ul>
+        (more folders via <code>$ARTEXNX_BOUNTY_IMPORTERS</code>). It appears here on the
+        next page load, with a settings form built from its <code>add_arguments()</code>.
+        Files starting with <code>_</code> are ignored. Guide:
+        <code>docs/BOUNTY-IMPORT.md</code>. Only load importer code you trust — it runs
+        inside the WebUI process.</div>
+    </div>
+    {jobs_card}
+    <div class="card"><h2>Exports</h2>
+      <div class="muted" style="margin-bottom:6px">Files in <code>{_html_escape(BOUNTY_EXPORT_ROOT)}</code>
+        (also where <code>scripts/import-bounty.py</code> writes when run from the repo root).
+        <b>Review the scope</b> before creating a target: it lists everything that was not
+        imported and why. These files hold real engagement data — keep them out of git.</div>
+      {ex_html}
+    </div>"""
+    return page(body)
+
+
+def _bounty_field_html(f: dict) -> str:
+    dest = _html_escape(f["dest"])
+    label = (f"<label>{_html_escape(f['option'])}"
+             + (" <span class='muted'>(required)</span>" if f["required"] else "")
+             + (f" <span class='hint' title='{_html_escape(f['help'])}'>?</span>"
+                if f["help"] else "") + "</label>")
+    help_line = (f"<div class='muted' style='font-size:12px'>{_html_escape(f['help'])}</div>"
+                 if f["help"] else "")
+    kind = f["kind"]
+    if kind == "files":
+        return (f"<div>{label}<input type='file' name='upload__{dest}' multiple>"
+                f"<div class='muted' style='font-size:12px'>Used for <b>Fetch programs</b> "
+                f"only; uploads are not saved.</div></div>")
+    if kind == "bool":
+        cur = f["saved"] if f.get("saved") is not None else bool(f["default"])
+        return (f"<div><label style='display:flex;gap:6px;align-items:center'>"
+                f"<input type='hidden' name='opt__{dest}' value=''>"
+                f"<input type='checkbox' name='opt__{dest}' value='1' style='width:auto'"
+                f"{' checked' if cur else ''}> {_html_escape(f['option'])}</label>{help_line}</div>")
+    if f["secret"]:
+        if f.get("saved_set"):
+            state = "saved"
+        elif f.get("default_set"):
+            state = "set in the environment"
+        else:
+            state = "not set"
+        clear = (f" <label style='display:inline;font-size:12px'><input type='checkbox' "
+                 f"name='clear' value='{dest}' style='width:auto'> clear saved</label>"
+                 if f.get("saved_set") else "")
+        return (f"<div>{label}<input type='password' name='opt__{dest}' value='' "
+                f"autocomplete='off' placeholder='{state} — leave blank to keep'>"
+                f"<div class='muted' style='font-size:12px'>Stored value is never shown. "
+                f"{clear}</div></div>")
+    cur = f["saved"] if f.get("saved") not in (None, "", []) else f["default"]
+    if kind == "choice":
+        opts = "".join(f"<option{' selected' if str(cur) == c else ''}>{_html_escape(c)}</option>"
+                       for c in f["choices"])
+        return f"<div>{label}<select name='opt__{dest}'>{opts}</select>{help_line}</div>"
+    if kind == "multi":
+        cur = set(cur or [])
+        boxes = "".join(
+            f"<label style='display:inline-flex;gap:4px;margin-right:10px'><input "
+            f"type='checkbox' name='opt__{dest}' value='{_html_escape(c)}' style='width:auto'"
+            f"{' checked' if c in cur else ''}>{_html_escape(c)}</label>" for c in f["choices"])
+        return (f"<div>{label}<input type='hidden' name='opt__{dest}' value=''>{boxes}"
+                f"<div class='muted' style='font-size:12px'>None ticked = the importer's "
+                f"default (usually all).</div></div>")
+    if kind == "list":
+        val = "\n".join(cur or [])
+        return (f"<div>{label}<textarea name='opt__{dest}' rows='3' placeholder='one per "
+                f"line'>{_html_escape(val)}</textarea>{help_line}</div>")
+    return (f"<div>{label}<input name='opt__{dest}' value='{_html_escape(str(cur or ''))}'>"
+            f"{help_line}</div>")
+
+
+def _bounty_form_values(form) -> tuple[dict, dict, list, list, list]:
+    """(options, common, handles, clear, uploads) from the importer form."""
+    options: dict = {}
+    for key in form:
+        if key.startswith("opt__"):
+            vals = [v for v in form.getlist(key) if v != ""]
+            dest = key[5:]
+            options[dest] = vals if len(vals) > 1 else (vals[0] if vals else "")
+    common = {k: form.get(f"common__{k}") == "1" for k in _bis.COMMON_SAVED}
+    handles = [h.strip() for h in (form.get("handles") or "").replace(",", "\n").splitlines()
+               if h.strip()]
+    uploads = [(f.filename, f.read()) for key in request.files
+               if key.startswith("upload__") for f in request.files.getlist(key) if f.filename]
+    return options, common, handles, form.getlist("clear"), uploads
+
+
+@app.route("/bounty/importer/<name>")
+def bounty_importer(name):
+    try:
+        i = svc_bounty_importer(name)
+    except ServiceError as e:
+        flash(str(e)); return redirect(url_for("bounty_page"))
+    # a multi field submitted with only some boxes ticked must not keep stale state:
+    # normalise saved multi values to lists
+    for f in i["fields"]:
+        if f["kind"] == "multi" and isinstance(f.get("saved"), str):
+            f["saved"] = [f["saved"]] if f["saved"] else []
+    fields = "".join(_bounty_field_html(f) for f in i["fields"]) or \
+        "<div class='muted'>This importer has no options of its own.</div>"
+
+    def cb(key, tip):
+        return (f"<label style='display:flex;gap:6px;align-items:center'>"
+                f"<input type='checkbox' name='common__{key}' value='1' style='width:auto'"
+                f"{' checked' if i['common'].get(key) else ''}> {key.replace('_', ' ')} "
+                f"<span class='hint' title='{TIP[tip]}'>?</span></label>")
+    badges = ("<span class='pill'>official API</span>" if i["official"]
+              else "<span class='pill sev-medium'>unofficial — may break</span>")
+    badges += f" <span class='pill'>{i['source']}</span>"
+    if i["path"]:
+        badges += f" <code class='muted'>{_html_escape(i['path'])}</code>"
+    doc = (f"<details style='margin-top:8px'><summary class='muted'>About this importer"
+           f"</summary><pre style='white-space:pre-wrap;font:12px/1.5 ui-monospace,Menlo,"
+           f"Consolas,monospace'>{_html_escape(i['doc'])}</pre></details>") if i["doc"] else ""
+    dis = "" if i["enabled"] else " disabled title='Enable the importer and save first'"
+    body = f"""
+    {_bounty_subnav(i['title'])}
+    <div class="card"><h2>{_html_escape(i['title'])} <span class="muted">({_html_escape(i['name'])})</span></h2>
+      <div>{badges}</div>
+      <div class="muted" style="margin-top:6px">{_html_escape(i['description'])}</div>
+      {doc}
+    </div>
+    <form method="post" enctype="multipart/form-data" action="{url_for('bounty_list', name=i['name'])}">
+    <div class="card"><h2>Settings</h2>
+      <label style='display:flex;gap:6px;align-items:center'>
+        <input type='hidden' name='enabled' value='0'>
+        <input type='checkbox' name='enabled' value='1' style='width:auto'
+          {' checked' if i['enabled'] else ''}> enabled</label>
+      <div class="row">{fields}</div>
+      <h3 style="margin-top:12px">Mapping defaults</h3>
+      <div class="row"><div>{cb('only_open', 'bounty_open')}</div>
+        <div>{cb('guess_untyped', 'bounty_guess')}</div>
+        <div>{cb('bare_hosts', 'bounty_bare')}</div></div>
+      <div style="margin-top:10px"><button class="btn ghost"
+        formaction="{url_for('bounty_config_save', name=i['name'])}">Save settings</button>
+        <span class="muted" style="margin-left:8px">Saved to a mode-600 file next to the
+          database. Secrets are never shown again.</span></div>
+    </div>
+    <div class="card"><h2>Fetch programs</h2>
+      <div class="muted">Uses the values in the form above (blank secrets fall back to the
+        saved value, then the environment). Nothing is imported yet — you pick programs on
+        the next page.</div>
+      <label>Only these programs (handles or names, one per line; optional)</label>
+      <textarea name="handles" rows="2" placeholder="acme"></textarea>
+      <div style="margin-top:10px"><button{dis}>Fetch programs</button></div>
+    </div>
+    </form>"""
+    return page(body)
+
+
+@app.route("/bounty/importer/<name>/config", methods=["POST"])
+def bounty_config_save(name):
+    options, common, _h, clear, _u = _bounty_form_values(request.form)
+    enabled = "1" in request.form.getlist("enabled")
+    try:
+        svc_bounty_save_config(name, enabled=enabled, options=options, common=common,
+                               clear=clear)
+        flash("Importer settings saved.")
+    except ServiceError as e:
+        flash(str(e))
+        if e.status == 404:
+            return redirect(url_for("bounty_page"))
+    return redirect(url_for("bounty_importer", name=name))
+
+
+@app.route("/bounty/importer/<name>/programs", methods=["POST"])
+def bounty_list(name):
+    options, common, handles, _c, uploads = _bounty_form_values(request.form)
+    try:
+        job = svc_bounty_start_list(name, options=options, common=common,
+                                    handles=handles, uploads=uploads)
+    except ServiceError as e:
+        flash(str(e))
+        return redirect(url_for("bounty_importer", name=name) if e.status != 404
+                        else url_for("bounty_page"))
+    return redirect(url_for("bounty_job", jid=job["id"]))
+
+
+@app.route("/bounty/job/<jid>/export", methods=["POST"])
+def bounty_export(jid):
+    try:
+        job = svc_bounty_start_export(jid, request.form.getlist("handle"))
+    except ServiceError as e:
+        flash(str(e))
+        return redirect(url_for("bounty_job", jid=jid) if e.status != 404
+                        else url_for("bounty_page"))
+    return redirect(url_for("bounty_job", jid=job["id"]))
+
+
+@app.route("/bounty/job/<jid>")
+def bounty_job(jid):
+    try:
+        j = svc_bounty_job(jid)
+    except ServiceError as e:
+        flash(str(e)); return redirect(url_for("bounty_page"))
+    kind = "Fetch programs" if j["kind"] == "list" else "Export"
+    log = "\n".join(j["log"][-500:])
+    warns = "".join(f"<li>{_html_escape(w)}</li>" for w in j["warnings"])
+    notes = "".join(f"<li>{_html_escape(n)}</li>" for n in j["notes"])
+    head = f"""
+    {_bounty_subnav(f"{j['importer']} · {kind.lower()}")}
+    <div class="card"><h2>{kind}: {_html_escape(j['importer'])} {status_badge(_BJ_STATE[j['status']])}</h2>
+      <div class="muted">Job <code>{j['id']}</code>{' · from list <a href="' + url_for('bounty_job', jid=j['parent']) + '"><code>' + j['parent'] + '</code></a>' if j['parent'] else ''}
+        · <a href="{url_for('bounty_importer', name=j['importer'])}">importer settings</a></div>
+      {f"<div class='flash' style='margin-top:8px'>✕ {_html_escape(j['error'])}</div>" if j['error'] else ''}
+      {f"<ul class='muted'>{notes}</ul>" if notes else ''}
+      {f"<h3>Warnings</h3><ul class='muted'>{warns}</ul>" if warns else ''}
+      {f"<pre style='max-height:240px;overflow:auto;white-space:pre-wrap;background:var(--input-bg);border:1px solid var(--line);border-radius:6px;padding:8px;font:12px/1.5 ui-monospace,Menlo,Consolas,monospace'>{_html_escape(log)}</pre>" if log else ''}
+    </div>"""
+    body = head
+    if j["status"] == "running":
+        body += f"""
+    <div class="card"><div class="muted">Working… this page refreshes when the job
+      finishes (platform APIs are rate-limited, so large exports take a while).</div></div>
+    <script>(function(){{
+      function chk(){{ fetch('{url_for('api_bounty_job', jid=j['id'])}',{{headers:{{'Accept':'application/json'}}}})
+        .then(function(r){{return r.json();}}).then(function(d){{
+          if(d.status && d.status!=='running') location.reload(); }}).catch(function(){{}}); }}
+      setInterval(chk, 2000);
+    }})();</script>"""
+    elif j["kind"] == "list" and j["status"] == "done":
+        rows = "".join(
+            f"<tr class='bprog'><td><input type='checkbox' name='handle' value='"
+            f"{_html_escape(p['handle'])}' style='width:auto'></td>"
+            f"<td><b>{_html_escape(p['name'])}</b><br><code class='muted'>"
+            f"{_html_escape(p['handle'])}</code></td>"
+            f"<td>{_html_escape(p['state'])}</td>"
+            f"<td>{_bounty_link(p['url'])}</td></tr>"
+            for p in j["programs"])
+        body += f"""
+    <form method="post" action="{url_for('bounty_export', jid=j['id'])}">
+    <div class="card"><h2>Programs <span class="muted">· {len(j['programs'])}</span></h2>
+      <div class="inline" style="margin-bottom:8px">
+        <div style="flex:1"><input id="bfilter" placeholder="filter by name / handle / state"></div>
+        <button type="button" class="btn ghost sm" id="bsel">select visible</button>
+        <button type="button" class="btn ghost sm" id="bnone">clear</button>
+      </div>
+      <div style="max-height:520px;overflow:auto"><table id="btable"><tr><th></th><th>Program</th>
+        <th>State</th><th></th></tr>{rows or "<tr><td colspan=4 class='muted'>No programs.</td></tr>"}</table></div>
+      <div style="margin-top:10px"><button>Export selected</button>
+        <span class="muted" style="margin-left:8px">Fetches each scope and writes
+        <code>.target.json</code> + <code>.scope.txt</code>; you review before importing.</span></div>
+    </div></form>
+    <script>(function(){{
+      var f=document.getElementById('bfilter'), rows=document.querySelectorAll('tr.bprog');
+      f.addEventListener('input',function(){{ var q=f.value.toLowerCase();
+        rows.forEach(function(r){{ r.style.display = r.textContent.toLowerCase().indexOf(q)>=0?'':'none'; }}); }});
+      document.getElementById('bsel').addEventListener('click',function(){{
+        rows.forEach(function(r){{ if(r.style.display!=='none') r.querySelector('input').checked=true; }}); }});
+      document.getElementById('bnone').addEventListener('click',function(){{
+        rows.forEach(function(r){{ r.querySelector('input').checked=false; }}); }});
+    }})();</script>"""
+    elif j["kind"] == "export" and j["result"]:
+        res = j["result"]
+        topts = _bounty_target_opts()
+        rows = "".join(
+            f"<tr><td><b>{_html_escape(r['name'])}</b><br><code class='muted'>"
+            f"{_html_escape(r['handle'])}</code><br>"
+            + (f"<span class='sev-high'>error: {_html_escape(r['error'])}</span>" if r["error"]
+               else _bounty_counts(r)
+               + (" <span class='sev-medium'>· no include rules</span>" if not r["include"] else ""))
+            + "</td><td>"
+            + ("" if r["error"] else _bounty_export_actions(j["importer"], r["stem"], topts))
+            + "</td></tr>" for r in res["results"])
+        body += f"""
+    <div class="card"><h2>Exported <span class="muted">· {res['programs'] - res['failed']}/{res['programs']}
+      program(s) · {res['total_include']} include / {res['total_exclude']} exclude</span></h2>
+      <table><tr><th>Program</th><th></th></tr>{rows}</table>
+      <div class="muted" style="margin-top:6px">Saved in <code>{_html_escape(res['out_dir'])}</code>
+        · <a target="_blank" href="{url_for('bounty_export_file', importer=j['importer'], filename='INDEX.md')}">INDEX.md</a>.
+        <b>Review scope</b> first — the platform's wording is authoritative, not the importer.</div>
+    </div>"""
+    return page(body)
+
+
+@app.route("/api/bounty/job/<jid>")
+def api_bounty_job(jid):
+    try:
+        return jsonify(svc_bounty_job(jid))
+    except ServiceError as e:
+        return jsonify({"error": str(e)}), e.status
+
+
+@app.route("/bounty/export/<importer>/<filename>")
+def bounty_export_file(importer, filename):
+    try:
+        data, mime = svc_bounty_export_file(importer, filename)
+    except ServiceError as e:
+        flash(str(e)); return redirect(url_for("bounty_page"))
+    disp = "attachment" if request.args.get("dl") else "inline"
+    # never let a program name in the file render as HTML: serve as text
+    return Response(data, mimetype=("application/json" if mime == "application/json"
+                                    else "text/plain"),
+                    headers={"Content-Disposition": f"{disp}; filename={filename}",
+                             "X-Content-Type-Options": "nosniff"})
+
+
+@app.route("/bounty/export/<importer>/<stem>/target", methods=["POST"])
+def bounty_create_target(importer, stem):
+    try:
+        cid = svc_bounty_create_target(importer, stem)
+    except ServiceError as e:
+        flash(str(e)); return redirect(url_for("bounty_page"))
+    flash("Target created from the bounty export — check its scope before running tasks.")
+    return redirect(url_for("target", cid=cid))
+
+
+@app.route("/bounty/export/<importer>/<stem>/scope", methods=["POST"])
+def bounty_add_scope(importer, stem):
+    cid = request.form.get("target_id", "")
+    try:
+        flash(svc_bounty_add_scope(importer, stem, cid)["message"])
+    except ServiceError as e:
+        flash(str(e)); return redirect(url_for("bounty_page"))
+    return redirect(url_for("target", cid=cid))
+
+
+@app.route("/bounty/export/<importer>/<stem>/delete", methods=["POST"])
+def bounty_export_delete(importer, stem):
+    try:
+        n = svc_bounty_delete_export(importer, stem)
+        flash(f"Deleted {n} export file(s).")
+    except ServiceError as e:
+        flash(str(e))
+    return redirect(url_for("bounty_page"))
+
+
 def _automation_fields(eff: dict, all_packs: list[str], show_packs: bool = True) -> str:
     """Inner form fields for an automation block (reused by the global defaults
     form and the per-target override form)."""

@@ -826,6 +826,164 @@ def delete_report_template(name):
 
 
 # --------------------------------------------------------------------------- #
+#  Bounty import
+# --------------------------------------------------------------------------- #
+BOUNTY_RUN_SCHEMA = obj({
+    "options": {"type": "object", "description": "Importer-specific values by `dest` "
+                "(see GET /bounty/importers/{name} `fields`). Merged over the saved "
+                "settings; a blank secret keeps the saved value."},
+    "common": obj({"only_open": BOOL, "guess_untyped": BOOL, "bare_hosts": BOOL}),
+    "handles": {"type": "array", "items": STR, "description": "Only these programs"},
+})
+BOUNTY_MULTIPART = obj({
+    "payload": {"type": "string", "description": "The JSON body as a string"},
+    "files": {"type": "array", "items": FILE,
+              "description": "Scope files, for importers with an upload field (e.g. `file`)"},
+})
+
+
+def _bounty_body() -> tuple[dict, list]:
+    """JSON body, or multipart with a `payload` JSON string + `files` uploads."""
+    if request.mimetype == "multipart/form-data":
+        try:
+            data = json.loads(request.form.get("payload") or "{}")
+        except ValueError:
+            raise ApiError("'payload' must be a JSON object string.")
+        if not isinstance(data, dict):
+            raise ApiError("'payload' must be a JSON object string.")
+        ups = [(f.filename, f.read()) for f in request.files.getlist("files") if f.filename]
+        return data, ups
+    return body(), []
+
+
+def _dict(data: dict, key: str) -> dict | None:
+    v = data.get(key)
+    if v is not None and not isinstance(v, dict):
+        raise ApiError(f"'{key}' must be an object.")
+    return v
+
+
+def _list(data: dict, key: str) -> list:
+    v = data.get(key) or []
+    if not isinstance(v, list):
+        raise ApiError(f"'{key}' must be an array of strings.")
+    return [str(x) for x in v]
+
+
+@op("GET", "/bounty/importers", "List bounty importers (built-in + custom)", "Bounty import",
+    ui=["bounty_page"])
+def list_bounty_importers():
+    """Each importer with its derived settings `fields` (secrets are never
+    returned, only whether they are set), plus custom-importer load warnings."""
+    return ok(M.svc_bounty_importers())
+
+
+@op("GET", "/bounty/importers/{name}", "Get an importer and its settings", "Bounty import",
+    ui=["bounty_importer"])
+def get_bounty_importer(name):
+    return ok(M.svc_bounty_importer(name))
+
+
+@op("PUT", "/bounty/importers/{name}/config", "Save an importer's settings", "Bounty import",
+    ui=["bounty_config_save"], json_body=obj({
+        "enabled": BOOL,
+        "options": {"type": "object", "description": "Values by field `dest`; a blank "
+                    "secret keeps the saved value"},
+        "common": obj({"only_open": BOOL, "guess_untyped": BOOL, "bare_hosts": BOOL}),
+        "clear": {"type": "array", "items": STR,
+                  "description": "Option dests to remove (e.g. a saved token)"}}))
+def save_bounty_config(name):
+    data = body()
+    enabled = data.get("enabled")
+    return ok(M.svc_bounty_save_config(
+        name, enabled=None if enabled is None else bool(enabled),
+        options=_dict(data, "options"), common=_dict(data, "common"),
+        clear=_list(data, "clear")))
+
+
+@op("POST", "/bounty/importers/{name}/programs", "Start a 'fetch programs' job",
+    "Bounty import", ui=["bounty_list"], status=202, json_body=BOUNTY_RUN_SCHEMA)
+def start_bounty_list(name):
+    """Returns the job (202). Poll GET /bounty/jobs/{jid}; when `status` is
+    `done`, `programs` holds the list. For an upload importer send
+    multipart/form-data with `payload` (this JSON as a string) and `files`."""
+    data, ups = _bounty_body()
+    return ok(M.svc_bounty_start_list(
+        name, options=_dict(data, "options"), common=_dict(data, "common"),
+        handles=_list(data, "handles"), uploads=ups), 202)
+
+
+@op("POST", "/bounty/importers/{name}/export", "Fetch + export programs in one job",
+    "Bounty import", ui=["bounty_list", "bounty_export"], status=202, json_body=obj({
+        **BOUNTY_RUN_SCHEMA["properties"],
+        "all": {"type": "boolean", "description": "Export every matching program "
+                "(required when `handles` is empty)"}}))
+def start_bounty_export_direct(name):
+    """Writes `.target.json` + `.scope.txt` per program into the export folder.
+    Multipart (`payload` + `files`) works as for /programs."""
+    data, ups = _bounty_body()
+    return ok(M.svc_bounty_start_export_direct(
+        name, handles=_list(data, "handles"), export_all=bool(data.get("all")),
+        options=_dict(data, "options"), common=_dict(data, "common"), uploads=ups), 202)
+
+
+@op("POST", "/bounty/jobs/{jid}/export", "Export chosen programs of a finished list job",
+    "Bounty import", ui=["bounty_export"], status=202,
+    json_body=obj({"handles": {"type": "array", "items": STR}}, ["handles"]))
+def start_bounty_export(jid):
+    return ok(M.svc_bounty_start_export(jid, _list(body(), "handles")), 202)
+
+
+@op("GET", "/bounty/jobs", "List bounty jobs (in memory)", "Bounty import",
+    ui=["bounty_page"])
+def list_bounty_jobs():
+    return ok(M.svc_bounty_jobs())
+
+
+@op("GET", "/bounty/jobs/{jid}", "Get a bounty job", "Bounty import",
+    ui=["bounty_job", "api_bounty_job"])
+def get_bounty_job(jid):
+    """`status`: running | done | error. List jobs carry `programs`; export jobs
+    carry `result.results[]` with each program's `stem`."""
+    return ok(M.svc_bounty_job(jid))
+
+
+@op("GET", "/bounty/exports", "List export files", "Bounty import", ui=["bounty_page"])
+def list_bounty_exports():
+    """Every `<importer>/<stem>.target.json` in the export folder (also CLI output)."""
+    return ok(M.svc_bounty_exports())
+
+
+@op("GET", "/bounty/exports/{importer}/{filename}", "Download an export file",
+    "Bounty import", ui=["bounty_export_file"],
+    responses=binary("text/plain", "`.scope.txt`, `.target.json` or `INDEX.md`"))
+def get_bounty_export_file(importer, filename):
+    data, mime = M.svc_bounty_export_file(importer, filename)
+    return file_response(data, mime, filename)
+
+
+@op("POST", "/bounty/exports/{importer}/{stem}/target", "Create a target from an export",
+    "Bounty import", ui=["bounty_create_target"], status=201)
+def bounty_create_target(importer, stem):
+    """A NEW target named after the program, with the export's scope rules."""
+    cid = M.svc_bounty_create_target(importer, stem)
+    return ok(ser_company(_db().get_company(cid)), 201)
+
+
+@op("POST", "/bounty/exports/{importer}/{stem}/scope", "Add an export's scope to a target",
+    "Bounty import", ui=["bounty_add_scope"],
+    json_body=obj({"target_id": STR}, ["target_id"]))
+def bounty_add_scope(importer, stem):
+    return ok(M.svc_bounty_add_scope(importer, stem, need(body(), "target_id")))
+
+
+@op("DELETE", "/bounty/exports/{importer}/{stem}", "Delete an export's files",
+    "Bounty import", ui=["bounty_export_delete"])
+def delete_bounty_export(importer, stem):
+    return ok({"deleted": M.svc_bounty_delete_export(importer, stem)})
+
+
+# --------------------------------------------------------------------------- #
 #  Playbooks
 # --------------------------------------------------------------------------- #
 @op("GET", "/playbooks/kpis", "Token-reduction KPIs", "Playbooks", ui=["playbooks_page"])
@@ -1094,7 +1252,7 @@ def openapi_spec() -> dict:
         "security": [{"basicAuth": []}],
         "tags": [{"name": n} for n in (
             "Meta", "Targets", "Scope", "Assets", "Contacts", "Tasks", "Findings",
-            "Reports", "Report templates", "Playbooks", "Settings", "Logs")],
+            "Reports", "Report templates", "Bounty import", "Playbooks", "Settings", "Logs")],
         "paths": _PATHS,
         "components": {
             "securitySchemes": {"basicAuth": {"type": "http", "scheme": "basic"}},
