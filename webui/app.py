@@ -103,6 +103,10 @@ def _check_auth():
           and webauth.verify(AUTH_FILE, auth.username or "", auth.password or "",
                              env_user=WEB_USER, env_password=WEB_PASSWORD))
     if not ok:
+        if request.path.startswith("/api/"):
+            return Response(json.dumps({"error": "Authentication required."}), 401,
+                            {"WWW-Authenticate": 'Basic realm="ARTEX-NX"',
+                             "Content-Type": "application/json"})
         return Response(
             "Authentication required.", 401,
             {"WWW-Authenticate": 'Basic realm="ARTEX-NX"'})
@@ -194,19 +198,342 @@ def _ensure_worker():
         threading.Thread(target=_run_worker_loop, daemon=True).start()
 
 
-def _start_or_queue_new(tid: str) -> None:
+def _start_or_queue_new(tid: str) -> tuple[bool, int]:
     """Auto-start a freshly created task: if nothing is running it begins
     immediately, otherwise it's queued (runs are serialized through one worker).
-    Flashes a message saying which happened."""
+    Returns (started_immediately, queue_position)."""
     _ensure_worker(); _ensure_watchdog()
     other_running = any(k != tid and v == "running" for k, v in RUN_STATE.items())
     enqueue_task(tid)
     pos = _queue_position(tid)
-    if not other_running and pos <= 1:
+    return (not other_running and pos <= 1), pos
+
+
+def _flash_new_task(started: bool, pos: int) -> None:
+    if started:
         flash("Task created and started.")
     else:
         flash(f"Task created and queued (position {pos}); it starts when the "
               f"current run finishes.")
+
+
+# ---- Shared actions ----------------------------------------------------------
+# Every state-changing WebUI action is implemented ONCE here as a plain function
+# (no flash/redirect). The HTML form routes and the JSON API (webui/api.py) both
+# call these, which is what keeps the two at feature parity. Failures raise
+# ServiceError(message, http_status).
+class ServiceError(Exception):
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.status = status
+
+
+def _need_company(db, cid: str) -> dict:
+    comp = db.get_company(cid)
+    if not comp:
+        raise ServiceError("No such target.", 404)
+    return comp
+
+
+def _need_task(db, tid: str) -> dict:
+    t = db.get_task(tid)
+    if not t:
+        raise ServiceError("No such task.", 404)
+    return t
+
+
+def svc_create_target(name: str) -> str:
+    import storage
+    name = (name or "").strip()
+    if not name:
+        raise ServiceError("Target name is required.")
+    cid = g().create_company(name)
+    storage.ensure(CFG, cid)
+    return cid
+
+
+def svc_rename_target(cid: str, name: str) -> None:
+    db = g()
+    _need_company(db, cid)
+    name = (name or "").strip()
+    if not name:
+        raise ServiceError("Target name is required.")
+    with db.tx() as c:
+        c.execute("UPDATE companies SET name=? WHERE id=?", (name, cid))
+
+
+def svc_export_target(cid: str) -> tuple[str, bytes]:
+    """Build the export bundle; returns (download_filename, gzip_bytes)."""
+    import storage
+    db = g()
+    _need_company(db, cid)
+    try:
+        data = db.export_target(cid)
+        path = storage.export_bundle(CFG, data, cid)
+        with open(path, "rb") as f:
+            blob = f.read()
+    except Exception as e:  # noqa: BLE001
+        LOG.error("target export failed — %s", logkit.kv(
+            target=cid[:8], error=str(e), hint="check disk space/permissions under targets/"),
+            exc_info=True)
+        raise ServiceError(f"Export failed: {e}", 500)
+    name = f"{data['company'].get('name','target')}-{os.path.basename(path)}"
+    name = "".join(c if c.isalnum() or c in "-._" else "_" for c in name)
+    LOG.info("target exported — %s", logkit.kv(target=cid[:8], bytes=len(blob)))
+    return name, blob
+
+
+def svc_import_target(raw: bytes) -> str:
+    """Import an export bundle as a NEW target; returns the new target id."""
+    import storage
+    import shutil as _sh
+    if not raw:
+        raise ServiceError("No file selected.")
+    try:
+        data, extracted, task_folders = storage.read_bundle(raw)
+        uploads_src = data.pop("_uploads_dir", "")
+        db = g()
+        new_cid, idmap = db.import_target(data)
+        # copy per-task scans/evidence/reports into the new target's task folders
+        old_to_new_task = {old: idmap.get(old) for old in task_folders}
+        storage.install_task_files(CFG, new_cid, old_to_new_task, task_folders)
+        logo = storage.install_uploads(CFG, new_cid, uploads_src)
+        if logo:
+            mime = branding.MIME.get(os.path.splitext(logo)[1].lower(), "")
+            db.set_company_details(new_cid, logo_path=logo, logo_mime=mime)
+        _sh.rmtree(extracted, ignore_errors=True)
+        return new_cid
+    except Exception as e:  # noqa: BLE001
+        LOG.error("target import failed — %s", logkit.kv(
+            error=str(e), hint="is the file an ARTEX-NX export (.tar.gz or data.json)?"),
+            exc_info=True)
+        raise ServiceError(f"Import failed: {e}")
+
+
+def svc_delete_target(cid: str) -> dict:
+    import storage
+    db = g()
+    comp = _need_company(db, cid)
+    db.delete_company(cid)
+    storage.remove(CFG, cid)
+    LOG.warning("target deleted — %s", logkit.kv(target=cid[:8], name=comp["name"]))
+    return comp
+
+
+def svc_set_target_logo(cid: str, filename: str, data: bytes) -> None:
+    import storage
+    db = g()
+    _need_company(db, cid)
+    if not filename:
+        raise ServiceError("No file selected.")
+    try:
+        path, mime = branding.save_image_to(storage.target_uploads(CFG, cid),
+                                             "logo", filename, data)
+    except ValueError as e:
+        raise ServiceError(f"Logo rejected: {e}")
+    db.set_company_details(cid, logo_path=path, logo_mime=mime)
+
+
+def svc_set_org_logo(filename: str, data: bytes) -> None:
+    if not filename:
+        raise ServiceError("No file selected.")
+    try:
+        path, mime = branding.save_image(CFG, "org_logo", filename, data)
+    except ValueError as e:
+        raise ServiceError(f"Logo rejected: {e}")
+    uisettings.save_settings(CFG, {"org_logo_path": path, "org_logo_mime": mime})
+
+
+def svc_import_scope(cid: str, text: str, default_kind: str) -> dict:
+    """Bulk-add scope rules from list text. Returns counts + a summary message."""
+    db = g()
+    _need_company(db, cid)
+    default_kind = "exclude" if default_kind == "exclude" else "include"
+    entries = _parse_scope_list(text, default_kind)
+    if not entries:
+        raise ServiceError("No scope entries found in the file.")
+    existing = {(r["kind"], r["value"]) for r in db.list_scope(cid)}
+    added = skipped = 0
+    for kind, value in entries[:5000]:        # sane upper bound
+        if (kind, value) in existing:
+            skipped += 1
+            continue
+        db.add_scope(cid, kind, value)
+        existing.add((kind, value))
+        added += 1
+    msg = f"Imported {added} scope rule{'s' if added != 1 else ''}"
+    if skipped:
+        msg += f" ({skipped} duplicate{'s' if skipped != 1 else ''} skipped)"
+    if len(entries) > 5000:
+        msg += f"; stopped at 5000 of {len(entries)} entries"
+    return {"added": added, "skipped": skipped, "total": len(entries),
+            "truncated": len(entries) > 5000, "message": msg + "."}
+
+
+def svc_create_task(cid: str, title: str, goal: str, budget_turns) -> dict:
+    """Create a task and auto-start (or queue) it, exactly like the WebUI."""
+    db = g()
+    _need_company(db, cid)
+    try:
+        bt = int(budget_turns if budget_turns not in (None, "") else 40)
+    except (TypeError, ValueError):
+        bt = 40
+    tid = db.create_task(cid, (title or "task").strip() or "task",
+                         (goal or "explore").strip() or "explore", budget_turns=bt)
+    started, pos = _start_or_queue_new(tid)
+    return {"id": tid, "started": started, "queue_position": pos}
+
+
+def svc_run_task(tid: str) -> dict:
+    """Start (enqueue) a task. Returns {state, queue_position, changed}."""
+    _need_task(g(), tid)
+    _ensure_worker(); _ensure_watchdog()
+    state = RUN_STATE.get(tid)
+    if state in ("running", "queued"):
+        return {"state": state, "queue_position": _queue_position(tid), "changed": False}
+    enqueue_task(tid)
+    return {"state": RUN_STATE.get(tid, "queued"),
+            "queue_position": _queue_position(tid), "changed": True}
+
+
+def svc_restart_task(tid: str, add_turns) -> dict:
+    """Continue a task where it left off (re-queue in-flight intents, top up
+    the budget if asked or if exhausted). Raises 409 if already running/queued."""
+    _ensure_worker(); _ensure_watchdog()
+    db = g()
+    _need_task(db, tid)
+    if RUN_STATE.get(tid) in ("running", "queued"):
+        raise ServiceError("Already running/queued.", 409)
+    reset = db.reset_claimed_intents(tid)         # resume interrupted intents
+    try:
+        add = int(add_turns or 0)
+    except (TypeError, ValueError):
+        add = 0
+    if add > 0:
+        db.extend_budget(tid, add_turns=add)
+    else:
+        turns_left, _ = db.budget_left(tid)
+        if turns_left <= 0:
+            db.extend_budget(tid, add_turns=20)
+            add = 20
+    _stall_warned.discard(tid)
+    enqueue_task(tid)
+    LOG.info("task restarted to continue — %s", logkit.kv(
+        task=tid[:8], reset_intents=reset, added_turns=add))
+    return {"reset_intents": reset, "added_turns": add,
+            "state": RUN_STATE.get(tid, "queued"), "queue_position": _queue_position(tid)}
+
+
+REPORT_FORMATS = ("html", "pdf", "md")
+
+
+def svc_render_report(tid: str, template: str, fmt: str) -> tuple[bytes, str, str, str]:
+    """Render + save a report. Returns (data, mimetype, disposition, filename)."""
+    import storage
+    db = g()
+    t = _need_task(db, tid)
+    cid = t["company_id"]
+    template = template or "technical"
+    if template not in reports.list_templates():
+        raise ServiceError(f"Unknown template '{template}'.", 404)
+    if fmt not in REPORT_FORMATS:
+        raise ServiceError("fmt must be one of: html, pdf, md.")
+    if fmt == "pdf":
+        try:
+            pdf = reports.render_pdf(db, tid, template, cfg=CFG)
+        except Exception as e:  # noqa: BLE001
+            LOG.error("PDF report failed — %s", logkit.kv(
+                task=tid[:8], error=str(e), hint="is a PDF backend (weasyprint/wkhtmltopdf) installed?"))
+            raise ServiceError(f"PDF error: {e}", 500)
+        storage.save_report(CFG, cid, tid, f"{template}-{storage.stamp()}.pdf", pdf)
+        return pdf, "application/pdf", "attachment", f"{template}-report.pdf"
+    try:
+        md = reports.render_report(db, tid, template, cfg=CFG)
+    except Exception as e:  # noqa: BLE001
+        raise ServiceError(f"Report error: {e}", 500)
+    if fmt == "md":
+        storage.save_report(CFG, cid, tid, f"{template}-{storage.stamp()}.md", md.encode())
+        return md.encode(), "text/markdown", "attachment", f"{template}-report.md"
+    html = reports.markdown_to_html(md, title=f"{t['title']} — {template}")
+    storage.save_report(CFG, cid, tid, f"{template}-{storage.stamp()}.html", html.encode())
+    return html.encode(), "text/html", "inline", f"{template}-report.html"
+
+
+def svc_set_finding_status(fid: str, status: str) -> None:
+    db = g()
+    if not db.get_finding(fid):
+        raise ServiceError("No such finding.", 404)
+    if status not in _FINDING_STATUSES:
+        raise ServiceError(f"status must be one of: {', '.join(_FINDING_STATUSES)}.")
+    db.set_finding_status(fid, status)
+    LOG.info("finding status changed — %s", logkit.kv(finding=fid[:8], status=status))
+
+
+def svc_candidates_action(action: str, items: list) -> dict:
+    """Promote or dismiss one or many learned-rule candidates."""
+    if action not in ("promote", "dismiss"):
+        raise ServiceError("bad action")
+    db = g()
+    promoted, count, errors = [], 0, []
+    for it in items or []:
+        sig = str((it or {}).get("signature", ""))
+        tool = str((it or {}).get("tool", ""))
+        asig = str((it or {}).get("args_sig", ""))
+        if not sig or not tool:
+            continue
+        try:
+            if action == "promote":
+                promoted.append(learning.promote(CFG, db, sig, tool, asig))
+            else:
+                learning.dismiss(CFG, db, sig, tool, asig)
+            count += 1
+        except (ValueError, FileNotFoundError) as e:
+            errors.append(str(e))
+    return {"ok": True, "action": action, "count": count,
+            "promoted": promoted, "errors": errors}
+
+
+def svc_save_credentials(user: str, password: str, confirm: str) -> None:
+    user = (user or "").strip()
+    if not user or not password:
+        raise ServiceError("Username and password are required.")
+    if password != confirm:
+        raise ServiceError("Passwords did not match.")
+    webauth.save_creds(AUTH_FILE, user, password)
+    LOG.warning("WebUI credentials changed — %s", logkit.kv(user=user))
+
+
+def svc_set_log_level(level: str) -> None:
+    level = (level or "").strip()
+    if level not in logkit.VALID_LEVELS:
+        raise ServiceError("Invalid log level.")
+    uisettings.save_settings(CFG, {"log_level": level})
+    logkit.set_level(level)
+    LOG.info("log level changed — %s", logkit.kv(level=level))
+
+
+def svc_set_log_retention(days) -> int:
+    try:
+        days = max(1, min(3650, int(days)))
+    except (TypeError, ValueError):
+        raise ServiceError("Retention must be a number of days.")
+    uisettings.save_settings(CFG, {"log_retention_days": days})
+    _apply_retention(days)
+    return days
+
+
+def svc_rotate_logs() -> str:
+    s = uisettings.load_settings(CFG)
+    try:
+        ts = logkit.force_rotate(CFG, retention_days=s["log_retention_days"],
+                                 run_user=os.environ.get("ARTEXNX_RUN_USER", ""))
+    except Exception as e:  # noqa: BLE001
+        LOG.error("forced rotation failed — %s", logkit.kv(
+            error=str(e), hint="check logrotate is installed and logs/ is writable"),
+            exc_info=True)
+        raise ServiceError(f"Rotation failed: {e}", 500)
+    uisettings.save_settings(CFG, {"log_last_rotation": ts})
+    return ts
 
 
 def _task_state(t: dict) -> str:
@@ -640,6 +967,7 @@ BASE = """
  <a href="{{ url_for('logs_page') }}" class="{{ 'navactive' if active=='logs' }}">Logs</a>
  <a href="{{ url_for('help_page') }}" class="{{ 'navactive' if active=='help' }}">Help</a>
  <a href="{{ url_for('settings') }}" class="{{ 'navactive' if active=='settings' }}">Settings</a>
+ <a href="{{ url_for('api_docs') }}" target="_blank" title="REST API explorer (Swagger UI)">API</a>
  <span class="muted" style="margin-left:auto">agent: {{ agent }}</span>
  <select id="themeSel" title="Theme" onchange="applyTheme(this.value)"></select>
  <button class="btn sm ghost themebtn" title="Toggle dark / light"
@@ -1067,77 +1395,45 @@ def index():
 
 @app.route("/target/create", methods=["POST"])
 def create_target():
-    import storage
-    db = g()
-    cid = db.create_company(request.form["name"].strip())
-    storage.ensure(CFG, cid)
+    try:
+        cid = svc_create_target(request.form.get("name", ""))
+    except ServiceError as e:
+        flash(str(e)); return redirect(url_for("index"))
     flash("Target created.")
     return redirect(url_for("target", cid=cid))
 
 
 @app.route("/target/<cid>/export")
 def export_target(cid):
-    import storage
-    db = g()
-    if not db.get_company(cid):
-        flash("No such target."); return redirect(url_for("index"))
     try:
-        data = db.export_target(cid)
-        path = storage.export_bundle(CFG, data, cid)
-        with open(path, "rb") as f:
-            blob = f.read()
-        name = f"{data['company'].get('name','target')}-{os.path.basename(path)}"
-        name = "".join(c if c.isalnum() or c in "-._" else "_" for c in name)
-        LOG.info("target exported — %s", logkit.kv(target=cid[:8], bytes=len(blob)))
-        return Response(blob, mimetype="application/gzip",
-                        headers={"Content-Disposition": f"attachment; filename={name}"})
-    except Exception as e:  # noqa: BLE001
-        LOG.error("target export failed — %s", logkit.kv(target=cid[:8], error=str(e)),
-                  exc_info=True)
-        flash(f"Export failed: {e}")
-        return redirect(url_for("target", cid=cid))
+        name, blob = svc_export_target(cid)
+    except ServiceError as e:
+        flash(str(e))
+        return redirect(url_for("index") if e.status == 404 else url_for("target", cid=cid))
+    return Response(blob, mimetype="application/gzip",
+                    headers={"Content-Disposition": f"attachment; filename={name}"})
 
 
 @app.route("/target/import", methods=["POST"])
 def import_target():
-    import storage
     f = request.files.get("bundle")
     if not f or not f.filename:
         flash("No file selected."); return redirect(url_for("index"))
     try:
-        data, extracted, task_folders = storage.read_bundle(f.read())
-        uploads_src = data.pop("_uploads_dir", "")
-        db = g()
-        new_cid, idmap = db.import_target(data)
-        # copy per-task scans/evidence/reports into the new target's task folders
-        old_to_new_task = {old: idmap.get(old) for old in task_folders}
-        storage.install_task_files(CFG, new_cid, old_to_new_task, task_folders)
-        logo = storage.install_uploads(CFG, new_cid, uploads_src)
-        if logo:
-            import branding
-            mime = branding.MIME.get(os.path.splitext(logo)[1].lower(), "")
-            db.set_company_details(new_cid, logo_path=logo, logo_mime=mime)
-        import shutil as _sh
-        _sh.rmtree(extracted, ignore_errors=True)
-        flash("Target imported (data, scans, evidence and reports).")
-        return redirect(url_for("target", cid=new_cid))
-    except Exception as e:  # noqa: BLE001
-        LOG.error("target import failed — %s", logkit.kv(error=str(e)), exc_info=True)
-        flash(f"Import failed: {e}")
-        return redirect(url_for("index"))
+        new_cid = svc_import_target(f.read())
+    except ServiceError as e:
+        flash(str(e)); return redirect(url_for("index"))
+    flash("Target imported (data, scans, evidence and reports).")
+    return redirect(url_for("target", cid=new_cid))
 
 
 @app.route("/target/<cid>/delete", methods=["POST"])
 def delete_target(cid):
-    import storage
-    db = g()
-    comp = db.get_company(cid)
-    if not comp:
-        flash("No such target."); return redirect(url_for("index"))
     # Confirmation is handled by the browser's confirm() dialog on the delete button.
-    db.delete_company(cid)
-    storage.remove(CFG, cid)
-    LOG.warning("target deleted — %s", logkit.kv(target=cid[:8], name=comp["name"]))
+    try:
+        comp = svc_delete_target(cid)
+    except ServiceError as e:
+        flash(str(e)); return redirect(url_for("index"))
     flash(f"Target '{comp['name']}' and all its data were deleted.")
     return redirect(url_for("index"))
 
@@ -1362,11 +1658,11 @@ def target_automation(cid):
 
 @app.route("/target/<cid>/rename", methods=["POST"])
 def rename_target(cid):
-    db = g()
-    with db.tx() as c:
-        c.execute("UPDATE companies SET name=? WHERE id=?",
-                  (request.form["name"].strip(), cid))
-    flash("Renamed.")
+    try:
+        svc_rename_target(cid, request.form.get("name", ""))
+        flash("Renamed.")
+    except ServiceError as e:
+        flash(str(e))
     return redirect(url_for("target", cid=cid))
 
 
@@ -1411,36 +1707,19 @@ def _parse_scope_list(text: str, default_kind: str):
 
 @app.route("/target/<cid>/scope/import", methods=["POST"])
 def import_scope(cid):
-    db = g()
-    if not db.get_company(cid):
-        flash("No such target."); return redirect(url_for("index"))
     f = request.files.get("file")
     if not f or not f.filename:
         flash("No file selected."); return redirect(url_for("target", cid=cid))
-    default_kind = "exclude" if request.form.get("kind") == "exclude" else "include"
     try:
         text = f.read(2_000_000).decode("utf-8", errors="replace")   # cap ~2 MB
     except Exception:  # noqa: BLE001
         flash("Could not read the file."); return redirect(url_for("target", cid=cid))
-    entries = _parse_scope_list(text, default_kind)
-    if not entries:
-        flash("No scope entries found in the file.")
-        return redirect(url_for("target", cid=cid))
-    existing = {(r["kind"], r["value"]) for r in db.list_scope(cid)}
-    added = skipped = 0
-    for kind, value in entries[:5000]:        # sane upper bound
-        if (kind, value) in existing:
-            skipped += 1
-            continue
-        db.add_scope(cid, kind, value)
-        existing.add((kind, value))
-        added += 1
-    msg = f"Imported {added} scope rule{'s' if added != 1 else ''}"
-    if skipped:
-        msg += f" ({skipped} duplicate{'s' if skipped != 1 else ''} skipped)"
-    if len(entries) > 5000:
-        msg += f"; stopped at 5000 of {len(entries)} entries"
-    flash(msg + ".")
+    try:
+        flash(svc_import_scope(cid, text, request.form.get("kind", "include"))["message"])
+    except ServiceError as e:
+        flash(str(e))
+        if e.status == 404:
+            return redirect(url_for("index"))
     return redirect(url_for("target", cid=cid))
 
 
@@ -1481,13 +1760,10 @@ def upload_logo(cid):
     if not f or not f.filename:
         flash("No file selected."); return redirect(url_for("target", cid=cid))
     try:
-        import storage
-        path, mime = branding.save_image_to(storage.target_uploads(CFG, cid),
-                                             "logo", f.filename, f.read())
-        g().set_company_details(cid, logo_path=path, logo_mime=mime)
+        svc_set_target_logo(cid, f.filename, f.read())
         flash("Logo uploaded.")
-    except ValueError as e:
-        flash(f"Logo rejected: {e}")
+    except ServiceError as e:
+        flash(str(e))
     return redirect(url_for("target", cid=cid))
 
 
@@ -1549,15 +1825,13 @@ def method_del(mid, cid):
 
 @app.route("/target/<cid>/task/add", methods=["POST"])
 def add_task(cid):
-    db = g()
     try:
-        bt = int(request.form.get("budget_turns", "40"))
-    except ValueError:
-        bt = 40
-    tid = db.create_task(cid, request.form["title"].strip(),
-                         request.form["goal"].strip(), budget_turns=bt)
-    _start_or_queue_new(tid)
-    return redirect(url_for("task_view", tid=tid))
+        r = svc_create_task(cid, request.form.get("title", ""), request.form.get("goal", ""),
+                            request.form.get("budget_turns", "40"))
+    except ServiceError as e:
+        flash(str(e)); return redirect(url_for("index"))
+    _flash_new_task(r["started"], r["queue_position"])
+    return redirect(url_for("task_view", tid=r["id"]))
 
 
 def _queue_li(item: dict) -> str:
@@ -1635,18 +1909,13 @@ def tasks():
 
 @app.route("/task/create", methods=["POST"])
 def create_task():
-    db = g()
-    cid = request.form.get("company_id", "")
-    if not any(c["id"] == cid for c in db.list_companies()):
-        flash("Choose a valid target."); return redirect(url_for("tasks"))
     try:
-        bt = int(request.form.get("budget_turns", "40"))
-    except ValueError:
-        bt = 40
-    tid = db.create_task(cid, (request.form.get("title") or "task").strip(),
-                         (request.form.get("goal") or "explore").strip(), budget_turns=bt)
-    _start_or_queue_new(tid)
-    return redirect(url_for("task_view", tid=tid))
+        r = svc_create_task(request.form.get("company_id", ""), request.form.get("title"),
+                            request.form.get("goal"), request.form.get("budget_turns", "40"))
+    except ServiceError:
+        flash("Choose a valid target."); return redirect(url_for("tasks"))
+    _flash_new_task(r["started"], r["queue_position"])
+    return redirect(url_for("task_view", tid=r["id"]))
 
 
 @app.route("/task/<tid>")
@@ -1738,88 +2007,46 @@ def task_view(tid):
 
 @app.route("/task/<tid>/run", methods=["POST"])
 def run_task(tid):
-    _ensure_worker(); _ensure_watchdog()
-    state = RUN_STATE.get(tid)
-    if state == "running":
+    try:
+        r = svc_run_task(tid)
+    except ServiceError as e:
+        flash(str(e)); return redirect(url_for("tasks"))
+    if not r["changed"] and r["state"] == "running":
         flash("Already running.")
-    elif state == "queued":
-        flash(f"Already queued (position {_queue_position(tid)}).")
+    elif not r["changed"]:
+        flash(f"Already queued (position {r['queue_position']}).")
+    elif r["state"] == "running":
+        flash("Engine started.")
     else:
-        enqueue_task(tid)
-        pos = _queue_position(tid)
-        if pos <= 1 and RUN_STATE.get(tid) == "running":
-            flash("Engine started.")
-        else:
-            flash(f"Queued for the engine (position {pos}). "
-                  f"It starts when the current run finishes.")
+        flash(f"Queued for the engine (position {r['queue_position']}). "
+              f"It starts when the current run finishes.")
     return redirect(url_for("task_view", tid=tid))
 
 
 @app.route("/task/<tid>/restart", methods=["POST"])
 def restart_task(tid):
-    _ensure_worker(); _ensure_watchdog()
-    db = g()
-    t = db.get_task(tid)
-    if not t:
-        flash("No such task."); return redirect(url_for("tasks"))
-    if RUN_STATE.get(tid) in ("running", "queued"):
-        flash("Already running/queued.")
-        return redirect(url_for("task_view", tid=tid))
-    reset = db.reset_claimed_intents(tid)         # resume interrupted intents
-    # top up budget if asked, or a little automatically if it's exhausted
     try:
-        add = int(request.form.get("add_turns", "0"))
-    except ValueError:
-        add = 0
-    if add > 0:
-        db.extend_budget(tid, add_turns=add)
-    else:
-        turns_left, _ = db.budget_left(tid)
-        if turns_left <= 0:
-            db.extend_budget(tid, add_turns=20)
-            add = 20
-    _stall_warned.discard(tid)
-    enqueue_task(tid)
-    LOG.info("task restarted to continue — %s", logkit.kv(
-        task=tid[:8], reset_intents=reset, added_turns=add))
-    flash(f"Queued to continue where it left off (re-queued {reset} in-flight "
+        r = svc_restart_task(tid, request.form.get("add_turns", "0"))
+    except ServiceError as e:
+        flash(str(e))
+        return redirect(url_for("tasks") if e.status == 404 else url_for("task_view", tid=tid))
+    add = r["added_turns"]
+    flash(f"Queued to continue where it left off (re-queued {r['reset_intents']} in-flight "
           f"intent(s)" + (f", +{add} turns" if add else "") + ").")
     return redirect(url_for("task_view", tid=tid))
 
 
 @app.route("/task/<tid>/report")
 def report(tid):
-    db = g()
-    t = db.get_task(tid)
-    if not t:
-        flash("No such task."); return redirect(url_for("tasks"))
-    import storage
-    cid = t["company_id"]
-    template = request.args.get("template", "technical")
-    fmt = request.args.get("fmt", "html")
-    if fmt == "pdf":
-        try:
-            pdf = reports.render_pdf(db, tid, template, cfg=CFG)
-        except Exception as e:  # noqa: BLE001
-            LOG.error("PDF report failed — %s", logkit.kv(task=tid[:8], error=str(e)))
-            flash(f"PDF error: {e}")
-            return redirect(url_for("task_view", tid=tid))
-        storage.save_report(CFG, cid, tid, f"{template}-{storage.stamp()}.pdf", pdf)
-        return Response(pdf, mimetype="application/pdf",
-                        headers={"Content-Disposition":
-                                 f"attachment; filename={template}-report.pdf"})
     try:
-        md = reports.render_report(db, tid, template, cfg=CFG)
-    except Exception as e:  # noqa: BLE001
-        flash(f"Report error: {e}"); return redirect(url_for("task_view", tid=tid))
-    if fmt == "md":
-        storage.save_report(CFG, cid, tid, f"{template}-{storage.stamp()}.md", md.encode())
-        return Response(md, mimetype="text/markdown",
-                        headers={"Content-Disposition":
-                                 f"attachment; filename={template}-report.md"})
-    html = reports.markdown_to_html(md, title=f"{t['title']} — {template}")
-    storage.save_report(CFG, cid, tid, f"{template}-{storage.stamp()}.html", html.encode())
-    return Response(html, mimetype="text/html")
+        data, mime, disp, fname = svc_render_report(
+            tid, request.args.get("template", "technical"), request.args.get("fmt", "html"))
+    except ServiceError as e:
+        flash(str(e))
+        return redirect(url_for("tasks") if e.status == 404 and not g().get_task(tid)
+                        else url_for("task_view", tid=tid))
+    headers = {} if disp == "inline" else {"Content-Disposition": f"attachment; filename={fname}"}
+    return Response(data, mimetype=mime, headers=headers)
 
 
 @app.route("/reports")
@@ -2105,6 +2332,35 @@ def _parse_automation_form(form, all_packs: list[str]) -> dict:
     return out
 
 
+def normalize_automation(data: dict, all_packs: list[str]) -> dict:
+    """JSON counterpart of _parse_automation_form (used by the API): keep only
+    known automation keys, coerce types; values are clamped later by
+    uisettings.sanitize_pb."""
+    if not isinstance(data, dict):
+        raise ServiceError("Body must be a JSON object.")
+    out = {}
+    if data.get("pb_mode") is not None:
+        if data["pb_mode"] not in uisettings.PB_MODES:
+            raise ServiceError(f"pb_mode must be one of: {', '.join(uisettings.PB_MODES)}.")
+        out["pb_mode"] = data["pb_mode"]
+    for k in ("pb_max_tool_execs", "pb_max_chain_depth", "pb_auto_min_recurrence",
+              "pb_auto_min_targets", "pb_auto_max_scope_blocks"):
+        if data.get(k) not in (None, ""):
+            try:
+                out[k] = int(data[k])
+            except (TypeError, ValueError):
+                raise ServiceError(f"{k} must be an integer.")
+    if data.get("pb_auto_require_allowlisted") is not None:
+        out["pb_auto_require_allowlisted"] = bool(data["pb_auto_require_allowlisted"])
+    if data.get("pb_enabled_packs") is not None:
+        packs = data["pb_enabled_packs"]
+        if not isinstance(packs, list):
+            raise ServiceError("pb_enabled_packs must be a list of pack names ([] = all).")
+        packs = [str(p) for p in packs]
+        out["pb_enabled_packs"] = [] if set(packs) == set(all_packs) else packs
+    return out
+
+
 def _pb_kpi_card(db) -> str:
     k = db.playbook_kpis()
     def tile(num, label):
@@ -2311,21 +2567,17 @@ def playbooks_import():
 
 @app.route("/playbooks/candidate/promote", methods=["POST"])
 def playbooks_candidate_promote():
-    db = g()
-    try:
-        rid = learning.promote(CFG, db, request.form.get("signature", ""),
-                               request.form.get("tool", ""), request.form.get("args_sig", ""))
-        flash(f"Promoted to rule '{rid}' in the 'learned' pack.")
-    except (ValueError, FileNotFoundError) as e:
-        flash(f"Could not promote: {e}")
+    r = svc_candidates_action("promote", [request.form.to_dict()])
+    if r["promoted"]:
+        flash(f"Promoted to rule '{r['promoted'][0]}' in the 'learned' pack.")
+    else:
+        flash(f"Could not promote: {'; '.join(r['errors']) or 'missing signature/tool'}")
     return redirect(url_for("playbooks_page"))
 
 
 @app.route("/playbooks/candidate/dismiss", methods=["POST"])
 def playbooks_candidate_dismiss():
-    db = g()
-    learning.dismiss(CFG, db, request.form.get("signature", ""),
-                     request.form.get("tool", ""), request.form.get("args_sig", ""))
+    svc_candidates_action("dismiss", [request.form.to_dict()])
     flash("Candidate dismissed.")
     return redirect(url_for("playbooks_page"))
 
@@ -2339,29 +2591,11 @@ def api_playbooks_candidates():
 def api_playbooks_candidates_action():
     """Promote or dismiss one or many candidates in a single AJAX call (no page
     reload). items: [{signature, tool, args_sig}, ...]."""
-    db = g()
     data = request.get_json(silent=True) or {}
-    action = data.get("action")
-    items = data.get("items") or []
-    if action not in ("promote", "dismiss"):
-        return jsonify({"error": "bad action"}), 400
-    promoted, count, errors = [], 0, []
-    for it in items:
-        sig = str((it or {}).get("signature", ""))
-        tool = str((it or {}).get("tool", ""))
-        asig = str((it or {}).get("args_sig", ""))
-        if not sig or not tool:
-            continue
-        try:
-            if action == "promote":
-                promoted.append(learning.promote(CFG, db, sig, tool, asig))
-            else:
-                learning.dismiss(CFG, db, sig, tool, asig)
-            count += 1
-        except (ValueError, FileNotFoundError) as e:
-            errors.append(str(e))
-    return jsonify({"ok": True, "action": action, "count": count,
-                    "promoted": promoted, "errors": errors})
+    try:
+        return jsonify(svc_candidates_action(data.get("action"), data.get("items") or []))
+    except ServiceError as e:
+        return jsonify({"error": str(e)}), e.status
 
 
 _FINDING_STATUSES = ["open", "verified", "fixed", "false_positive"]
@@ -2432,12 +2666,12 @@ def findings_all():
 
 @app.route("/finding/<fid>/status", methods=["POST"])
 def finding_status(fid):
-    db = g()
     status = (request.form.get("status") or "").strip()
-    if status in _FINDING_STATUSES:
-        db.set_finding_status(fid, status)
-        LOG.info("finding status changed — %s", logkit.kv(finding=fid[:8], status=status))
+    try:
+        svc_set_finding_status(fid, status)
         flash(f"Finding marked '{status}'.")
+    except ServiceError as e:
+        flash(str(e))
     return redirect(url_for("findings_all"))
 
 
@@ -2563,16 +2797,11 @@ def settings():
 
 @app.route("/settings/save", methods=["POST"])
 def settings_save():
-    user = (request.form.get("user") or "").strip()
-    pw = request.form.get("password") or ""
-    confirm = request.form.get("confirm") or ""
-    if not user or not pw:
-        flash("Username and password are required.")
-        return redirect(url_for("settings"))
-    if pw != confirm:
-        flash("Passwords did not match.")
-        return redirect(url_for("settings"))
-    webauth.save_creds(AUTH_FILE, user, pw)
+    try:
+        svc_save_credentials(request.form.get("user"), request.form.get("password") or "",
+                             request.form.get("confirm") or "")
+    except ServiceError as e:
+        flash(str(e)); return redirect(url_for("settings"))
     flash("Credentials updated. Your browser will re-authenticate with the new "
           "username/password on the next action.")
     return redirect(url_for("settings"))
@@ -2591,11 +2820,10 @@ def settings_org_logo():
     if not f or not f.filename:
         flash("No file selected."); return redirect(url_for("settings"))
     try:
-        path, mime = branding.save_image(CFG, "org_logo", f.filename, f.read())
-        uisettings.save_settings(CFG, {"org_logo_path": path, "org_logo_mime": mime})
+        svc_set_org_logo(f.filename, f.read())
         flash("Organization logo uploaded.")
-    except ValueError as e:
-        flash(f"Logo rejected: {e}")
+    except ServiceError as e:
+        flash(str(e))
     return redirect(url_for("settings"))
 
 
@@ -2731,40 +2959,30 @@ def api_logs():
 @app.route("/logs/level", methods=["POST"])
 def logs_set_level():
     level = (request.form.get("level") or "").strip()
-    if level not in logkit.VALID_LEVELS:
-        flash("Invalid log level.")
-        return redirect(url_for("logs_page"))
-    uisettings.save_settings(CFG, {"log_level": level})
-    logkit.set_level(level)
-    LOG.info("log level changed — %s", logkit.kv(level=level))
-    flash(f"Log level set to '{level}'.")
+    try:
+        svc_set_log_level(level)
+        flash(f"Log level set to '{level}'.")
+    except ServiceError as e:
+        flash(str(e))
     return redirect(url_for("logs_page"))
 
 
 @app.route("/logs/retention", methods=["POST"])
 def logs_set_retention():
     try:
-        days = max(1, min(3650, int(request.form.get("days", "14"))))
-    except ValueError:
-        flash("Retention must be a number of days.")
-        return redirect(url_for("logs_page"))
-    uisettings.save_settings(CFG, {"log_retention_days": days})
-    _apply_retention(days)
-    flash(f"Log retention set to {days} days. (Applies at the next daily rotation.)")
+        days = svc_set_log_retention(request.form.get("days", "14"))
+        flash(f"Log retention set to {days} days. (Applies at the next daily rotation.)")
+    except ServiceError as e:
+        flash(str(e))
     return redirect(url_for("logs_page"))
 
 
 @app.route("/logs/rotate", methods=["POST"])
 def logs_rotate():
-    s = uisettings.load_settings(CFG)
     try:
-        ts = logkit.force_rotate(CFG, retention_days=s["log_retention_days"],
-                                 run_user=os.environ.get("ARTEXNX_RUN_USER", ""))
-        uisettings.save_settings(CFG, {"log_last_rotation": ts})
-        flash(f"Log rotated at {ts}.")
-    except Exception as e:  # noqa: BLE001
-        LOG.error("forced rotation failed — %s", logkit.kv(error=str(e)), exc_info=True)
-        flash(f"Rotation failed: {e}")
+        flash(f"Log rotated at {svc_rotate_logs()}.")
+    except ServiceError as e:
+        flash(str(e))
     return redirect(url_for("logs_page"))
 
 
@@ -2780,6 +2998,13 @@ def log_download(name):
     dl_name = name[:-3] if name.endswith(".gz") else name
     return Response(data, mimetype="text/plain",
                     headers={"Content-Disposition": f"attachment; filename={dl_name}"})
+
+
+# ---- REST API (/api/v1) + Swagger explorer (/api/docs) ------------------------
+# Registered last so it can reuse every helper above. It sits behind the same
+# _check_auth before_request hook as the HTML pages (invariant 7).
+import api as _api  # noqa: E402
+_api.init_app(app, sys.modules[__name__])
 
 
 if __name__ == "__main__":

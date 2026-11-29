@@ -105,6 +105,12 @@ ARTEXNX_CONFIG=config.json python3 webui/app.py
 Bind elsewhere with `ARTEXNX_WEB_BIND` / `ARTEXNX_WEB_PORT`. To reach it from
 another machine safely, prefer an SSH tunnel over binding `0.0.0.0`.
 
+## Option 1b — REST API
+
+Everything in the WebUI is also available as a REST API at `/api/v1`, using the
+same login. You can browse and try it in the Swagger explorer at `/api/docs`
+(the **API** link in the header). See [API.md](API.md).
+
 ## Option 2 — CLI
 
 ```bash

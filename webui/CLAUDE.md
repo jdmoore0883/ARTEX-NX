@@ -20,6 +20,23 @@ Flask UI: targets CRUD + tasks + findings + reports + playbooks + logs + Setting
 - Settings/runtime values via `harness/uisettings.py`; logo uploads via
   `harness/branding.py`.
 
+## REST API (`api.py`) — keep 100% parity
+
+- `/api/v1` blueprint + Swagger UI at `/api/docs` + spec at `/api/v1/openapi.json`,
+  all behind the same `_check_auth` hook (invariant 7). Unsafe methods also
+  refuse a cross-origin `Origin` (CSRF guard); JSON bodies must be
+  `application/json`.
+- State-changing logic lives ONCE in app.py `svc_*` functions (raise
+  `ServiceError(msg, status)`). Form routes wrap them with flash/redirect; API
+  routes wrap them with JSON. **Never put action logic directly in a route.**
+- Declare every API endpoint with `@op(method, path, summary, tag, ui=[...],
+  json_body=/multipart=...)`. That one call registers the route, writes its OpenAPI
+  entry, and records which WebUI endpoints it covers.
+- **Adding a WebUI route? Add/extend an `@op` with `ui=["<endpoint>"]`** and run
+  `python3 scripts/check-api-parity.py`, which fails on any uncovered route.
+- Legacy unversioned `/api/task|tasks|findings|...` stay; the page pollers use them.
+- Docs: `docs/API.md`.
+
 ## Pages
 
 - **Findings** groups by company → task; `finding_status` route sets status.
