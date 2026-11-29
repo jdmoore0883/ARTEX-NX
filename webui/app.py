@@ -2295,10 +2295,10 @@ def reports_generate():
 # (platform APIs are throttled and can take minutes); results are files in
 # BOUNTY_EXPORT_ROOT, which the operator reviews before creating a target.
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
-import bounty_importers as _bi                      # noqa: E402
-from bounty_importers import service as _bis        # noqa: E402
-from bounty_importers.base import (ImporterError as _BIError,  # noqa: E402
-                                   capture_warnings as _bi_capture)
+import bounty_importers as _bi
+from bounty_importers import service as _bis
+from bounty_importers.base import ImporterError as _BIError
+from bounty_importers.base import capture_warnings as _bi_capture
 
 BOUNTY_EXPORT_ROOT = os.path.abspath(
     os.environ.get("ARTEXNX_BOUNTY_EXPORT") or os.path.join(ROOT, "bounty-export"))
@@ -2410,7 +2410,7 @@ def svc_bounty_save_config(name: str, *, enabled=None, options: dict | None = No
     except OSError as e:
         LOG.error("bounty config save failed — %s", logkit.kv(
             importer=name, error=str(e), hint=f"check write permission on {path}"),
-            exc_info=True)
+            exc_info=e)
         raise ServiceError(f"Could not save settings: {e}", 500)
     LOG.info("bounty importer settings saved — %s", logkit.kv(importer=name))
     return _bounty_info(name, cls, cfg_all)
@@ -2466,12 +2466,12 @@ def _bj_spawn(job: dict, fn) -> None:
             LOG.error("bounty job failed — %s", logkit.kv(
                 job=job["id"], importer=job["importer"], error=str(e),
                 hint="the importer module is missing list_programs/fetch_scope"))
-        except Exception as e:  # noqa: BLE001 — a broken plug-in must not kill the UI
+        except Exception as e:  # a broken plug-in must not kill the UI
             job.update(status="error", error=f"{type(e).__name__}: {e}")
             LOG.error("bounty job crashed — %s", logkit.kv(
                 job=job["id"], importer=job["importer"], kind=job["kind"], error=str(e),
                 hint="bug in the importer module? run it with scripts/import-bounty.py "
-                     "to see the traceback"), exc_info=True)
+                     "to see the traceback"), exc_info=e)
         finally:
             job["finished"] = _time.time()
     threading.Thread(target=run, daemon=True, name=f"bounty-{job['id']}").start()
@@ -2713,7 +2713,6 @@ def _bounty_counts(e: dict) -> str:
 
 @app.route("/bounty")
 def bounty_page():
-    import datetime as _dt
     data = svc_bounty_importers()
     rows = ""
     for i in data["importers"]:
@@ -2741,7 +2740,7 @@ def bounty_page():
         f"<tr><td><a href='{url_for('bounty_job', jid=j['id'])}'><code>{j['id']}</code></a></td>"
         f"<td>{_html_escape(j['importer'])}</td><td>{'fetch programs' if j['kind'] == 'list' else 'export'}</td>"
         f"<td>{status_badge(_BJ_STATE[j['status']])}</td>"
-        f"<td class='muted'>{_dt.datetime.fromtimestamp(j['started']).strftime('%H:%M:%S')}</td></tr>"
+        f"<td class='muted'>{_time.strftime('%H:%M:%S', _time.localtime(j['started']))}</td></tr>"
         for j in jobs[:10])
     jobs_card = (f"<div class='card'><h2>Recent jobs</h2><table><tr><th>Job</th><th>Importer"
                  f"</th><th>Kind</th><th>Status</th><th>Started</th></tr>{job_rows}</table>"
@@ -2758,7 +2757,7 @@ def bounty_page():
         ex_rows = "".join(
             f"<tr><td><b>{_html_escape(e['name'])}</b><br><code class='muted'>"
             f"{_html_escape(e['stem'])}</code><br>{_bounty_counts(e)} · <span class='muted'>"
-            f"{_dt.datetime.fromtimestamp(e['mtime']).strftime('%Y-%m-%d %H:%M')}</span></td>"
+            f"{_time.strftime('%Y-%m-%d %H:%M', _time.localtime(e['mtime']))}</span></td>"
             f"<td>{_bounty_export_actions(imp_name, e['stem'], topts)}</td></tr>"
             for e in items)
         ex_html += (f"<h3 style='margin-top:10px'>{_html_escape(imp_name)} "
