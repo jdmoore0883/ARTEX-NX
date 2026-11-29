@@ -30,12 +30,14 @@ TOOL_CATALOGUE = {
     "curl":    "Single HTTP request, captured as evidence. args: {target, method?, headers?, data?}",
     "subfinder": "Passive subdomain enumeration. args: {target, flags?}",
     "whatweb": "Web tech fingerprint. args: {target, flags?}",
+    "dig":     "DNS lookup (A/AAAA/CNAME/MX/TXT/NS/...). args: {target, type?, flags?}",
+    "tls-cert": "Fetch & parse the TLS certificate (subject/issuer/validity/SANs). args: {target, port?}",
     "bash":    "Guarded shell command on the tools host (allowlisted binaries only). args: {cmd}",
 }
 
 # tools whose target must pass the scope gate
 TARGETED_TOOLS = {"nmap", "httpx", "nuclei", "katana", "ffuf", "dalfox",
-                  "sqlmap", "curl", "subfinder", "whatweb"}
+                  "sqlmap", "curl", "subfinder", "whatweb", "dig", "tls-cert"}
 
 
 @dataclass

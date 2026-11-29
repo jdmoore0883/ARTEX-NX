@@ -19,6 +19,8 @@ batch of actions. The harness runs your tools and calls you again with results.
 - subfinder{target,flags?}     passive subdomain enum
 - whatweb{target,flags?}       tech fingerprint
 - curl{target,method?,headers?,data?}  single request, captured as evidence
+- dig{target,type?,flags?}     DNS lookup (type A/AAAA/CNAME/MX/TXT/NS/...)
+- tls-cert{target,port?}       fetch & parse the TLS cert (subject/issuer/validity/SANs)
 - bash{cmd}                    guarded shell (allowlisted binaries only)
 
 ## Rules

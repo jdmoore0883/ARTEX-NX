@@ -1126,6 +1126,7 @@ def get_settings():
     src = ("credentials file" if M.webauth.load_creds(M.AUTH_FILE)
            else ("environment variables" if M.WEB_PASSWORD else "none (loopback, auth off)"))
     return ok({"org_name": s.get("org_name", ""), "has_org_logo": has_logo,
+               "auto_resume_tasks": M._auto_resume_enabled(),
                "org_logo_url": f"{API_PREFIX}/settings/org/logo" if has_logo else None,
                "auth": {"required": M._auth_required(), "user": M._display_user(),
                         "source": src, "credentials_file": M.AUTH_FILE}})
@@ -1137,6 +1138,21 @@ def update_org():
     name = str(body().get("org_name") or "").strip()
     M.uisettings.save_settings(M.CFG, {"org_name": name})
     return ok({"org_name": name})
+
+
+@op("PATCH", "/settings/tasks", "Turn resume-tasks-after-restart on or off", "Settings",
+    ui=["settings_tasks"], json_body=obj({
+        "auto_resume_tasks": {**BOOL, "description": "Re-queue the running task and the "
+                              "queue after a clean service stop (upgrade/restart). "
+                              "ARTEXNX_AUTO_RESUME in the service environment overrides it."}},
+        ["auto_resume_tasks"]))
+def update_task_settings():
+    data = body()
+    val = data.get("auto_resume_tasks")
+    if not isinstance(val, bool):
+        raise ApiError("auto_resume_tasks must be true or false.")
+    return ok({"auto_resume_tasks": M.svc_set_auto_resume(val),
+               "effective": M._auto_resume_enabled()})
 
 
 @op("GET", "/settings/org/logo", "Get the organization logo", "Settings",
@@ -1203,7 +1219,8 @@ def check_updates():
         "run_at": {**STR, "description": "'now' (default), Unix time, or ISO-8601 "
                    "(e.g. 2026-12-01T02:00:00Z; no offset = server local time)"},
         "force": {**BOOL, "description": "Apply now even if tasks are running/queued "
-                  "(they are interrupted)"}}, ["ref"]))
+                  "(they are interrupted, and re-queued after the restart when "
+                  "auto_resume_tasks is on)"}}, ["ref"]))
 def apply_update():
     """Writes the update request; the root updater applies it (immediately, or
     within a minute of `run_at`) and restarts the services. Replaces any pending

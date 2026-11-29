@@ -15,7 +15,7 @@
 The planner never runs tools; it reasons over the graph and decides directions.
 Workers each own exactly one intent, run tools on the tools host, and write back. A graph
 change wakes the planner again. The task ends on `prove_goal`, an empty frontier,
-or budget exhaustion (forced wrap-up).
+or when its budget or planner-round limit runs out (status `capped`).
 
 ## Why "no API" works
 
@@ -68,11 +68,13 @@ stripped-down stand-in for ARTEX's recording MITM proxy. A finding's strength
 (`poe`: asserted → observed → proven) is meant to reflect whether a captured
 request/response supports it.
 
-## Budgets and wrap-up
+## Budgets and final status
 
 `tasks.budget_turns` / `budget_tokens` cap the whole task; the loop checks
 remaining budget before each planner round and each worker turn, and will not
-start a worker it can't afford. Spend is recorded per turn in `llm_calls` and
+start a worker it can't afford. A task stopped by its budget (or by
+`max_planner_rounds`) ends as `capped`, while one that proves its goal or runs out of
+things to test ends as `done`. Spend is recorded per turn in `llm_calls` and
 accumulated on the task, so it survives process restarts.
 
 ## Extension points (schema already supports)

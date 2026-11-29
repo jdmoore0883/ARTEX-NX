@@ -105,8 +105,11 @@ version on it (newer / current / older). `main` and `dev` are listed first;
 any other branch (an `alpha` or `beta`, say) appears automatically. Pick a
 branch, then **Apply now** or **Schedule** a date/time (your browser's time
 zone). A pending schedule can be cancelled. Running/queued tasks block
-"apply now" unless you tick the box to interrupt them (restart them
-afterwards; they continue where they stopped).
+"apply now" unless you tick the box to interrupt them. With **Settings → Tasks →
+Resume tasks after a restart** on (the default), the running task and the queue
+are re-queued in the same order once the service is back, and continue where
+they stopped. With it off, restart them yourself. `ARTEXNX_AUTO_RESUME=0` or `1`
+in the `artexnx-web` service environment overrides the setting.
 
 How it works: the WebUI runs unprivileged, so it only writes a request file to
 `<prefix>/data/update/request.json`. The installer sets up a root-owned

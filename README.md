@@ -126,7 +126,7 @@ No path uses a billed API key.
 | Dual graph on PostgreSQL | dual graph on SQLite (`graph.py`) |
 | Recording MITM proxy | tool agent captures tool I/O + curl request/response as evidence |
 | Scope + target gate, argv-prefix interception | `scope.py` (harness) + on-box allowlist (`agent_server.py`) |
-| Token / turn budgets, forced wrap-up | `tasks.budget_*` + budget checks in the loop |
+| Token / turn budgets (task ends `capped`) | `tasks.budget_*` + budget checks in the loop |
 | Untrusted-output boundary | `frame_untrusted()` nonce-tagged tool output |
 | Web UI | stripped-down Flask app (`webui/`) |
 

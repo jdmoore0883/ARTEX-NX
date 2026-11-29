@@ -137,6 +137,8 @@ because these logs are meant to be pasted to Claude to diagnose. Details:
   gracefully and the loop still exercises planner→worker→write-back.
 - `curl` against a local `python3 -m http.server` is a real end-to-end tool path that
   needs no external network and produces real `traffic` evidence.
+- Regression tests: `python3 -m unittest discover -s tests` (or `pytest tests`).
+  They use `tests/stub_llm.py` and a temp DB, so no network or `claude` is needed.
 
 ## Gotchas
 

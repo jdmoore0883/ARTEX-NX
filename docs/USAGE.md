@@ -78,7 +78,10 @@ task, so you can re-open any report you've made.
 - **Stall detection & restart/continue:** each task shows its last activity; a run
   with no progress past `ARTEXNX_STALL_SECONDS` (default 300) is flagged
   "⚠ possibly stalled" and logged. If the service restarts mid-run, the task is
-  recovered to `interrupted`. **Restart / continue** re-queues any in-flight
+  marked `interrupted`. After a clean stop (an upgrade, `systemctl restart`)
+  the running task and the queue are re-queued automatically when the service
+  comes back (**Settings → Tasks**, on by default). A crashed run is not
+  auto-resumed. **Restart / continue** re-queues any in-flight
   intents and resumes from where it left off (topping up the budget if it was
   spent) — it does not start over from scratch.
 - **Tooltips + Help:** hover the small `?` hints for a one-line explanation
@@ -147,7 +150,8 @@ python3 scripts/run_task.py retest <finding_id> "patched in release 1.4"
    stored as a **trace**; curl requests/responses are stored as **traffic**
    evidence bound to the task.
 4. The loop repeats until the planner calls `prove_goal`, there's nothing left to
-   test, or the **budget** runs out (forced wrap-up).
+   test (`done`), or the task's **budget** or planner-round limit runs out
+   (`capped`; Restart / continue adds turns and picks up from there).
 
 ## Reporting
 

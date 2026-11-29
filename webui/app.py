@@ -126,12 +126,14 @@ def _check_auth():
 # Tasks can be created and started at any time. To avoid two engine runs
 # competing for the single tool agent, runs are SERIALIZED: a start enqueues the
 # task and one background worker thread processes the queue in order. RUN_STATE
-# tracks live status; QUEUE_ORDER gives each queued task a position.
-RUN_STATE: dict[str, str] = {}          # task_id -> queued|running|done|failed:...
+# tracks LIVE status only (queued|running) and is in-memory; the DB task status
+# is the source of truth for everything else (done/capped/failed/interrupted).
+RUN_STATE: dict[str, str] = {}          # task_id -> queued|running
 _RUN_QUEUE: queue.Queue[str] = queue.Queue()
 _QUEUED: list[str] = []                  # ordered list of queued task_ids
 _QLOCK = threading.Lock()
 _worker_started = False
+_SHUTTING_DOWN = threading.Event()       # set by the SIGTERM handler
 
 
 def g() -> Graph:
@@ -176,27 +178,60 @@ def enqueue_task(task_id: str) -> str:
     return "queued"
 
 
+_FINAL_DB_STATES = ("done", "capped", "failed", "stopped", "interrupted")
+
+
+def _run_one(task_id: str) -> None:
+    """Run one task to completion. Afterwards the task leaves RUN_STATE so its
+    displayed status comes from the DB (the engine's final status), never from
+    an in-memory guess that a restart would lose."""
+    try:
+        LOG.info("task run starting — %s", logkit.kv(task=task_id[:8]))
+        _engine().run_task(task_id)
+        final = (g().get_task(task_id) or {}).get("status")
+        if final not in _FINAL_DB_STATES and not _SHUTTING_DOWN.is_set():
+            LOG.error("task run ended without a final status — %s", logkit.kv(
+                task=task_id[:8], status=final,
+                hint="engine returned but left a non-final DB status; marked failed. "
+                     "This is a bug in orchestrator.run_task's exit paths"))
+            g().set_task_status(task_id, "failed")
+            final = "failed"
+        LOG.info("task run finished — %s", logkit.kv(task=task_id[:8], status=final))
+    except Exception as e:  # a crashing run must not kill the worker thread
+        if _SHUTTING_DOWN.is_set():
+            LOG.warning("task run stopped by shutdown — %s", logkit.kv(
+                task=task_id[:8], error=str(e)))
+        else:
+            LOG.error("task run crashed — %s", logkit.kv(
+                task=task_id[:8], error=str(e),
+                hint="see the traceback; the task is marked failed and can be "
+                     "restarted to continue"), exc_info=True)
+            try:
+                g().set_task_status(task_id, "failed")
+            except Exception as e2:
+                LOG.error("could not mark crashed task failed — %s", logkit.kv(
+                    task=task_id[:8], error=str(e2), hint="check DB access/permissions"),
+                    exc_info=True)
+    finally:
+        with _QLOCK:
+            if RUN_STATE.get(task_id) == "running":
+                RUN_STATE.pop(task_id, None)
+        _stall_warned.discard(task_id)
+
+
 def _run_worker_loop():
     while True:
         _RUN_QUEUE.get()   # a token signals there is work; the actual next task is
         # taken from the HEAD of _QUEUED so drag-and-drop reordering takes effect.
         with _QLOCK:
-            if not _QUEUED:
+            if not _QUEUED or _SHUTTING_DOWN.is_set():
                 _RUN_QUEUE.task_done()
                 continue
             task_id = _QUEUED.pop(0)
             RUN_STATE[task_id] = "running"
         try:
-            LOG.info("task run starting — %s", logkit.kv(task=task_id[:8]))
-            _engine().run_task(task_id)
-            RUN_STATE[task_id] = "done"
-            LOG.info("task run finished — %s", logkit.kv(task=task_id[:8]))
-        except Exception as e:
-            RUN_STATE[task_id] = f"failed: {e}"
-            LOG.error("task run crashed — %s", logkit.kv(
-                task=task_id[:8], error=str(e)), exc_info=True)
+            _run_one(task_id)
         finally:
-            _stall_warned.discard(task_id)
             _RUN_QUEUE.task_done()
 
 
@@ -513,6 +548,16 @@ def svc_save_credentials(user: str, password: str, confirm: str) -> None:
     LOG.warning("WebUI credentials changed — %s", logkit.kv(user=user))
 
 
+def svc_set_auto_resume(enabled) -> bool:
+    """Turn 'resume tasks after a restart' on/off. Returns the saved value."""
+    if isinstance(enabled, str):
+        enabled = enabled.strip().lower() in ("1", "true", "yes", "on")
+    enabled = bool(enabled)
+    uisettings.save_settings(CFG, {"auto_resume_tasks": enabled})
+    LOG.info("auto-resume setting changed — %s", logkit.kv(enabled=enabled))
+    return enabled
+
+
 def svc_set_log_level(level: str) -> None:
     level = (level or "").strip()
     if level not in logkit.VALID_LEVELS:
@@ -660,14 +705,16 @@ def svc_update_cancel() -> bool:
 
 
 def _task_state(t: dict) -> str:
-    """Best status for a task: live RUN_STATE if present, else DB status."""
-    return RUN_STATE.get(t["id"], t["status"])
+    """Status to show: the live queue state while a run is queued/running,
+    otherwise the DB status (the source of truth, survives restarts)."""
+    live = RUN_STATE.get(t["id"])
+    return live if live in ("running", "queued") else t["status"]
 
 
 import datetime as _dt  # noqa: E402
 
-_TERMINAL_STATES = ("done", "failed", "stopped", "interrupted")
-_TERMINAL_LABEL = {"done": "Completed", "failed": "Failed",
+_TERMINAL_STATES = ("done", "capped", "failed", "stopped", "interrupted")
+_TERMINAL_LABEL = {"done": "Completed", "capped": "Capped", "failed": "Failed",
                    "stopped": "Stopped", "interrupted": "Interrupted"}
 
 
@@ -713,7 +760,8 @@ def _queue_items(db) -> list[dict]:
 
 _STATUS_LABEL = {
     "created": "created", "queued": "● queued", "running": "● running",
-    "wrapup": "wrapping up", "done": "✓ completed", "interrupted": "⚠ interrupted",
+    "wrapup": "wrapping up", "done": "✓ completed", "capped": "◼ capped",
+    "interrupted": "⚠ interrupted",
 }
 
 
@@ -721,7 +769,7 @@ def status_badge(state: str) -> str:
     """Colored status pill for a task state (handles 'failed: ...' too)."""
     base = "failed" if str(state).startswith("failed") else str(state)
     cls = {"done": "st-done", "failed": "st-failed", "running": "st-running",
-           "queued": "st-queued", "wrapup": "st-wrapup",
+           "queued": "st-queued", "wrapup": "st-wrapup", "capped": "st-capped",
            "interrupted": "st-interrupted"}.get(base, "st")
     label = _STATUS_LABEL.get(base, "✕ error" if base == "failed" else base)
     return f"<span class='st {cls}'>{label}</span>"
@@ -745,19 +793,120 @@ def _task_health(t: dict) -> dict:
 
 def _reconcile_orphans():
     """On startup, any task the DB still thinks is running/wrapup but which this
-    process is not actually running (e.g. after a crash/restart) is marked
-    'interrupted' so it can be restarted and continued."""
+    process is not running was cut off by an UNCLEAN stop (crash, kill, OOM). A
+    clean stop marks its tasks itself (_mark_active_for_resume). Mark it
+    'capped' if it had used its budget, else 'interrupted' so it can be
+    restarted and continued."""
     try:
         db = g()
         for t in db.tasks_by_status(["running", "wrapup"]):
-            if RUN_STATE.get(t["id"]) not in ("running", "queued"):
-                db.set_task_status(t["id"], "interrupted")
-                LOG.warning("recovered orphaned task — %s", logkit.kv(
-                    task=t["id"][:8], title=t["title"],
-                    note="was 'running' in DB but not active; marked interrupted — "
-                         "restart to continue where it left off"))
+            if RUN_STATE.get(t["id"]) in ("running", "queued"):
+                continue
+            new = "capped" if Graph.budget_spent(t) else "interrupted"
+            db.set_task_status(t["id"], new)
+            LOG.warning("recovered orphaned task — %s", logkit.kv(
+                task=t["id"][:8], title=t["title"], status=new,
+                note=f"was '{t['status']}' in DB but not active (the service stopped "
+                     f"uncleanly: crash/kill); marked {new} — restart to continue "
+                     f"where it left off"))
     except Exception as e:
-        LOG.error("orphan reconcile failed — %s", logkit.kv(error=str(e)), exc_info=True)
+        LOG.error("orphan reconcile failed — %s", logkit.kv(
+            error=str(e), hint="check DB access/permissions"), exc_info=True)
+
+
+# ---- Clean shutdown + resume after restart ----------------------------------
+# On SIGTERM/SIGINT (systemd stop/restart, an upgrade, Ctrl-C) the running task is
+# marked 'interrupted' and it + the queue are recorded in the DB (resume_pending,
+# resume_rank: 0 = was running, 1..n = queue order). On the next start, if
+# auto-resume is on, they are re-queued in that order. Only tasks a CLEAN stop
+# recorded are resumed: a crash is never auto-retried (it could be the task's fault).
+
+def _auto_resume_enabled() -> bool:
+    env = os.environ.get("ARTEXNX_AUTO_RESUME", "").strip().lower()
+    if env in ("0", "false", "no", "off"):
+        return False
+    if env in ("1", "true", "yes", "on"):
+        return True
+    return bool(uisettings.load_settings(CFG).get("auto_resume_tasks", True))
+
+
+def _mark_active_for_resume() -> list[str]:
+    """Record the running task (rank 0) and the queue (rank 1..n) for resume and
+    mark the running one interrupted. Returns the recorded task ids."""
+    with _QLOCK:
+        running = [t for t, st in RUN_STATE.items() if st == "running"]
+        queued = [t for t in _QUEUED if t not in running]
+    db = g()
+    order = [(t, 0) for t in running] + [(t, i) for i, t in enumerate(queued, 1)]
+    for tid, rank in order:
+        if rank == 0:
+            db.set_task_status(tid, "interrupted")
+        db.mark_for_resume(tid, rank)
+    if order:
+        LOG.warning("service stopping; tasks recorded for resume — %s", logkit.kv(
+            running=",".join(t[:8] for t in running) or "-",
+            queued=",".join(t[:8] for t in queued) or "-",
+            auto_resume=_auto_resume_enabled()))
+    return [t for t, _ in order]
+
+
+def _on_shutdown_signal(signum, _frame):
+    if _SHUTTING_DOWN.is_set():
+        return
+    _SHUTTING_DOWN.set()
+    try:
+        _mark_active_for_resume()
+    except Exception as e:
+        LOG.error("could not record tasks on shutdown — %s", logkit.kv(
+            signal=signum, error=str(e),
+            hint="running tasks will be recovered as 'interrupted' on next start "
+                 "but not auto-resumed; check DB access/permissions"), exc_info=True)
+    raise SystemExit(0)
+
+
+def _resume_after_restart() -> list[str]:
+    """Re-queue tasks a clean stop recorded (if auto-resume is on). Returns the
+    re-queued task ids. Markers are always cleared so nothing resumes twice."""
+    try:
+        db = g()
+        pending = db.pending_resumes()
+        if not pending:
+            return []
+        auto = _auto_resume_enabled()
+        resumed, skipped = [], []
+        for t in pending:
+            tid = t["id"]
+            db.clear_resume(tid)
+            if t["resume_rank"] == 0:
+                # Was running at the stop. If it reached a final state in the
+                # instant before the stop, leave it. A 'failed' here is the stop
+                # killing its LLM/tool subprocess, not a real failure.
+                if t["status"] in ("done", "capped"):
+                    continue
+                if t["status"] != "interrupted":
+                    db.set_task_status(tid, "interrupted")
+            if not auto:
+                skipped.append(tid)
+                continue
+            db.reset_claimed_intents(tid)
+            enqueue_task(tid)
+            resumed.append(tid)
+        if resumed:
+            _ensure_worker()
+            LOG.warning("resumed tasks after restart — %s", logkit.kv(
+                tasks=",".join(t[:8] for t in resumed),
+                note="re-queued in their previous order (auto-resume is on)"))
+        if skipped:
+            LOG.warning("tasks not resumed after restart — %s", logkit.kv(
+                tasks=",".join(t[:8] for t in skipped),
+                hint="auto-resume is off (Settings or ARTEXNX_AUTO_RESUME); "
+                     "use Restart / continue on each task"))
+        return resumed
+    except Exception as e:
+        LOG.error("resume after restart failed — %s", logkit.kv(
+            error=str(e), hint="check DB access/permissions; restart tasks manually"),
+            exc_info=True)
+        return []
 
 
 def _watchdog_loop():
@@ -788,6 +937,7 @@ def _ensure_watchdog():
     if not _watch_started:
         _watch_started = True
         _reconcile_orphans()
+        _resume_after_restart()
         threading.Thread(target=_watchdog_loop, daemon=True).start()
 
 
@@ -830,8 +980,15 @@ TIP = {
                       "other branches (e.g. alpha/beta) appear here automatically. "
                       "Switching to an older version is allowed."),
     "update_when": ("Apply now, or pick a date/time (your browser's time zone). A scheduled "
-                    "update starts within a minute of that time; running tasks are "
-                    "interrupted and can be restarted afterwards."),
+                    "update starts within a minute of that time. Running and queued tasks are "
+                    "interrupted; with 'Resume tasks after a restart' on (Settings) "
+                    "they are re-queued automatically once the service is back."),
+    "auto_resume": ("When the service stops cleanly (an upgrade, a systemd restart, "
+                    "Ctrl-C), the running task and the queue are remembered. With this "
+                    "on, they are re-queued in the same order when the service starts "
+                    "again and continue where they left off. A crash is never "
+                    "auto-resumed. The ARTEXNX_AUTO_RESUME=0/1 environment variable "
+                    "overrides this."),
     "auth_user": "The username required to sign in to this WebUI.",
     "auth_pass": "The new password. Stored hashed; the plaintext is never saved.",
     "report": ("Generate a shareable report of this task's findings from an "
@@ -919,8 +1076,11 @@ a <b>turn budget</b>.</p>
 <div class="card"><h2>Turns &amp; budgets</h2>
 <p>{TIP['turns']}</p>
 <p>You'll see <code>turns 7/40</code> on a task — that's spent / budget. When the
-budget is hit the task enters a forced wrap-up rather than stopping abruptly.
-There's also a token budget (total model tokens) that works the same way. Set the
+budget is hit the task stops cleanly between steps and is marked <b>capped</b>
+(it also ends as capped if it reaches the planner-round limit). That's different
+from <b>completed</b>, which means the planner proved the goal or ran out of things to
+test. <b>Restart / continue</b> on a capped task adds 20 turns and picks up where it
+stopped. There's also a token budget (total model tokens) that works the same way. Set the
 turn budget when you create a task; raise it for broader targets, lower it to keep
 runs short and cheap.</p></div>
 
@@ -1089,6 +1249,7 @@ STRUCTURAL_CSS = """
  .st-running{color:var(--accent);border-color:var(--accent)}
  .st-queued,.st-wrapup{color:var(--warn);border-color:var(--warn)}
  .st-interrupted{color:var(--warn);border-color:var(--warn)}
+ .st-capped{color:var(--muted);border-color:var(--muted)}
  .hint{display:inline-block;width:15px;height:15px;line-height:15px;text-align:center;
    border-radius:50%;background:var(--ghost);color:var(--muted);font-size:10px;
    cursor:help;border:1px solid var(--line);vertical-align:middle;margin-left:4px}
@@ -1299,11 +1460,11 @@ BASE = """
    markLive();
  }
  var STATUS_LABEL={created:'created',queued:'● queued',running:'● running',
-   wrapup:'wrapping up',done:'✓ completed',interrupted:'⚠ interrupted'};
+   wrapup:'wrapping up',done:'✓ completed',capped:'◼ capped',interrupted:'⚠ interrupted'};
  function stBadge(state){
    var base=(''+state).indexOf('failed')===0?'failed':(''+state);
    var cls={done:'st-done',failed:'st-failed',running:'st-running',queued:'st-queued',
-     wrapup:'st-wrapup',interrupted:'st-interrupted'}[base]||'st';
+     wrapup:'st-wrapup',capped:'st-capped',interrupted:'st-interrupted'}[base]||'st';
    var label=STATUS_LABEL[base]||(base==='failed'?'✕ error':base);
    return '<span class="st '+cls+'">'+esc(label)+'</span>';
  }
@@ -2205,7 +2366,7 @@ def task_view(tid):
     t = db.get_task(tid)
     if not t:
         flash("No such task."); return redirect(url_for("tasks"))
-    state = RUN_STATE.get(tid, t["status"])
+    state = _task_state(t)
     intents = db.list_intents(tid)
     facts = db.list_facts(tid)
     findings = db.list_findings(tid)
@@ -2222,7 +2383,7 @@ def task_view(tid):
         "<tr><td colspan=4 class='muted'>none yet</td></tr>"
 
     health = _task_health(t)
-    has_progress = (t["status"] in ("done", "failed", "interrupted", "wrapup")
+    has_progress = (t["status"] in ("done", "capped", "failed", "interrupted", "wrapup")
                     or bool(intents) or bool(facts))
     if has_progress:
         # Restart = continue where it left off (re-queues in-flight intents).
@@ -3859,7 +4020,23 @@ def settings():
       </div>
     </div>"""
 
-    body = org_card + _update_card() + f"""
+    env_ar = os.environ.get("ARTEXNX_AUTO_RESUME", "").strip()
+    ar_note = (f"<div class='muted'>Overridden by <code>ARTEXNX_AUTO_RESUME={_html_escape(env_ar)}"
+               f"</code> in the service environment (currently "
+               f"<b>{'on' if _auto_resume_enabled() else 'off'}</b>).</div>" if env_ar else "")
+    tasks_card = f"""
+    <div class="card"><h2>Tasks
+      <span class="hint" title="{TIP['auto_resume']}">?</span></h2>
+      <form method="post" action="{url_for('settings_tasks')}" class="inline">
+        <label style="display:inline"><input type="checkbox" name="auto_resume_tasks"
+          value="1" style="width:auto" {'checked' if s.get('auto_resume_tasks', True) else ''}>
+          Resume tasks after a restart (upgrade / service restart)</label>
+        <button class="btn ghost sm">Save</button>
+      </form>
+      {ar_note}
+    </div>"""
+
+    body = org_card + tasks_card + _update_card() + f"""
     <div class="card"><h2>Authentication
       <span class="hint" title="{TIP['auth']}">?</span></h2>
       <div class="muted">Current username: <b>{_display_user()}</b> ·
@@ -4107,6 +4284,14 @@ def settings_org():
     return redirect(url_for("settings"))
 
 
+@app.route("/settings/tasks", methods=["POST"])
+def settings_tasks():
+    on = svc_set_auto_resume(request.form.get("auto_resume_tasks") == "1")
+    flash("Tasks will be resumed after a restart." if on else
+          "Tasks will NOT be resumed after a restart; restart them manually.")
+    return redirect(url_for("settings"))
+
+
 @app.route("/settings/logo", methods=["POST"])
 def settings_org_logo():
     f = request.files.get("logo")
@@ -4312,6 +4497,9 @@ if __name__ == "__main__":
             "        Set a password:  python3 scripts/reset-auth.py --user NAME "
             "--password PASS\n"
             "        or set ARTEXNX_WEB_PASSWORD, or bind to 127.0.0.1.\n" % bind)
+    import signal
+    signal.signal(signal.SIGTERM, _on_shutdown_signal)
+    signal.signal(signal.SIGINT, _on_shutdown_signal)
     _ensure_worker()
     _ensure_watchdog()
     authmsg = ("auth: ON (user=%s)" % _display_user()) if _auth_required() \

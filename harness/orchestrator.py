@@ -29,7 +29,7 @@ import logkit
 import playbooks
 import storage
 import uisettings
-from agents.llm import ClaudeDriver, LLMError
+from agents.llm import ClaudeDriver, LLMError, LLMRateLimitError
 from agents.rules import RuleDriver, classify_llm_action
 from graph import Graph
 from scope import ScopeGate
@@ -258,6 +258,17 @@ class Engine:
             """)
             try:
                 decision, res = self.llm.decide(system, user)
+            except LLMRateLimitError as e:
+                # Subscription usage/rate limit after retries were exhausted. Don't
+                # burn the rest of the intent's turns hammering it; stop this intent.
+                # The next planner round will see the same limit and pause the task.
+                _log(f"worker LLM rate-limited: {e}")
+                log.warning("worker reasoning rate-limited — %s",
+                            logkit.kv(task=task_id[:8], intent=intent["id"][:8],
+                                      turn=turn + 1, error=str(e),
+                                      hint="reasoning subscription usage/rate limit; "
+                                           "task will pause and can be resumed later"))
+                break
             except LLMError as e:
                 _log(f"worker LLM error: {e}")
                 log.error("worker reasoning failed — %s",
@@ -454,12 +465,26 @@ class Engine:
         for rnd in range(self.cfg.max_planner_rounds):
             turns_left, tokens_left = self.g.budget_left(task_id)
             if turns_left <= 0 or tokens_left <= 0:
-                _log("budget exhausted -> wrap-up")
-                self.g.set_task_status(task_id, "wrapup")
+                # Stopped by the task's OWN turn/token budget. 'capped' is a final
+                # state (restart tops the budget up). Not to be confused with LLM
+                # subscription exhaustion, which is a separate concern.
+                _log("budget exhausted -> capped")
+                self.g.set_task_status(task_id, "capped")
                 break
             _log(f"planner round {rnd+1} (budget turns left={turns_left})")
             try:
                 decision = self.run_planner(task_id)
+            except LLMRateLimitError as e:
+                # Reasoning subscription usage/rate limit (retries already
+                # exhausted in the driver). Pause the task rather than marking it a
+                # crash: 'interrupted' is non-final and auto-resume re-queues it.
+                _log(f"planner LLM rate-limited -> interrupted: {e}")
+                log.warning("planner reasoning rate-limited — %s", logkit.kv(
+                    task=task_id[:8], round=rnd + 1, error=str(e),
+                    hint="reasoning subscription usage/rate limit; task paused as "
+                         "'interrupted' and can be resumed when quota returns"))
+                self.g.set_task_status(task_id, "interrupted")
+                return {"status": "interrupted", "error": str(e)}
             except LLMError as e:
                 _log(f"planner LLM error: {e}")
                 log.error("planner reasoning failed — %s", logkit.kv(
@@ -487,7 +512,10 @@ class Engine:
                 if turns_left <= 0:
                     break
         else:
-            self.g.set_task_status(task_id, "done")
+            # Ran out of planner rounds (max_planner_rounds) without the planner
+            # declaring the goal proved/done: a limit stopped it, so 'capped'.
+            _log("planner round limit reached -> capped")
+            self.g.set_task_status(task_id, "capped")
 
         final = self.g.get_task(task_id)
         return {

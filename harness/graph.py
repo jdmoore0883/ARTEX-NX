@@ -87,7 +87,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     company_id  TEXT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
     title       TEXT NOT NULL,
     goal        TEXT NOT NULL,
-    status      TEXT NOT NULL DEFAULT 'created',  -- created|running|wrapup|done|failed|stopped
+    status      TEXT NOT NULL DEFAULT 'created',  -- created|running|done|capped|failed|stopped|interrupted
     budget_turns   INTEGER NOT NULL DEFAULT 40,
     budget_tokens  INTEGER NOT NULL DEFAULT 1500000,
     spent_turns    INTEGER NOT NULL DEFAULT 0,
@@ -279,6 +279,28 @@ class Graph:
         tcols = {r["name"] for r in self._conn.execute("PRAGMA table_info(traces)")}
         if "args" not in tcols:
             self._conn.execute("ALTER TABLE traces ADD COLUMN args TEXT DEFAULT '{}'")
+        # Resume-after-restart markers (set on a clean service stop; see the WebUI).
+        kcols = {r["name"] for r in self._conn.execute("PRAGMA table_info(tasks)")}
+        for name, ddl in (("resume_pending", "INTEGER NOT NULL DEFAULT 0"),
+                          ("resume_rank", "INTEGER NOT NULL DEFAULT 0")):
+            if name not in kcols:
+                self._conn.execute(f"ALTER TABLE tasks ADD COLUMN {name} {ddl}")
+        # Before 0.29.0 a budget-exhausted task was left in 'wrapup' forever, and
+        # a restart then turned it into 'interrupted'. Both mean "stopped by its
+        # own budget" -> 'capped'. Idempotent: only budget-spent rows match.
+        # Graph() is built per request, so read first and only write when needed.
+        cond = ("status='wrapup' OR (status='interrupted' AND "
+                "(spent_turns>=budget_turns OR spent_tokens>=budget_tokens))")
+        self.migrated_capped = 0
+        if self._conn.execute(f"SELECT 1 FROM tasks WHERE {cond} LIMIT 1").fetchone():
+            cur = self._conn.execute(f"UPDATE tasks SET status='capped' WHERE {cond}")
+            self.migrated_capped = cur.rowcount or 0
+        if self.migrated_capped:
+            import logkit  # local: graph.py is otherwise logging-free
+            logkit.get_logger().warning("repaired task statuses — %s", logkit.kv(
+                capped=self.migrated_capped,
+                note="budget-exhausted tasks left as 'wrapup'/'interrupted' by "
+                     "older versions are now 'capped'"))
 
     # ------- low level -------
     @contextmanager
@@ -530,6 +552,29 @@ class Graph:
         q = ",".join("?" * len(statuses))
         return [dict(r) for r in self.q(
             f"SELECT * FROM tasks WHERE status IN ({q})", statuses)]
+
+    @staticmethod
+    def budget_spent(task: dict) -> bool:
+        """True if the task has used up its own turn or token budget."""
+        return (task.get("spent_turns", 0) >= task.get("budget_turns", 0)
+                or task.get("spent_tokens", 0) >= task.get("budget_tokens", 0))
+
+    # ------- resume after a service restart -------
+    def mark_for_resume(self, task_id: str, rank: int) -> None:
+        """Remember that a clean shutdown stopped this task (rank 0 = the one that
+        was running, 1..n = queue order) so the next start can re-queue it."""
+        with self.tx() as c:
+            c.execute("UPDATE tasks SET resume_pending=1,resume_rank=? WHERE id=?",
+                      (int(rank), task_id))
+
+    def pending_resumes(self) -> list[dict]:
+        return [dict(r) for r in self.q(
+            "SELECT * FROM tasks WHERE resume_pending=1 ORDER BY resume_rank, updated_at")]
+
+    def clear_resume(self, task_id: str) -> None:
+        with self.tx() as c:
+            c.execute("UPDATE tasks SET resume_pending=0,resume_rank=0 WHERE id=?",
+                      (task_id,))
 
     def frontier_count(self, task_id: str) -> int:
         r = self.one("SELECT COUNT(*) n FROM intents WHERE task_id=? AND status='frontier'",

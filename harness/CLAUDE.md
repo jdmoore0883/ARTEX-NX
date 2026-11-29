@@ -58,13 +58,30 @@ them to `--exclude` (nmap) / `-exclude-hosts` (nuclei). URL exclusions are never
 passed to host/IP tools. When adding a tool with an exclude flag, add it to both
 `TOOL_EXCLUDE_TYPES` (scope) and `build_argv` (agent).
 
-## Task health & restart (0.13)
+## Task statuses, health & restart
 
-Orphaned "running" tasks (after a crash) are reconciled to `interrupted` on
-startup (`_reconcile_orphans`); a watchdog logs stalls (no progress past
-`ARTEXNX_STALL_SECONDS`). Restart/continue (`restart_task`) calls
+**Final statuses** (`orchestrator.run_task` must end in one, never leave
+`running`): `done` (goal proved, or planner done with an empty frontier),
+`capped` (the task's OWN turn/token budget or `max_planner_rounds` ran out),
+`failed` (LLM error / crash), `interrupted` (service stopped mid-run). `wrapup`
+is legacy (pre-0.29) and is migrated to `capped` in `Graph._migrate`. Keep the
+word **"exhausted"** free: it's reserved for future LLM-subscription token
+monitoring, which is a different thing from a task's budget.
+
+The **DB status is the source of truth**. WebUI `RUN_STATE` only holds live
+`queued`/`running`; `_task_state()` ignores anything else in it.
+
+Clean stop (SIGTERM/SIGINT → `_on_shutdown_signal`) marks the running task
+`interrupted` and records it + the queue in `tasks.resume_pending/resume_rank`
+(rank 0 = was running). On start, `_reconcile_orphans` marks tasks an UNCLEAN
+stop left `running` as `interrupted` (or `capped` if budget spent), then
+`_resume_after_restart` re-queues recorded tasks in order when auto-resume is on
+(Settings, `uisettings.auto_resume_tasks`, default on; `ARTEXNX_AUTO_RESUME`
+overrides). Crashed tasks are never auto-resumed. A watchdog logs stalls (no
+progress past `ARTEXNX_STALL_SECONDS`). Restart/continue (`restart_task`) calls
 `reset_claimed_intents` (claimed→frontier) + `extend_budget` if exhausted, then
 enqueues — the engine resumes from graph state, it does not restart from zero.
+Tests: `tests/test_task_status.py`.
 
 ## Gotchas
 

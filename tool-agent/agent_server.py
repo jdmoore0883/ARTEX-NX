@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -101,6 +102,13 @@ def build_argv(tool: str, args: dict) -> tuple[list[str], dict | None]:
         return (["subfinder", "-silent", "-d", target, *f], None)
     if tool == "whatweb":
         return (["whatweb", "--color=never", target, *f], None)
+    if tool == "dig":
+        # Record type(s): list, or comma/space separated string. Keep only
+        # well-formed type tokens so nothing can smuggle in a dig option.
+        rtypes = args.get("type") or args.get("record") or "A"
+        raw = rtypes if isinstance(rtypes, list) else str(rtypes).replace(",", " ").split()
+        types = [str(t).upper() for t in raw if re.fullmatch(r"[A-Za-z]{1,10}", str(t))]
+        return (["dig", "+nocmd", "+noall", "+answer", target, *(types or ["A"]), *f], None)
     if tool == "dalfox":
         return (["dalfox", "url", target, *f], None)
     if tool == "sqlmap":
@@ -161,7 +169,82 @@ def parse_curl_evidence(stdout: str, spec: dict) -> dict:
     return out
 
 
+def _host_port(target: str, default_port: int = 443) -> tuple[str, int]:
+    """Pull host + port out of a URL, host:port, or bare host."""
+    t = (target or "").strip()
+    if "://" in t:
+        t = t.split("://", 1)[1]
+    t = t.split("/", 1)[0].split("?", 1)[0]          # drop any path/query
+    port = default_port
+    if t.startswith("["):                             # [ipv6]:port literal
+        host, _, rest = t[1:].partition("]")
+        rest = rest.lstrip(":")
+        if rest.isdigit():
+            port = int(rest)
+    elif t.count(":") == 1:
+        host, _, p = t.partition(":")
+        if p.isdigit():
+            port = int(p)
+    else:
+        host = t
+    return host, port
+
+
+def _fetch_tls_cert(host: str, port: int) -> dict:
+    """Fetch the server's leaf certificate and parse it, without a shell.
+
+    Two vetted argv invocations (no shell, no interpolation of untrusted text into
+    a command string): `openssl s_client` to capture the PEM, then `openssl x509`
+    fed that PEM on stdin. Empty stdin ("") gives s_client an immediate EOF so it
+    doesn't hang waiting for request data after the handshake.
+    """
+    start = time.time()
+    s_argv = ["openssl", "s_client", "-connect", f"{host}:{port}",
+              "-servername", host]
+    def dur() -> int:
+        return int((time.time() - start) * 1000)
+    try:
+        s = subprocess.run(s_argv, input="", capture_output=True, text=True,
+                           timeout=min(TIMEOUT, 60), check=False)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": f"tls handshake timeout to {host}:{port}",
+                "argv": s_argv, "stdout": "", "stderr": "", "exit_code": -1,
+                "duration_ms": dur()}
+    m = re.search(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----",
+                  s.stdout, re.DOTALL)
+    if not m:
+        detail = ((s.stderr or s.stdout).strip() or "no certificate")[:500]
+        return {"ok": False, "error": f"no certificate from {host}:{port}: {detail}",
+                "argv": s_argv, "stdout": s.stdout[:4000], "stderr": s.stderr[:4000],
+                "exit_code": s.returncode, "duration_ms": dur()}
+    x_argv = ["openssl", "x509", "-noout", "-subject", "-issuer", "-dates",
+              "-ext", "subjectAltName"]
+    try:
+        x = subprocess.run(x_argv, input=m.group(0), capture_output=True, text=True,
+                           timeout=30, check=False)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "openssl x509 parse timeout", "argv": x_argv,
+                "stdout": "", "stderr": "", "exit_code": -1, "duration_ms": dur()}
+    return {"ok": True, "argv": [*s_argv, "|", *x_argv],
+            "stdout": x.stdout[:400000], "stderr": x.stderr[:50000],
+            "exit_code": x.returncode, "duration_ms": dur(), "error": ""}
+
+
 def run_tool(tool: str, args: dict) -> dict:
+    if tool == "tls-cert":
+        host, port = _host_port(str(args.get("target", "")), 443)
+        raw_port = args.get("port")
+        if isinstance(raw_port, (int, str)) and str(raw_port).isdigit():
+            port = int(raw_port)
+        if not host:
+            return {"ok": False, "error": "missing target", "argv": [], "stdout": "",
+                    "stderr": "", "exit_code": -1, "duration_ms": 0}
+        if shutil.which("openssl") is None:
+            return {"ok": False, "error": "openssl not installed on this host",
+                    "argv": ["openssl"], "stdout": "", "stderr": "", "exit_code": 127,
+                    "duration_ms": 0}
+        return _fetch_tls_cert(host, port)
+
     try:
         argv, traffic_spec = build_argv(tool, args)
     except (PermissionError, ValueError) as e:
@@ -194,7 +277,8 @@ def run_tool(tool: str, args: dict) -> dict:
 
 
 AVAILABLE_TOOLS = ["nmap", "httpx", "nuclei", "katana", "ffuf", "dalfox",
-                   "sqlmap", "curl", "subfinder", "whatweb"] + (["bash"] if ALLOW_BASH else [])
+                   "sqlmap", "curl", "subfinder", "whatweb", "dig",
+                   "tls-cert"] + (["bash"] if ALLOW_BASH else [])
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -221,8 +305,11 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/health":
             if not self._auth_ok():
                 return self._send(401, {"error": "unauthorized"})
+            # tls-cert isn't a binary of its own — it's available when openssl is.
             installed = [t for t in AVAILABLE_TOOLS
-                         if t == "bash" or shutil.which(t)]
+                         if t == "bash"
+                         or (t == "tls-cert" and shutil.which("openssl"))
+                         or shutil.which(t)]
             return self._send(200, {"ok": True, "version": VERSION, "tools": installed,
                                     "bash_enabled": ALLOW_BASH})
         self._send(404, {"error": "not found"})

@@ -10,8 +10,10 @@ Flask UI: targets CRUD + tasks + findings + reports + playbooks + logs + Setting
 - **Live updates** via JSON polling (`/api/task|tasks|findings`) patching the DOM in
   place (`POLL` var + poller in `BASE`).
 - **Runs are SERIALIZED** through one worker thread + a queue
-  (`enqueue_task` / `_run_worker_loop`); `RUN_STATE` tracks state. `RUN_STATE` is
-  in-memory only (resets on restart) while the DB holds the durable task status.
+  (`enqueue_task` / `_run_worker_loop` → `_run_one`). `RUN_STATE` is in-memory
+  and holds ONLY live `queued`/`running`; a finished run is removed from it and
+  its status comes from the DB (source of truth). Clean stop/resume:
+  `harness/CLAUDE.md` "Task statuses, health & restart".
 - Tooltips in the `TIP` dict; `HELP_BODY` is `/help`.
 - Auth via `harness/webauth.py` (`_check_auth`). `scripts/reset-auth.py` sets/updates
   the WebUI user+password (flags or interactive); no restart needed.

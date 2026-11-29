@@ -1,6 +1,7 @@
 """
 Operator-adjustable runtime settings for ARTEX-NX (separate from the static
-config.json). Currently: log level and log retention. Stored as JSON next to the
+config.json): log level/retention, org branding, task auto-resume and
+playbook automation defaults. Stored as JSON next to the
 database so the WebUI and CLI agree. Stdlib only.
 """
 
@@ -16,6 +17,8 @@ DEFAULTS = {
     "org_name": "",              # operator / testing firm name (for reports)
     "org_logo_path": "",
     "org_logo_mime": "",
+    # Re-queue tasks that a clean service stop (upgrade/restart) interrupted.
+    "auto_resume_tasks": True,
     # ----- Playbooks engine: GLOBAL automation defaults -----
     # A target inherits these unless it overrides them (playbook_settings table).
     "pb_mode": "suggest",                 # off | suggest | assist | auto
@@ -60,6 +63,7 @@ def load_settings(cfg: dict) -> dict:
         s["log_retention_days"] = max(1, min(3650, int(s["log_retention_days"])))
     except (TypeError, ValueError):
         s["log_retention_days"] = 14
+    s["auto_resume_tasks"] = bool(s.get("auto_resume_tasks", True))
     s = sanitize_pb(s)
     return s
 

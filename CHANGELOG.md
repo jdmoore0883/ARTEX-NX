@@ -4,6 +4,57 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.30.0 — 2026-11-29
+
+- **Fix: reasoning failures are no longer logged with a blank message.**
+  `claude -p --output-format json` reports errors in its stdout envelope
+  (`is_error`/`subtype`/`result`), often with an empty stderr and sometimes a
+  zero exit code. The driver only read stderr, so the real reason was discarded
+  (`reasoning command failed (1): `). It now parses the envelope and surfaces the
+  envelope result/subtype (falling back to stderr, then stdout), and detects the
+  `is_error` flag even on a zero exit (`harness/agents/llm.py`).
+- **New: transient usage/rate limits are retried with exponential backoff**
+  instead of instantly failing the turn. Tunable via `ARTEXNX_LLM_RETRIES`
+  (default 3), `ARTEXNX_LLM_BACKOFF` (base seconds, default 5),
+  `ARTEXNX_LLM_BACKOFF_CAP` (default 120), and `ARTEXNX_LLM_MIN_INTERVAL`
+  (stagger between call starts, default 0).
+- **New error type `LLMRateLimitError`** (subclass of `LLMError`). A persistent
+  subscription usage/rate limit now **pauses** the task as `interrupted`
+  (resumable) rather than marking it `failed`; workers stop the current intent
+  instead of burning its remaining turns hammering the limit.
+- **New tools `dig` and `tls-cert`.** `dig{target,type?,flags?}` does DNS
+  lookups; `tls-cert{target,port?}` fetches and parses the server certificate
+  (subject/issuer/validity/SANs) via two shell-free `openssl` invocations. Both
+  are scope-gated and allowlisted — the worker previously reached for the
+  disabled `bash` tool to run these by hand.
+
+## 0.29.0 — 2026-11-29
+
+- **Fix: finished tasks no longer come back as "interrupted" after an upgrade
+  or restart.** A task that used up its budget was left in the DB as `wrapup`
+  forever. The WebUI showed "completed" from in-memory state only, so after a
+  restart the startup recovery saw `wrapup` and marked the task `interrupted`.
+- **New final status `capped`** (badge "◼ capped"): the task stopped because
+  its own turn/token budget, or the planner-round limit, ran out. `done` now
+  only means the goal was proved or the planner ran out of things to test.
+  Restart / continue on a capped task tops the budget up and carries on.
+- **One-time repair** on startup: tasks left as `wrapup`, and `interrupted`
+  tasks whose budget is spent, become `capped` (logged as "repaired task
+  statuses"). Tasks that really were cut off mid-run stay `interrupted`.
+- **The DB is the source of truth for task status.** `RUN_STATE` now holds only
+  live `queued`/`running`. A run that crashes is marked `failed` in the DB, not
+  just in memory, and a run that ends without a final status is logged and
+  marked `failed`.
+- **Clean shutdown + auto-resume.** On SIGTERM/SIGINT (systemd stop/restart,
+  upgrades, Ctrl-C) the running task is marked `interrupted` and it and the
+  queue are recorded in the DB (`tasks.resume_pending`, `resume_rank`). On the
+  next start they are re-queued in the same order. New setting **Settings →
+  Tasks → Resume tasks after a restart** (default **on**;
+  `PATCH /api/v1/settings/tasks`; `ARTEXNX_AUTO_RESUME=0|1` overrides it).
+  Tasks cut off by a crash or kill are never auto-resumed.
+- New `tests/` regression suite (`python3 -m unittest discover -s tests`) with a
+  stub reasoner. It needs no network or `claude` login.
+
 ## 0.28.1 — 2026-11-29
 
 - **Python 3.11+ is now the documented and enforced minimum.** The harness
