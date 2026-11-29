@@ -35,7 +35,7 @@ import shutil
 import subprocess
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+
 
 def _version() -> str:
     # VERSION lives at the project root, one level up from this file.
@@ -176,7 +176,8 @@ def run_tool(tool: str, args: dict) -> dict:
 
     start = time.time()
     try:
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT)
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT,
+                              check=False)   # tool exit code is reported, not raised
         dur = int((time.time() - start) * 1000)
         result = {
             "ok": True, "argv": argv, "stdout": proc.stdout[:400000],

@@ -21,8 +21,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import playbooks  # noqa: E402
-from tools import TOOL_CATALOGUE  # noqa: E402
+import playbooks
+from tools import TOOL_CATALOGUE
 
 
 def promote(cfg: dict, db, signature: str, tool: str, args_sig: str,

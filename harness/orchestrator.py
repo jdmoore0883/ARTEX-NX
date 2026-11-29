@@ -21,20 +21,19 @@ import sys
 import textwrap
 import uuid
 from dataclasses import dataclass
-from typing import Optional
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from graph import Graph  # noqa: E402
-from scope import ScopeGate  # noqa: E402
-from tools import ToolAgentClient, ToolDispatcher, TOOL_CATALOGUE  # noqa: E402
-from agents.llm import ClaudeDriver, LLMError  # noqa: E402
-from agents.rules import RuleDriver, classify_llm_action  # noqa: E402
-import logkit  # noqa: E402
-import storage  # noqa: E402
-import uisettings  # noqa: E402
-import playbooks  # noqa: E402
-import learning  # noqa: E402
+import learning
+import logkit
+import playbooks
+import storage
+import uisettings
+from agents.llm import ClaudeDriver, LLMError
+from agents.rules import RuleDriver, classify_llm_action
+from graph import Graph
+from scope import ScopeGate
+from tools import ToolAgentClient, ToolDispatcher
 
 log = logkit.get_logger()
 
@@ -177,7 +176,7 @@ class Engine:
                 elif t == "done":
                     if outcome != "dispatched":
                         outcome = "done"
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 log.error("planner action skipped — %s", logkit.kv(
                     task=task_id[:8], action=t, error=str(e)), exc_info=True)
         return outcome
@@ -188,7 +187,7 @@ class Engine:
             return RuleDriver([])
         try:
             rules = playbooks.load_rules(self.cfg_dict, automation["pb_enabled_packs"])
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             log.error("playbook load failed — %s", logkit.kv(
                 error=str(e), hint="check the playbooks/ folder for a malformed pack"),
                 exc_info=True)
@@ -318,7 +317,7 @@ class Engine:
                             title=act.get("title", "finding")))
                     elif tp == "done":
                         done = True
-                except Exception as e:  # noqa: BLE001
+                except Exception as e:
                     log.error("worker action skipped — %s", logkit.kv(
                         task=task_id[:8], intent=intent["id"][:8], action=tp,
                         error=str(e)), exc_info=True)
@@ -333,7 +332,7 @@ class Engine:
                 if promoted:
                     _log(f"auto-promoted {len(promoted)} playbook rule(s): "
                          f"{', '.join(promoted)}")
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 log.error("auto-promotion failed — %s", logkit.kv(error=str(e)),
                           exc_info=True)
 

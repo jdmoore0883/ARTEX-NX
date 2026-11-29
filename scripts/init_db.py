@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Initialise the ARTEX-NX database (creates schema). Idempotent."""
-import os, sys
+import os
+import sys
+
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "harness"))
 from config import load_config
 from graph import Graph

@@ -32,6 +32,7 @@ set -euo pipefail
 SCRIPT_PATH="${BASH_SOURCE[0]:-}"
 DEFAULT_REPO="jdmoore0883/ARTEX-NX"
 INSTALLED_MARKER=".artexnx-installed"
+MIN_PYTHON="3.11"   # stdlib tomllib (harness/playbooks.py); keep in sync with docs/INSTALL.md
 
 say()  { echo "==> $*"; }
 warn() { echo "!! $*" >&2; }
@@ -361,6 +362,20 @@ install_base_pkgs() {
   say "Installing base packages (apt)"
   apt-get update -y </dev/null || true
   apt-get install -y python3 python3-pip git curl "$@" </dev/null 2>/dev/null || true
+  ensure_python
+}
+
+# The services run /usr/bin/python3 (see the ExecStart lines), so that is the
+# interpreter that must be new enough — not whatever `python3` is first on PATH.
+ensure_python() {
+  local py=/usr/bin/python3 ver
+  [[ -x "${py}" ]] || die "${py} not found — install Python ${MIN_PYTHON}+ (apt install python3) and re-run"
+  ver="$("${py}" -c 'import sys; print("%d.%d" % sys.version_info[:2])' </dev/null)" \
+    || die "could not run ${py} — check the Python install and re-run"
+  if ! "${py}" -c "import sys; sys.exit(sys.version_info < tuple(map(int, '${MIN_PYTHON}'.split('.'))))" </dev/null; then
+    die "Python ${MIN_PYTHON}+ is required, but ${py} is ${ver}. Use a distro release that ships it (current Kali, Debian 12+, Ubuntu 24.04+) and re-run."
+  fi
+  say "Python ${ver} (>= ${MIN_PYTHON}) OK"
 }
 
 ensure_flask() {

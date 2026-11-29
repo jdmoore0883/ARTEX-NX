@@ -1,0 +1,26 @@
+# Ruff lint config. Run: ruff check .
+#
+# Minimum supported Python is 3.11 (stdlib `tomllib`; docs/INSTALL.md, and
+# install.sh MIN_PYTHON). Keep these in sync so auto-fixes never emit syntax the
+# supported interpreters can't run.
+target-version = "py311"
+
+[lint]
+# The code base deliberately annotates these with `# noqa`:
+#   E402   imports after a sys.path tweak (scripts / standalone entry points)
+#   BLE001 broad `except Exception` at boundaries that must never crash the loop
+extend-select = ["E402", "BLE001"]
+
+# Rules that conflict with deliberate project conventions:
+ignore = [
+  "G201",     # log.error(..., exc_info=True) IS the logging convention (CLAUDE.md), not log.exception
+  "DTZ005",   # naive datetime.now(): timestamps are intentionally operator-local time
+  "DTZ006",   # same, datetime.fromtimestamp()
+  "DTZ011",   # same, date.today()
+  "EXE001",   # scripts carry a shebang but are run as `python3 script.py`
+  "TRY004",   # validation raises ValueError on purpose; callers catch ValueError
+  "UP031",    # %-formatting kept for SQL "IN (%s)" placeholder lists and a few startup messages
+  "PIE810",   # chained startswith/endswith kept for readability
+  "SIM102",   # nested ifs kept where they mirror the logic being described
+  "RUF046",   # int(round(x)) kept explicit for readers
+]

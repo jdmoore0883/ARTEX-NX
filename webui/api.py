@@ -30,8 +30,9 @@ import dataclasses
 import json
 import os
 import re
+from collections.abc import Callable
 from types import ModuleType
-from typing import Any, Callable
+from typing import Any
 from urllib.parse import urlparse
 
 from flask import Blueprint, Response, request
@@ -1273,7 +1274,7 @@ def get_log_file(name):
         data = M.logkit.read_log_bytes(path)
     except OSError as e:
         raise ApiError(f"Could not read log: {e}", 500)
-    return file_response(data, "text/plain", name[:-3] if name.endswith(".gz") else name)
+    return file_response(data, "text/plain", name.removesuffix(".gz"))
 
 
 # --------------------------------------------------------------------------- #

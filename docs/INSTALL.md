@@ -16,7 +16,7 @@ recommended deployment and the one documented first below. A split deployment
 | Requirement | Why | Install |
 |-------------|-----|---------|
 | **Kali Linux** (or any Debian-based host with the tools) | runs the scanners | — |
-| **Python 3.9+** | harness, agent, WebUI | `apt install python3 python3-pip` |
+| **Python 3.11+** | harness, agent, WebUI (uses stdlib `tomllib`; the installer checks `/usr/bin/python3` and stops if it is older) | `apt install python3 python3-pip` — current Kali, Debian 12+ and Ubuntu 24.04+ ship 3.11+ |
 | **Flask** | WebUI | `apt install python3-flask` (installer handles it) |
 | **Node.js + npm** | to install the Claude Code CLI | `apt install nodejs npm` |
 | **Claude Code CLI** | the **reasoning backend** — drives the agents with no API key, using your Claude subscription | **the installer installs this for you** (official native installer, with npm fallback); or manually `curl -fsSL https://claude.ai/install.sh \| bash` |

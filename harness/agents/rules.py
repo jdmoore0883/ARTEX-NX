@@ -19,11 +19,10 @@ from __future__ import annotations
 import json
 import os
 import sys
-from typing import Optional
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import playbooks as P  # noqa: E402
+import playbooks as P
 
 
 class RuleDriver:
@@ -35,7 +34,7 @@ class RuleDriver:
     def __init__(self, rules: list):
         self.rules = rules or []
 
-    def next_action(self, assets: list, executed: set) -> Optional[dict]:
+    def next_action(self, assets: list, executed: set) -> dict | None:
         """Return a decision dict for the next rule-driven command, or None.
 
         The returned dict carries a `_meta` block the orchestrator uses for

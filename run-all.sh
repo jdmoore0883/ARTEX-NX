@@ -9,14 +9,16 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 CONFIG="${ARTEXNX_CONFIG:-config.json}"
+python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' \
+  || { echo "ARTEX-NX needs Python 3.11+ (found $(python3 -V 2>&1))"; exit 1; }
 [[ -f "$CONFIG" ]] || { echo "No $CONFIG — copy config.example.json and edit it, or run ./install.sh"; exit 1; }
 
 # pull values out of config.json with python (stdlib)
-read -r AGENT_PORT TOKEN DB < <(python3 - "$CONFIG" <<'PY'
+read -r AGENT_PORT TOKEN < <(python3 - "$CONFIG" <<'PY'
 import json,sys,urllib.parse
 c=json.load(open(sys.argv[1]))
 port=urllib.parse.urlparse(c.get("agent_url", c.get("kali_url","http://127.0.0.1:8799"))).port or 8799
-print(port, c.get("agent_token", c.get("kali_token","")), c.get("db_path","data/artexnx.db"))
+print(port, c.get("agent_token", c.get("kali_token","")))
 PY
 )
 

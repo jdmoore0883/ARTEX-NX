@@ -37,4 +37,8 @@ paths:
 - `run-all.sh`: no-systemd foreground launcher.
 - Invariant 6: `claude` auth is per-OS-user, so the `artexnx-web` service runs as
   the invoking user. Credentials live in the service file (mode 600).
+- **Python 3.11+** (stdlib `tomllib`): `install_base_pkgs` calls `ensure_python`, which
+  checks `/usr/bin/python3` (what the units' `ExecStart` runs) against `MIN_PYTHON`
+  and dies otherwise. Keep `MIN_PYTHON`, `ruff.toml` `target-version` and
+  docs/INSTALL.md in sync.
 - Run `shellcheck` on changed `.sh` files.

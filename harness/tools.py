@@ -11,14 +11,11 @@ the tools host playing the role of the execution environment.
 from __future__ import annotations
 
 import json
-import os
-import urllib.request
 import urllib.error
+import urllib.request
 from dataclasses import dataclass
-from typing import Optional
 
-from scope import ScopeGate, ScopeDecision
-
+from scope import ScopeDecision, ScopeGate
 
 # The catalogue the model is told about. The tool agent owns the real argv
 # templates; this list is the planner/worker-visible contract.
@@ -50,7 +47,7 @@ class ToolResult:
     stderr: str
     exit_code: int
     duration_ms: int
-    traffic: Optional[dict] = None   # for HTTP tools: method/url/status/headers/body
+    traffic: dict | None = None   # for HTTP tools: method/url/status/headers/body
     error: str = ""
 
 

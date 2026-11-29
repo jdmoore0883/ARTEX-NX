@@ -23,7 +23,6 @@ import re
 import shlex
 import subprocess
 from dataclasses import dataclass
-from typing import Optional
 
 
 class LLMError(RuntimeError):
@@ -75,7 +74,7 @@ class ClaudeDriver:
     the harness passes the full context every turn, which keeps the audit trail
     explicit and avoids hidden session state."""
 
-    def __init__(self, model: Optional[str] = None, extra_args: Optional[list[str]] = None,
+    def __init__(self, model: str | None = None, extra_args: list[str] | None = None,
                  timeout: int = 1200):
         # ARTEXNX_LLM_CMD overrides everything (local model path).
         self.custom_cmd = os.environ.get("ARTEXNX_LLM_CMD", "").strip()
@@ -99,7 +98,7 @@ class ClaudeDriver:
         try:
             proc = subprocess.run(
                 argv, input=prompt, capture_output=True, text=True,
-                timeout=self.timeout)
+                timeout=self.timeout, check=False)   # non-zero exit handled below
         except FileNotFoundError:
             raise LLMError(
                 f"could not find reasoning command {argv[0]!r}. Install the Claude "

@@ -21,8 +21,9 @@ import os
 import sqlite3
 import time
 import uuid
+from collections.abc import Iterable
 from contextlib import contextmanager
-from typing import Any, Iterable, Optional
+from typing import Any
 
 SCHEMA = r"""
 PRAGMA journal_mode=WAL;
@@ -292,7 +293,7 @@ class Graph:
     def q(self, sql: str, args: Iterable[Any] = ()) -> list[sqlite3.Row]:
         return list(self._conn.execute(sql, tuple(args)))
 
-    def one(self, sql: str, args: Iterable[Any] = ()) -> Optional[sqlite3.Row]:
+    def one(self, sql: str, args: Iterable[Any] = ()) -> sqlite3.Row | None:
         rows = self.q(sql, args)
         return rows[0] if rows else None
 
@@ -310,13 +311,13 @@ class Graph:
     def list_companies(self) -> list[dict]:
         return [dict(r) for r in self.q("SELECT * FROM companies ORDER BY name")]
 
-    def get_company(self, cid: str) -> Optional[dict]:
+    def get_company(self, cid: str) -> dict | None:
         r = self.one("SELECT * FROM companies WHERE id=?", (cid,))
         return dict(r) if r else None
 
-    def set_company_details(self, cid: str, client_name: Optional[str] = None,
-                            logo_path: Optional[str] = None,
-                            logo_mime: Optional[str] = None) -> None:
+    def set_company_details(self, cid: str, client_name: str | None = None,
+                            logo_path: str | None = None,
+                            logo_mime: str | None = None) -> None:
         sets, vals = [], []
         if client_name is not None:
             sets.append("client_name=?"); vals.append(client_name)
@@ -340,8 +341,8 @@ class Graph:
                       (cid, company_id, name, role, 1 if is_primary else 0, now()))
         return cid
 
-    def update_contact(self, contact_id: str, name: Optional[str] = None,
-                       role: Optional[str] = None, is_primary: Optional[bool] = None) -> None:
+    def update_contact(self, contact_id: str, name: str | None = None,
+                       role: str | None = None, is_primary: bool | None = None) -> None:
         sets, vals = [], []
         if name is not None:
             sets.append("name=?"); vals.append(name)
@@ -415,7 +416,7 @@ class Graph:
 
     # ------- assets -------
     def upsert_asset(self, company_id: str, kind: str, value: str,
-                     parent_id: Optional[str] = None, attrs: Optional[dict] = None) -> str:
+                     parent_id: str | None = None, attrs: dict | None = None) -> str:
         value = value.strip()
         row = self.one(
             "SELECT id,attrs FROM assets WHERE company_id=? AND kind=? AND value=?",
@@ -451,11 +452,11 @@ class Graph:
                 (tid, company_id, title, goal, budget_turns, budget_tokens, t, t))
         return tid
 
-    def get_task(self, task_id: str) -> Optional[dict]:
+    def get_task(self, task_id: str) -> dict | None:
         r = self.one("SELECT * FROM tasks WHERE id=?", (task_id,))
         return dict(r) if r else None
 
-    def list_tasks(self, company_id: Optional[str] = None) -> list[dict]:
+    def list_tasks(self, company_id: str | None = None) -> list[dict]:
         if company_id:
             rows = self.q("SELECT * FROM tasks WHERE company_id=? ORDER BY created_at DESC",
                           (company_id,))
@@ -483,7 +484,7 @@ class Graph:
 
     # ------- intents -------
     def add_intent(self, task_id: str, summary: str, detail: str = "",
-                   asset_ids: Optional[list[str]] = None) -> str:
+                   asset_ids: list[str] | None = None) -> str:
         iid = _id()
         with self.tx() as c:
             c.execute("INSERT INTO intents(id,task_id,summary,detail,created_at)"
@@ -492,7 +493,7 @@ class Graph:
             self.anchor("intent", iid, aid)
         return iid
 
-    def claim_next_intent(self, task_id: str) -> Optional[dict]:
+    def claim_next_intent(self, task_id: str) -> dict | None:
         row = self.one("SELECT * FROM intents WHERE task_id=? AND status='frontier'"
                        " ORDER BY created_at LIMIT 1", (task_id,))
         if not row:
@@ -541,8 +542,8 @@ class Graph:
 
     # ------- facts / findings -------
     def add_fact(self, task_id: str, summary: str, detail: str = "",
-                 intent_id: Optional[str] = None,
-                 asset_ids: Optional[list[str]] = None) -> str:
+                 intent_id: str | None = None,
+                 asset_ids: list[str] | None = None) -> str:
         fid = _id()
         with self.tx() as c:
             c.execute("INSERT INTO facts(id,task_id,intent_id,summary,detail,created_at)"
@@ -557,9 +558,9 @@ class Graph:
 
     def add_finding(self, task_id: str, title: str, severity: str = "info",
                     description: str = "", evidence: str = "", poe: str = "asserted",
-                    status: str = "open", intent_id: Optional[str] = None,
-                    traffic_id: Optional[str] = None,
-                    asset_ids: Optional[list[str]] = None) -> str:
+                    status: str = "open", intent_id: str | None = None,
+                    traffic_id: str | None = None,
+                    asset_ids: list[str] | None = None) -> str:
         fid = _id()
         t = now()
         with self.tx() as c:
@@ -577,11 +578,11 @@ class Graph:
             c.execute("UPDATE findings SET status=?,updated_at=? WHERE id=?",
                       (status, now(), finding_id))
 
-    def get_finding(self, finding_id: str) -> Optional[dict]:
+    def get_finding(self, finding_id: str) -> dict | None:
         r = self.one("SELECT * FROM findings WHERE id=?", (finding_id,))
         return dict(r) if r else None
 
-    def list_findings(self, task_id: Optional[str] = None) -> list[dict]:
+    def list_findings(self, task_id: str | None = None) -> list[dict]:
         if task_id:
             rows = self.q("SELECT * FROM findings WHERE task_id=? ORDER BY created_at DESC",
                           (task_id,))
@@ -599,7 +600,7 @@ class Graph:
         return rid
 
     # ------- anchors / traffic / traces / llm -------
-    def resolve_asset_id(self, ref: str) -> Optional[str]:
+    def resolve_asset_id(self, ref: str) -> str | None:
         """Map an asset reference to a real asset id. Accepts a full id, a short
         id prefix (the planner is shown 8-char ids), or an asset value. Returns
         None if it can't be resolved to exactly one asset."""
@@ -643,8 +644,8 @@ class Graph:
 
     def add_trace(self, task_id: str, role: str, tool: str, argv: list,
                   stdout: str, stderr: str, exit_code: int, duration_ms: int,
-                  intent_id: Optional[str] = None,
-                  args: Optional[dict] = None) -> str:
+                  intent_id: str | None = None,
+                  args: dict | None = None) -> str:
         tid = _id()
         with self.tx() as c:
             c.execute("INSERT INTO traces(id,task_id,intent_id,role,tool,argv,args,stdout,"
@@ -748,7 +749,7 @@ class Graph:
                              ",".join("?" * len(node_ids)), node_ids) if node_ids else []),
         }
 
-    def import_target(self, data: dict, new_name: Optional[str] = None) -> tuple[str, dict]:
+    def import_target(self, data: dict, new_name: str | None = None) -> tuple[str, dict]:
         """Import a target snapshot under a fresh company with all ids remapped.
         Returns (new_company_id, id_map) where id_map is old_id -> new_id."""
         if data.get("format") != "artexnx-target":
@@ -894,7 +895,7 @@ class Graph:
             "SELECT fingerprint FROM playbook_exec WHERE task_id=?", (task_id,))}
 
     def record_exec(self, task_id: str, fingerprint: str, source: str = "llm",
-                    intent_id: Optional[str] = None) -> bool:
+                    intent_id: str | None = None) -> bool:
         """Record an executed-command fingerprint. Returns False if this exact
         command already ran for the task (so callers can skip a re-run)."""
         try:
@@ -908,7 +909,7 @@ class Graph:
             return False
 
     def rule_exec_count(self, task_id: str, source: str = "rule",
-                        intent_id: Optional[str] = None) -> int:
+                        intent_id: str | None = None) -> int:
         if intent_id is not None:
             r = self.one("SELECT COUNT(*) n FROM playbook_exec WHERE task_id=?"
                          " AND source=? AND intent_id=?", (task_id, source, intent_id))
@@ -919,8 +920,8 @@ class Graph:
 
     # ------- playbooks: observations + learning -------
     def record_observation(self, signature: str, tool: str, args_sig: str,
-                           source: str, company_id: Optional[str] = None,
-                           task_id: Optional[str] = None, rule_id: str = "",
+                           source: str, company_id: str | None = None,
+                           task_id: str | None = None, rule_id: str = "",
                            est_tokens: int = 0, scope_block: int = 0,
                            yielded: str = "none") -> str:
         oid = _id()
@@ -940,7 +941,7 @@ class Graph:
             c.execute("UPDATE rule_observations SET yielded=? WHERE id=? AND yielded='none'",
                       (yielded, obs_id))
 
-    def avg_llm_tokens(self, signature: Optional[str] = None) -> int:
+    def avg_llm_tokens(self, signature: str | None = None) -> int:
         """Average real LLM turn cost (input+output) for a signature, used to
         project the saving of handling the same decision with a rule. Falls back
         to the global average, then a conservative constant."""

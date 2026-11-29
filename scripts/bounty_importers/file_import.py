@@ -73,7 +73,8 @@ def parse_csv(text: str, default_in: bool = True) -> list:
     i_note = col(("instruction", "description", "note"))
     out = []
     for r in rows[1:]:
-        cell = lambda i: r[i].strip() if i is not None and i < len(r) else ""  # noqa: E731
+        # Called only within this iteration, so binding `r` late is fine.
+        cell = lambda i: r[i].strip() if i is not None and i < len(r) else ""  # noqa: B023
         ident = cell(i_id)
         if not ident:
             continue
@@ -89,8 +90,8 @@ _WILD_PREFIXES = (r"(.*\.)?", r"(.+\.)?", r"(.*\.)*", r".*\.", r".+\.", r".*", r
 def burp_regex_to_host(rx: str):
     """'^.*\\.acme\\.test$' -> '*.acme.test'; None if too complex."""
     h = (rx or "").strip()
-    h = h[1:] if h.startswith("^") else h
-    h = h[:-1] if h.endswith("$") else h
+    h = h.removeprefix("^")
+    h = h.removesuffix("$")
     wild = False
     for p in _WILD_PREFIXES:
         if h.startswith(p):
@@ -104,12 +105,11 @@ def burp_regex_to_host(rx: str):
 
 def burp_regex_to_path(rx: str):
     p = (rx or "").strip()
-    p = p[1:] if p.startswith("^") else p
-    p = p[:-1] if p.endswith("$") else p
+    p = p.removeprefix("^")
+    p = p.removesuffix("$")
     if p in ("", ".*", "/.*", "/"):
         return ""
-    if p.endswith(".*"):
-        p = p[:-2]
+    p = p.removesuffix(".*")
     p = p.replace(r"\/", "/").replace(r"\.", ".").replace(r"\-", "-")
     if re.search(r"[\\^$()\[\]{}|+?*]", p):
         return None

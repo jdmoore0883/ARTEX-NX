@@ -21,9 +21,14 @@ from __future__ import annotations
 
 import datetime as _dt
 import html as _html
+import logging
 import os
 import re
 from typing import Any
+
+# Same logger as harness/logkit.py (LOGGER_NAME); not imported so this module
+# stays usable without the harness dir on sys.path.
+log = logging.getLogger("artexnx")
 
 TEMPLATE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "report_templates")
 
@@ -224,7 +229,7 @@ def load_template(name: str) -> str:
 
 
 # ---------- template editing (used by the WebUI editor) ----------
-import re as _re
+import re as _re  # noqa: E402
 
 _NAME_RE = _re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$", _re.IGNORECASE)
 
@@ -379,19 +384,27 @@ def html_to_pdf(html: str) -> bytes:
     try:
         from weasyprint import HTML as _WHTML  # type: ignore
         return _WHTML(string=html).write_pdf()
-    except Exception:  # noqa: BLE001
-        pass
+    except ImportError:
+        log.debug("pdf: weasyprint not installed, trying the next engine")
+    except Exception as e:  # noqa: BLE001
+        log.warning("pdf: weasyprint failed — engine=weasyprint error=%s "
+                    "hint='trying the next engine; reinstall weasyprint if you rely on it'", e)
 
     # 2) wkhtmltopdf (reads stdin '-', writes stdout '-')
     wk = shutil.which("wkhtmltopdf")
     if wk:
         try:
             p = subprocess.run([wk, "--quiet", "--enable-local-file-access", "-", "-"],
-                               input=html.encode(), capture_output=True, timeout=120)
+                               input=html.encode(), capture_output=True, timeout=120,
+                               check=False)
             if p.returncode == 0 and p.stdout:
                 return p.stdout
-        except Exception:  # noqa: BLE001
-            pass
+            log.warning("pdf: wkhtmltopdf produced no PDF — engine=wkhtmltopdf rc=%s "
+                        "stderr=%r hint='trying the next engine'",
+                        p.returncode, (p.stderr or b"")[-300:])
+        except Exception as e:  # noqa: BLE001
+            log.warning("pdf: wkhtmltopdf failed — engine=wkhtmltopdf error=%s "
+                        "hint='timeout or broken install; trying the next engine'", e)
 
     # 3) headless Chromium / Chrome
     for bin_ in ("chromium", "chromium-browser", "google-chrome", "chrome"):
@@ -406,12 +419,16 @@ def html_to_pdf(html: str) -> bytes:
                     f.write(html)
                 subprocess.run([exe, "--headless", "--no-sandbox", "--disable-gpu",
                                 f"--print-to-pdf={out}", "--no-pdf-header-footer",
-                                "file://" + src], capture_output=True, timeout=120)
+                                "file://" + src], capture_output=True, timeout=120,
+                               check=False)
                 if os.path.exists(out):
                     with open(out, "rb") as f:
                         return f.read()
-        except Exception:  # noqa: BLE001
-            pass
+            log.warning("pdf: %s wrote no PDF — engine=%s hint='trying the next engine'",
+                        bin_, bin_)
+        except Exception as e:  # noqa: BLE001
+            log.warning("pdf: %s failed — engine=%s error=%s hint='trying the next engine'",
+                        bin_, bin_, e)
 
     raise PdfError("no PDF engine available. Install one of: wkhtmltopdf "
                    "(apt install wkhtmltopdf), weasyprint (pip install weasyprint), "

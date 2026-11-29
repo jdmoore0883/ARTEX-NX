@@ -25,8 +25,8 @@ _tmp = tempfile.mkdtemp(prefix="artexnx-parity-")
 os.environ["ARTEXNX_DB"] = os.path.join(_tmp, "artexnx.db")
 os.environ.setdefault("ARTEXNX_UI_SETTINGS", os.path.join(_tmp, "webui_settings.json"))
 
-import app as webapp  # noqa: E402
 import api  # noqa: E402
+import app as webapp  # noqa: E402
 
 # Not WebUI features: Flask's static route and the API's own endpoints.
 IGNORE = {"static", "api_docs", "api_openapi"}

@@ -22,7 +22,6 @@ import glob
 import gzip
 import logging
 import os
-from typing import Optional
 
 LOGGER_NAME = "artexnx"
 
@@ -131,7 +130,7 @@ def list_log_files(cfg: dict) -> list[dict]:
     return files
 
 
-def safe_log_path(cfg: dict, name: str) -> Optional[str]:
+def safe_log_path(cfg: dict, name: str) -> str | None:
     """Resolve a log file name to a path inside log_dir, or None if invalid."""
     if "/" in name or "\\" in name or name.startswith("."):
         return None
@@ -159,7 +158,7 @@ def tail(cfg: dict, lines: int = 300) -> str:
                 data = f.read(step) + data
         text = data.decode("utf-8", errors="replace")
         return "\n".join(text.splitlines()[-lines:])
-    except OSError as e:  # noqa: BLE001
+    except OSError as e:
         return f"(could not read log: {e})"
 
 
@@ -198,7 +197,7 @@ def logrotate_conf_text(cfg: dict, retention_days: int, run_user: str = "",
 
 
 def write_logrotate_conf(cfg: dict, retention_days: int, run_user: str = "",
-                         path: Optional[str] = None, last_rotation: str = "") -> str:
+                         path: str | None = None, last_rotation: str = "") -> str:
     path = path or logrotate_conf_path(cfg)
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "w") as fh:
@@ -212,13 +211,11 @@ def force_rotate(cfg: dict, retention_days: int = 14, run_user: str = "") -> str
     when available; otherwise does an equivalent rotation in Python. Records the
     timestamp in the conf header and returns it (ISO)."""
     import datetime as _d
-    import gzip as _gzip
     import shutil as _shutil
     import subprocess as _sp
 
     ts_iso = _d.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     conf = logrotate_conf_path(cfg)
-    lf = log_file(cfg)
 
     used = "python"
     if _shutil.which("logrotate") and os.path.exists(conf):

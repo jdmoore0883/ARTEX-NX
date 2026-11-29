@@ -29,29 +29,38 @@ import queue
 import sys
 import threading
 
+from flask import (
+    Flask,
+    Response,
+    flash,
+    jsonify,
+    redirect,
+    render_template_string,
+    request,
+    url_for,
+)
+
 
 def _html_escape(s: str) -> str:
     return _html.escape(s or "")
 
-from flask import (Flask, jsonify, redirect, render_template_string, request,
-                   url_for, flash, Response)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(ROOT, "harness"))
 
-from config import load_config          # noqa: E402
-from graph import Graph                  # noqa: E402
+import branding  # noqa: E402
+import learning  # noqa: E402
+import logkit  # noqa: E402
+import playbooks  # noqa: E402
+import reports  # noqa: E402
+import uisettings  # noqa: E402
+import updater  # noqa: E402
+import webauth  # noqa: E402
+from config import load_config  # noqa: E402
+from graph import Graph  # noqa: E402
 from orchestrator import Engine, EngineConfig  # noqa: E402
-import reports                           # noqa: E402
-import webauth                           # noqa: E402
-import logkit                            # noqa: E402
-import uisettings                        # noqa: E402
-import branding                          # noqa: E402
-import updater                           # noqa: E402
-import playbooks                         # noqa: E402
-import learning                          # noqa: E402
-from version import get_version          # noqa: E402
+from version import get_version  # noqa: E402
 
 CFG = load_config()
 _ui = uisettings.load_settings(CFG)
@@ -68,7 +77,7 @@ def _log_errors(e):
     from werkzeug.exceptions import HTTPException
     if not isinstance(e, HTTPException):
         LOG.error("unhandled WebUI error — %s", logkit.kv(
-            path=request.path, method=request.method, error=str(e)), exc_info=True)
+            path=request.path, method=request.method, error=str(e)), exc_info=e)
     return e
 
 # ---- Authentication (HTTP Basic) --------------------------------------------
@@ -77,7 +86,6 @@ def _log_errors(e):
 # then (2) ARTEXNX_WEB_USER / ARTEXNX_WEB_PASSWORD env vars. On loopback with
 # neither, auth is off (dev convenience). Off loopback with neither, the app
 # refuses to start (see __main__).
-import hmac as _hmac  # noqa: E402
 
 WEB_USER = os.environ.get("ARTEXNX_WEB_USER", "operator")
 WEB_PASSWORD = os.environ.get("ARTEXNX_WEB_PASSWORD", "")
@@ -120,7 +128,7 @@ def _check_auth():
 # task and one background worker thread processes the queue in order. RUN_STATE
 # tracks live status; QUEUE_ORDER gives each queued task a position.
 RUN_STATE: dict[str, str] = {}          # task_id -> queued|running|done|failed:...
-_RUN_QUEUE: "queue.Queue[str]" = queue.Queue()
+_RUN_QUEUE: queue.Queue[str] = queue.Queue()
 _QUEUED: list[str] = []                  # ordered list of queued task_ids
 _QLOCK = threading.Lock()
 _worker_started = False
@@ -183,7 +191,7 @@ def _run_worker_loop():
             _engine().run_task(task_id)
             RUN_STATE[task_id] = "done"
             LOG.info("task run finished — %s", logkit.kv(task=task_id[:8]))
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             RUN_STATE[task_id] = f"failed: {e}"
             LOG.error("task run crashed — %s", logkit.kv(
                 task=task_id[:8], error=str(e)), exc_info=True)
@@ -273,7 +281,7 @@ def svc_export_target(cid: str) -> tuple[str, bytes]:
         path = storage.export_bundle(CFG, data, cid)
         with open(path, "rb") as f:
             blob = f.read()
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         LOG.error("target export failed — %s", logkit.kv(
             target=cid[:8], error=str(e), hint="check disk space/permissions under targets/"),
             exc_info=True)
@@ -286,8 +294,9 @@ def svc_export_target(cid: str) -> tuple[str, bytes]:
 
 def svc_import_target(raw: bytes) -> str:
     """Import an export bundle as a NEW target; returns the new target id."""
-    import storage
     import shutil as _sh
+
+    import storage
     if not raw:
         raise ServiceError("No file selected.")
     try:
@@ -304,7 +313,7 @@ def svc_import_target(raw: bytes) -> str:
             db.set_company_details(new_cid, logo_path=logo, logo_mime=mime)
         _sh.rmtree(extracted, ignore_errors=True)
         return new_cid
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         LOG.error("target import failed — %s", logkit.kv(
             error=str(e), hint="is the file an ARTEX-NX export (.tar.gz or data.json)?"),
             exc_info=True)
@@ -528,7 +537,7 @@ def svc_rotate_logs() -> str:
     try:
         ts = logkit.force_rotate(CFG, retention_days=s["log_retention_days"],
                                  run_user=os.environ.get("ARTEXNX_RUN_USER", ""))
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         LOG.error("forced rotation failed — %s", logkit.kv(
             error=str(e), hint="check logrotate is installed and logs/ is writable"),
             exc_info=True)
@@ -656,6 +665,7 @@ def _task_state(t: dict) -> str:
 
 
 import datetime as _dt  # noqa: E402
+
 _TERMINAL_STATES = ("done", "failed", "stopped", "interrupted")
 _TERMINAL_LABEL = {"done": "Completed", "failed": "Failed",
                    "stopped": "Stopped", "interrupted": "Interrupted"}
@@ -718,7 +728,7 @@ def status_badge(state: str) -> str:
 
 
 # ---- Task health / stall detection ------------------------------------------
-import time as _time
+import time as _time  # noqa: E402
 
 STALL_SECONDS = int(os.environ.get("ARTEXNX_STALL_SECONDS", "300"))  # no progress -> suspect
 _watch_started = False
@@ -746,7 +756,7 @@ def _reconcile_orphans():
                     task=t["id"][:8], title=t["title"],
                     note="was 'running' in DB but not active; marked interrupted — "
                          "restart to continue where it left off"))
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         LOG.error("orphan reconcile failed — %s", logkit.kv(error=str(e)), exc_info=True)
 
 
@@ -766,8 +776,11 @@ def _watchdog_loop():
                                  "You can restart it to continue where it left off."))
                 else:
                     _stall_warned.discard(t["id"])
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as e:
+            # Never let the watchdog thread die, but don't hide why a check failed.
+            LOG.warning("stall check failed — %s", logkit.kv(
+                error=str(e), hint="watchdog keeps running; check DB access/permissions"),
+                exc_info=True)
 
 
 def _ensure_watchdog():
@@ -2534,10 +2547,10 @@ def reports_generate():
 # (platform APIs are throttled and can take minutes); results are files in
 # BOUNTY_EXPORT_ROOT, which the operator reviews before creating a target.
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
-import bounty_importers as _bi
-from bounty_importers import service as _bis
-from bounty_importers.base import ImporterError as _BIError
-from bounty_importers.base import capture_warnings as _bi_capture
+import bounty_importers as _bi  # noqa: E402
+from bounty_importers import service as _bis  # noqa: E402
+from bounty_importers.base import ImporterError as _BIError  # noqa: E402
+from bounty_importers.base import capture_warnings as _bi_capture  # noqa: E402
 
 BOUNTY_EXPORT_ROOT = os.path.abspath(
     os.environ.get("ARTEXNX_BOUNTY_EXPORT") or os.path.join(ROOT, "bounty-export"))
@@ -3815,7 +3828,6 @@ def api_findings():
 # ---- Settings / authentication management -----------------------------------
 @app.route("/settings", methods=["GET"])
 def settings():
-    configured = webauth.auth_is_configured(AUTH_FILE, WEB_PASSWORD)
     src = ("credentials file" if webauth.load_creds(AUTH_FILE)
            else ("environment variables" if WEB_PASSWORD else "none (loopback, auth off)"))
     note = ("" if _auth_required() else
@@ -4130,7 +4142,7 @@ def _apply_retention(days: int) -> None:
     try:
         run_user = os.environ.get("ARTEXNX_RUN_USER", "")
         logkit.write_logrotate_conf(CFG, days, run_user=run_user)
-    except OSError as e:  # noqa: BLE001
+    except OSError as e:
         LOG.warning("could not update logrotate conf — %s", logkit.kv(
             error=str(e), path=logkit.logrotate_conf_path(CFG)))
 
@@ -4274,9 +4286,9 @@ def log_download(name):
         flash("No such log file."); return redirect(url_for("logs_page"))
     try:
         data = logkit.read_log_bytes(path)   # decompresses .gz
-    except OSError as e:  # noqa: BLE001
+    except OSError as e:
         flash(f"Could not read log: {e}"); return redirect(url_for("logs_page"))
-    dl_name = name[:-3] if name.endswith(".gz") else name
+    dl_name = name.removesuffix(".gz")
     return Response(data, mimetype="text/plain",
                     headers={"Content-Disposition": f"attachment; filename={dl_name}"})
 
@@ -4285,6 +4297,7 @@ def log_download(name):
 # Registered last so it can reuse every helper above. It sits behind the same
 # _check_auth before_request hook as the HTML pages (invariant 7).
 import api as _api  # noqa: E402
+
 _api.init_app(app, sys.modules[__name__])
 
 

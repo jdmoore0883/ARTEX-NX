@@ -13,9 +13,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
-import re
 from dataclasses import dataclass, field
-from typing import Optional
 from urllib.parse import urlparse
 
 
@@ -110,7 +108,7 @@ class ScopeGate:
     excludes: list[str] = field(default_factory=list)
 
     @classmethod
-    def from_rows(cls, rows: list[dict]) -> "ScopeGate":
+    def from_rows(cls, rows: list[dict]) -> ScopeGate:
         inc = [r["value"] for r in rows if r.get("kind") == "include"]
         exc = [r["value"] for r in rows if r.get("kind") == "exclude"]
         return cls(includes=inc, excludes=exc)
@@ -204,7 +202,7 @@ class CommandGate:
         return ScopeDecision(True, "ok")
 
 
-def load_argv_rules(path: Optional[str]) -> list[ArgvRule]:
+def load_argv_rules(path: str | None) -> list[ArgvRule]:
     if not path:
         return list(DEFAULT_DENY_RULES)
     with open(path) as f:

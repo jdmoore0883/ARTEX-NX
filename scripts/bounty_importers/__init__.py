@@ -24,7 +24,7 @@ import sys
 
 from .base import Importer, ImporterError, Program, ScopeItem
 
-__all__ = ["Importer", "ImporterError", "Program", "ScopeItem", "discover", "custom_dirs"]
+__all__ = ["Importer", "ImporterError", "Program", "ScopeItem", "custom_dirs", "discover"]
 
 BUILTIN_MODULES = ("hackerone", "intigriti", "yeswehack", "bugcrowd",
                    "bounty_targets_data", "file_import")

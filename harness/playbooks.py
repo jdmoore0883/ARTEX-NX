@@ -29,10 +29,8 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import tomllib
-from dataclasses import dataclass, field
-from typing import Optional
+from dataclasses import dataclass
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_PACKS_DIR = os.path.join(HERE, "playbooks_default")
@@ -140,7 +138,7 @@ def asset_vars(asset: dict) -> dict:
     }
 
 
-def signature_for(asset: dict, vars: Optional[dict] = None) -> str:
+def signature_for(asset: dict, vars: dict | None = None) -> str:
     """Low-cardinality normalized key for a decision context (an asset)."""
     v = vars or asset_vars(asset)
     kind = asset.get("kind", "asset")
@@ -372,7 +370,7 @@ def ensure_seeded(cfg: dict) -> None:
         os.replace(tmp, manifest_path)
 
 
-def _pack_path(cfg: dict, name: str) -> Optional[str]:
+def _pack_path(cfg: dict, name: str) -> str | None:
     d = packs_dir(cfg)
     for ext in (".toml", ".json"):
         p = os.path.join(d, name + ext)
@@ -420,7 +418,7 @@ def write_pack_text(cfg: dict, name: str, text: str) -> None:
     os.replace(tmp, dest)
 
 
-def create_pack(cfg: dict, name: str, clone_from: Optional[str] = None,
+def create_pack(cfg: dict, name: str, clone_from: str | None = None,
                 fmt: str = "toml") -> None:
     if not valid_pack_name(name):
         raise ValueError("invalid pack name")
@@ -487,7 +485,7 @@ def pack_summaries(cfg: dict) -> list[dict]:
 # --------------------------------------------------------------------------- #
 #  Rule loading (merged, filtered)
 # --------------------------------------------------------------------------- #
-def load_rules(cfg: dict, enabled_packs: Optional[list] = None) -> list[Rule]:
+def load_rules(cfg: dict, enabled_packs: list | None = None) -> list[Rule]:
     """All enabled rules from the enabled packs, in pack-then-file order.
     enabled_packs: None or [] means every pack; otherwise only those names."""
     ensure_seeded(cfg)

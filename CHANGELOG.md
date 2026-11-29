@@ -4,6 +4,28 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.28.1 — 2026-11-29
+
+- **Python 3.11+ is now the documented and enforced minimum.** The harness
+  already needed it (stdlib `tomllib` in `harness/playbooks.py`), so 3.9/3.10
+  never actually worked despite `docs/INSTALL.md` saying 3.9+.
+  `install.sh` (all modes, incl. updates) now checks `/usr/bin/python3` — the
+  interpreter the services run — and stops with a clear message if it is
+  older; `run-all.sh` checks too. Docs updated.
+- **No more silent failures** in PDF export: each engine (weasyprint →
+  wkhtmltopdf → chromium) that fails now logs why before falling back to the
+  next one (a missing weasyprint is just a debug line). The WebUI stall
+  watchdog logs a failed check instead of swallowing it, and the unhandled-error
+  logger passes the exception itself to `exc_info`.
+- Lint cleanup across the code base (no functional change): ruff's auto-fixes
+  (unused imports and variables, import order, `Optional[X]` → `X | None`,
+  stale `# noqa`, `removeprefix/removesuffix`), explicit `check=False` on
+  `subprocess.run` calls that handle the exit code themselves, and an unused
+  variable in `run-all.sh` (shellcheck).
+- New `ruff.toml`: targets Python 3.11, enables `E402`/`BLE001` (already
+  annotated in the code), and ignores rules that clash with project
+  conventions (each one commented). `ruff check .` and `shellcheck` are clean.
+
 ## 0.28.0 — 2026-11-29
 
 - **Responsive WebUI — fully usable from a phone or tablet.**

@@ -12,7 +12,7 @@ import os
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _VERSION_FILE = os.path.join(os.path.dirname(_HERE), "VERSION")
 
-__all__ = ["get_version", "VERSION"]
+__all__ = ["VERSION", "get_version"]
 
 
 def get_version() -> str:
