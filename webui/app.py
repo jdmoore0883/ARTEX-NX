@@ -37,6 +37,7 @@ from flask import (
     redirect,
     render_template_string,
     request,
+    send_file,
     url_for,
 )
 
@@ -49,6 +50,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(ROOT, "harness"))
 
+import backup  # noqa: E402
 import branding  # noqa: E402
 import learning  # noqa: E402
 import logkit  # noqa: E402
@@ -704,6 +706,75 @@ def svc_update_cancel() -> bool:
     return removed
 
 
+# ---- whole-instance backup / restore (logic: harness/backup.py) -------------
+def svc_backup_list() -> list[dict]:
+    return backup.list_backups(CFG)
+
+
+def svc_backup_create(include_logs: bool = False, label: str = "") -> dict:
+    try:
+        info = backup.create_backup(CFG, include_logs=include_logs, label=label)
+    except backup.BackupError as e:
+        LOG.error("instance backup failed — %s", logkit.kv(
+            error=str(e), hint="check free disk space and permissions on the backups "
+                               f"dir ({backup.backups_dir(CFG)})"), exc_info=True)
+        raise ServiceError(str(e), 500)
+    LOG.info("instance backup created — %s", logkit.kv(
+        name=info["name"], bytes=info["bytes"], user=_display_user()))
+    return info
+
+
+def svc_backup_path(name: str) -> str:
+    try:
+        return backup.backup_path(CFG, name)
+    except backup.BackupError as e:
+        raise ServiceError(str(e), 404)
+
+
+def svc_backup_delete(name: str) -> None:
+    svc_backup_path(name)
+    backup.delete_backup(CFG, name)
+    LOG.warning("instance backup deleted — %s", logkit.kv(name=name, user=_display_user()))
+
+
+def svc_backup_upload(file_storage) -> dict:
+    if not file_storage or not file_storage.filename:
+        raise ServiceError("No file selected.")
+    try:
+        info = backup.store_upload(CFG, file_storage.save, file_storage.filename)
+    except backup.BackupError as e:
+        raise ServiceError(str(e))
+    LOG.info("instance backup uploaded — %s", logkit.kv(name=info["name"], user=_display_user()))
+    return info
+
+
+def svc_backup_restore(name: str, confirm: bool, restore_connection: bool = False) -> dict:
+    """Replace ALL instance data with a stored backup (pre-restore backup first)."""
+    if not confirm:
+        raise ServiceError("Tick the confirmation box: restore replaces ALL current data.")
+    path = svc_backup_path(name)
+    with _QLOCK:
+        busy = [t for t, st in RUN_STATE.items() if st in ("queued", "running")]
+        if busy:
+            raise ServiceError(f"{len(busy)} task(s) are queued or running. Wait for them "
+                               "to finish (or remove them from the queue) before restoring.", 409)
+        try:
+            rep = backup.restore_backup(CFG, path, restore_connection=restore_connection)
+        except backup.BackupError as e:
+            raise ServiceError(str(e), 409)
+        except Exception as e:
+            LOG.error("instance restore failed — %s", logkit.kv(
+                backup=name, error=str(e),
+                hint="the pre-restore safety backup in the backups dir holds the previous "
+                     "state; restore it with scripts/artexnx-backup.py restore NAME --yes"),
+                exc_info=True)
+            raise ServiceError(f"Restore failed: {e}", 500)
+    LOG.warning("instance restored from backup — %s", logkit.kv(
+        backup=name, from_version=rep.get("from_version"),
+        safety_backup=rep.get("safety_backup"), user=_display_user()))
+    return rep
+
+
 def _task_state(t: dict) -> str:
     """Status to show: the live queue state while a run is queued/running,
     otherwise the DB status (the source of truth, survives restarts)."""
@@ -983,6 +1054,9 @@ TIP = {
                     "update starts within a minute of that time. Running and queued tasks are "
                     "interrupted; with 'Resume tasks after a restart' on (Settings) "
                     "they are re-queued automatically once the service is back."),
+    "backup": ("A whole-instance backup is one .tar.gz with everything needed to bring "
+               "this ARTEX-NX back on this or another host. Restore REPLACES all current "
+               "data and is refused while tasks are running or queued."),
     "auto_resume": ("When the service stops cleanly (an upgrade, a systemd restart, "
                     "Ctrl-C), the running task and the queue are remembered. With this "
                     "on, they are re-queued in the same order when the service starts "
@@ -4043,7 +4117,7 @@ def settings():
       {ar_note}
     </div>"""
 
-    body = org_card + tasks_card + _update_card() + f"""
+    body = org_card + tasks_card + _update_card() + _backup_card() + f"""
     <div class="card"><h2>Authentication
       <span class="hint" title="{TIP['auth']}">?</span></h2>
       <div class="muted">Current username: <b>{_display_user()}</b> ·
@@ -4282,6 +4356,116 @@ def update_cancel():
     except ServiceError as e:
         flash(str(e))
     return redirect(url_for("settings") + "#updates")
+
+
+def _backup_card() -> str:
+    esc = _html_escape
+    rows = []
+    for b in svc_backup_list():
+        if b.get("error"):
+            rows.append(f"<tr><td><code>{esc(b['name'])}</code></td><td colspan=4>"
+                        f"<span class='st st-failed'>unreadable</span></td></tr>")
+            continue
+        size = f"{b['bytes'] / 1048576:.1f} MB" if b["bytes"] >= 104858 else f"{b['bytes'] // 1024} KB"
+        extra = " · logs" if b.get("include_logs") else ""
+        extra += " · system files" if b.get("include_system") else ""
+        n = esc(b["name"])
+        rows.append(f"""<tr><td><code>{n}</code>{f"<div class='muted'>{esc(b['label'])}</div>" if b.get('label') else ''}</td>
+          <td>{esc(_fmt_ts(b.get('created_at')))}</td><td>{esc(b.get('app_version', ''))}{extra}</td>
+          <td>{size}</td>
+          <td><div class="inline">
+            <a class="btn ghost sm" href="{url_for('backup_download', name=b['name'])}">Download</a>
+            <form method="post" action="{url_for('backup_restore', name=b['name'])}" class="inline"
+                  onsubmit="return confirm('Replace ALL data on this instance with {n}?')">
+              <label style="display:inline" title="Restore replaces every target, task, finding, setting, playbook and login with the backup's. A pre-restore backup is taken first."><input type="checkbox" name="confirm" value="1" style="width:auto" required> replace all data</label>
+              <label style="display:inline" title="Also restore the tool-agent URL and token from the backup. Leave off when moving to a new host (its own agent link is kept)."><input type="checkbox" name="restore_connection" value="1" style="width:auto"> agent link</label>
+              <button class="btn sm">Restore</button></form>
+            <form method="post" action="{url_for('backup_delete', name=b['name'])}" class="inline"
+                  onsubmit="return confirm('Delete {n}?')"><button class="btn ghost sm">Delete</button></form>
+          </div></td></tr>""")
+    table = ("<table><tr><th>Backup</th><th>Created</th><th>Version</th><th>Size</th><th></th></tr>"
+             + "".join(rows) + "</table>") if rows else "<div class='muted'>No backups yet.</div>"
+    return f"""
+    <div class="card" id="backup"><h2>Backup &amp; restore
+      <span class="hint" title="{TIP['backup']}">?</span></h2>
+      <div class="muted">One file with this whole instance: database (targets, tasks,
+        findings, traffic, playbook learning), per-target files, settings, WebUI login,
+        playbooks, bounty importer settings and exports, config.json, custom report
+        templates, themes and importers. Stored in <code>{esc(backup.backups_dir(CFG))}</code>.
+        Backups hold password hashes and tokens — keep downloaded copies safe.</div>
+      <form method="post" action="{url_for('backup_create')}" class="inline" style="margin-top:10px">
+        <div><label>Label (optional)</label><input name="label" maxlength="40" placeholder="before-upgrade"></div>
+        <label style="display:inline"><input type="checkbox" name="include_logs" value="1"
+          style="width:auto"> include logs</label>
+        <button class="btn sm">Create backup</button>
+      </form>
+      <div style="margin-top:12px">{table}</div>
+      <form method="post" action="{url_for('backup_upload')}" enctype="multipart/form-data"
+            class="inline" style="margin-top:12px">
+        <div><label>Upload a backup (to restore it here)</label>
+          <input type="file" name="backup" accept=".gz,application/gzip" required></div>
+        <button class="btn ghost sm">Upload</button>
+      </form>
+      <div class="muted" style="margin-top:10px">Restoring needs no running or queued tasks,
+        takes a <i>pre-restore</i> backup first, and brings tasks that were running back as
+        <i>interrupted</i> (never auto-resumed). Restart <code>artexnx-web</code> afterwards.
+        Not included: the Claude CLI login (run <code>claude</code> once on a new host), the
+        scanner tools, and the root-only service files / agent token — for those use
+        <code>sudo python3 scripts/artexnx-backup.py create --system</code>.</div>
+    </div>"""
+
+
+@app.route("/settings/backup/create", methods=["POST"])
+def backup_create():
+    try:
+        info = svc_backup_create(request.form.get("include_logs") == "1",
+                                 request.form.get("label") or "")
+        flash(f"Backup created: {info['name']}")
+    except ServiceError as e:
+        flash(str(e))
+    return redirect(url_for("settings") + "#backup")
+
+
+@app.route("/settings/backup/<name>/download")
+def backup_download(name):
+    try:
+        path = svc_backup_path(name)
+    except ServiceError as e:
+        flash(str(e)); return redirect(url_for("settings") + "#backup")
+    return send_file(path, mimetype="application/gzip", as_attachment=True, download_name=name)
+
+
+@app.route("/settings/backup/upload", methods=["POST"])
+def backup_upload():
+    try:
+        info = svc_backup_upload(request.files.get("backup"))
+        flash(f"Backup uploaded and verified: {info['name']} (ARTEX-NX "
+              f"{info.get('app_version', '?')}). Use Restore to apply it.")
+    except ServiceError as e:
+        flash(str(e))
+    return redirect(url_for("settings") + "#backup")
+
+
+@app.route("/settings/backup/<name>/restore", methods=["POST"])
+def backup_restore(name):
+    try:
+        rep = svc_backup_restore(name, request.form.get("confirm") == "1",
+                                 request.form.get("restore_connection") == "1")
+        flash(f"Restored from {name}. Safety backup of the previous state: "
+              f"{rep.get('safety_backup') or 'none'}. " + " ".join(rep.get("notes", [])))
+    except ServiceError as e:
+        flash(str(e))
+    return redirect(url_for("settings") + "#backup")
+
+
+@app.route("/settings/backup/<name>/delete", methods=["POST"])
+def backup_delete(name):
+    try:
+        svc_backup_delete(name)
+        flash(f"Deleted {name}.")
+    except ServiceError as e:
+        flash(str(e))
+    return redirect(url_for("settings") + "#backup")
 
 
 @app.route("/settings/org", methods=["POST"])

@@ -4,6 +4,26 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.32.0 — 2026-11-29
+
+- **New: whole-instance backup & restore** (Settings → Backup & restore, API
+  `/api/v1/backups*`, CLI `scripts/artexnx-backup.py`). One `.tar.gz` holds the
+  database (consistent online snapshot), every per-target folder, Settings, the
+  WebUI login, playbook packs, bounty importer settings and exports,
+  `config.json`, anything else in the data dir, custom report templates /
+  themes / bounty importers and, optionally, the logs. As root, the CLI's
+  `--system` also covers `/etc/artexnx-agent.env`, `/etc/artexnx-update.conf`
+  and the `artexnx-*` systemd units. Backups are kept in `data/backups/`
+  (mode 600), can be downloaded, uploaded and verified.
+- Restore replaces all data: refused while tasks are queued/running or for a
+  backup from a newer version; takes a `pre-restore` safety backup first; swaps
+  the DB through the SQLite backup API; keeps this host's DB path and
+  tool-agent link unless asked; rewrites absolute logo paths for a different
+  install layout; brings running tasks back as `interrupted` with no
+  auto-resume; never overwrites installed template/theme/importer files.
+- Tests: `tests/test_backup.py` (two instances with different layouts,
+  round-trip, guards, unsafe archives, upload).
+
 ## 0.31.0 — 2026-11-29
 
 - **Fix: learned rules no longer bake in a fixed target.** A model decision

@@ -1240,6 +1240,59 @@ def cancel_update():
 
 
 # --------------------------------------------------------------------------- #
+#  Backup & restore (whole instance)
+# --------------------------------------------------------------------------- #
+@op("GET", "/backups", "List whole-instance backups", "Backup", ui=["settings"])
+def list_backups():
+    return ok({"backups_dir": M.backup.backups_dir(M.CFG), "backups": M.svc_backup_list()})
+
+
+@op("POST", "/backups", "Create a whole-instance backup", "Backup", ui=["backup_create"],
+    status=201, json_body=obj({"include_logs": BOOL,
+                               "label": {**STR, "description": "Short label for the file name"}}))
+def create_backup():
+    """Database + every instance file (settings, login, playbooks, per-target files,
+    config.json, custom templates/themes/importers). Root-only service files are CLI-only
+    (`sudo scripts/artexnx-backup.py create --system`)."""
+    d = body()
+    return ok(M.svc_backup_create(bool(d.get("include_logs")), str(d.get("label") or "")), 201)
+
+
+@op("GET", "/backups/{name}", "Download a backup archive", "Backup", ui=["backup_download"],
+    responses=binary("application/gzip", "tar.gz instance backup"))
+def download_backup(name):
+    return M.send_file(M.svc_backup_path(name), mimetype="application/gzip",
+                       as_attachment=True, download_name=name)
+
+
+@op("POST", "/backups/upload", "Upload a backup archive (verified, not applied)", "Backup",
+    ui=["backup_upload"], status=201,
+    multipart=obj({"backup": {**FILE, "description": "artexnx-backup-*.tar.gz"}}, ["backup"]))
+def upload_backup():
+    return ok(M.svc_backup_upload(request.files.get("backup")), 201)
+
+
+@op("POST", "/backups/{name}/restore", "Restore: REPLACE all instance data with a backup",
+    "Backup", ui=["backup_restore"],
+    json_body=obj({"confirm": {**BOOL, "description": "Must be true"},
+                   "restore_connection": {**BOOL, "description":
+                                          "Also restore the tool-agent URL/token"}},
+                  ["confirm"]))
+def restore_backup(name):
+    """Refused (409) while tasks are queued or running. A `pre-restore` backup is taken
+    first. Restart artexnx-web afterwards to load the restored config.json."""
+    d = body()
+    return ok(M.svc_backup_restore(name, d.get("confirm") is True,
+                                   bool(d.get("restore_connection"))))
+
+
+@op("DELETE", "/backups/{name}", "Delete a backup", "Backup", ui=["backup_delete"])
+def delete_backup(name):
+    M.svc_backup_delete(name)
+    return ok({"deleted": name})
+
+
+# --------------------------------------------------------------------------- #
 #  Logs
 # --------------------------------------------------------------------------- #
 @op("GET", "/logs", "Log tail, level, retention and files", "Logs",

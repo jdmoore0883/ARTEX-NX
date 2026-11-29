@@ -118,6 +118,24 @@ curl -s $AUTH -H 'Content-Type: application/json' \
   -d '{"ref":"main","run_at":"2026-12-01T02:00:00Z"}' $API/updates/apply
 ```
 
+### Backup endpoints
+
+| Endpoint | Does |
+|---|---|
+| `GET /backups` | list stored whole-instance backups (+ `backups_dir`) |
+| `POST /backups` | `{"include_logs": false, "label": "before-upgrade"}` → create one (201) |
+| `GET /backups/{name}` | download the archive |
+| `POST /backups/upload` | multipart `backup` → store + verify an archive (not applied) |
+| `POST /backups/{name}/restore` | `{"confirm": true, "restore_connection": false}` → REPLACE all data; 409 while tasks are queued/running or for a newer-version backup. Returns what was restored + the `safety_backup` name |
+| `DELETE /backups/{name}` | delete a stored backup |
+
+Root-only system files (`--system`) are CLI-only: `scripts/artexnx-backup.py`.
+
+```bash
+curl -s $AUTH -H 'Content-Type: application/json' -d '{"label":"nightly"}' $API/backups
+curl -s $AUTH -OJ $API/backups/artexnx-backup-20261129-020000-nightly.tar.gz
+```
+
 ## Keeping parity
 
 The WebUI form routes and the API call the same shared functions in

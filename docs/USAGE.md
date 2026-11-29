@@ -274,6 +274,54 @@ pick a branch (`main`, `dev`, or any other), and apply now or schedule it. The
 services restart on their own. Details and how it works: `docs/INSTALL.md`
 ("Updating from the WebUI"). API: `/api/v1/updates/*`.
 
+## Whole-instance backup & restore
+
+**Settings → Backup & restore** writes one `artexnx-backup-<time>[-label].tar.gz`
+holding everything this instance needs to come back on the same or a new host:
+
+- the database (targets, scope, assets, tasks, intents, facts, findings, traffic,
+  traces, retests, LLM accounting, playbook learning) as a consistent snapshot
+  taken while the service runs;
+- every per-target folder (scans, evidence, reports, uploads, exports), Settings
+  (`webui_settings.json`), the WebUI login (`web_auth.json`), playbook packs,
+  bounty importer settings (tokens) and export files, `config.json`, uploaded
+  logos and anything else in the data directory;
+- operator additions inside the code tree: custom report templates, custom
+  themes and custom bounty importers (on restore, files with the same name keep
+  the installed copy, so shipped defaults are never downgraded);
+- optionally the logs.
+
+Backups are stored in `data/backups/` (mode 600; they hold password hashes and
+tokens). Download them to keep an off-box copy; upload one on another instance
+to restore it there.
+
+**Restore replaces all data** on the instance. It is refused while a task is
+queued or running, and refused for a backup made by a newer ARTEX-NX (update
+first). A `pre-restore` backup of the current state is taken first. Tasks that
+were running when the backup was made come back `interrupted` and are never
+auto-resumed. This host's database path and tool-agent URL/token are kept
+unless you tick **agent link**. Absolute paths (logos) are rewritten to this
+host's layout. Restart `artexnx-web` afterwards so the restored `config.json`
+is loaded.
+
+Not included: the Claude CLI login (run `claude` once as the service user on a
+new host), the scanner toolchain, and the code (install the same or a newer
+version first). The root-only files (`/etc/artexnx-agent.env` with the agent
+token, `/etc/artexnx-update.conf`, the `artexnx-*` systemd units) need the CLI
+as root:
+
+```bash
+cd /opt/artexnx    # your install prefix
+sudo python3 scripts/artexnx-backup.py --config config.json create --system --logs
+python3 scripts/artexnx-backup.py --config config.json list
+python3 scripts/artexnx-backup.py --config config.json verify artexnx-backup-....tar.gz
+sudo python3 scripts/artexnx-backup.py --config config.json restore FILE --yes \
+     [--system] [--restore-connection]
+sudo systemctl daemon-reload && sudo systemctl restart artexnx-agent artexnx-web
+```
+
+API: `/api/v1/backups*` (see `docs/API.md`).
+
 ## Managing WebUI access (login)
 
 The WebUI gates on a username + password (HTTP Basic). Credentials are stored as a

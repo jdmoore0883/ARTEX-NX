@@ -27,6 +27,8 @@ report_templates/ *.md templates (technical, executive, bug-bounty). Operator-ed
 prompts/          planner.md / worker.md / retester.md — the agent system prompts.
 config.py         config.json + env overrides. Defaults to loopback agent.
 storage.py        On-disk per-target/per-task layout, scans/evidence, export bundles.
+backup.py         Whole-instance backup/restore (components(), restore_backup). Rules:
+                  .claude/rules/storage.md. CLI scripts/artexnx-backup.py.
 webauth.py        Shared WebUI credential store (salted PBKDF2 in web_auth.json, env fallback).
 logkit.py         Local logging (see .claude/rules/logging.md).
 uisettings.py     Runtime settings store (webui_settings.json): log_level,

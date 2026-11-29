@@ -62,6 +62,10 @@ Flask UI: targets CRUD + tasks + findings + reports + playbooks + logs + Setting
   (`scripts/artexnx-updater.py`, run via `.path` + minutely `.timer`) applies it
   with `install.sh --update`. Page loads never hit GitHub (cached check only).
   Keep that split; never run anything as root from the run-user-writable prefix.
+- **Settings → Backup & restore** (`_backup_card`, `svc_backup_*`, routes
+  `backup_create|download|upload|restore|delete`, API `/api/v1/backups*`): logic in
+  `harness/backup.py`. Restore holds `_QLOCK` and is refused while `RUN_STATE` has
+  queued/running tasks. Root-only system files are CLI-only (`--system`).
 - **Logs** page is static by default (no `POLL`); a Refresh button + Live checkbox
   drive a page-local poller that skips updates while text is selected. Force
   rotation calls `logkit.force_rotate()`.
