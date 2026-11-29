@@ -88,7 +88,8 @@ area's file first.**
 harness/      the engine (graph, scope, tools, orchestrator, playbooks, reports, ...)
 tool-agent/   stdlib HTTP server that RUNS tools on the tools host
 webui/        Flask UI (app.py) + themes/
-scripts/      run_task.py CLI, reset-auth.py, init_db.py, ensure-claude.sh
+scripts/      run_task.py CLI, reset-auth.py, init_db.py, ensure-claude.sh,
+              import-hackerone.py (H1 Hacker API -> target/scope import files)
 install.sh    THE unified installer (--all / --agent / --web)
 run-all.sh    no-systemd foreground launcher
 docs/         INSTALL / USAGE / ARCHITECTURE / THEMING

@@ -6,6 +6,7 @@ reports/
 logs/
 uploads/
 targets/
+hackerone-export/
 logrotate.conf
 *.db
 *.db-wal

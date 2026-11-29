@@ -4,6 +4,20 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.22.0 — 2026-11-28
+
+- **HackerOne scope importer** (`scripts/import-hackerone.py`, stdlib only). Uses
+  the official HackerOne Hacker API (HTTP Basic with an API token via
+  `H1_API_USERNAME` / `H1_API_TOKEN`, or `--user` / `--token`) to read your
+  programs and their structured scopes, and writes per program a
+  `<handle>.target.json` (import via Targets -> Import) and a `<handle>.scope.txt`
+  (Scope -> Import a list), plus an `INDEX.md`. Out-of-scope assets become
+  exclude rules; non-network assets are listed as comments only. Options:
+  `--handle` (repeatable), `--only-open`, `--list`, `--out`. Handles pagination
+  and HTTP 429 rate limiting.
+- The default output folder `hackerone-export/` is git-ignored (it holds real
+  engagement data — RULE 0).
+
 ## 0.21.1 — 2026-11-28
 
 - **Split Claude handoff notes by area to cut per-session context.** The root
