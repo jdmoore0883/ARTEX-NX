@@ -238,8 +238,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(400, {"error": "invalid json"})
         tool = body.get("tool", "")
         args = body.get("args", {}) or {}
-        print(f"[tool-agent] run {tool} {json.dumps(args)[:200]}", flush=True)
-        self._send(200, run_tool(tool, args))
+        args_s = json.dumps(args, sort_keys=True)
+        if len(args_s) > 2000:
+            args_s = args_s[:2000] + "...(truncated)"
+        print(f"[tool-agent] run {tool} {args_s}", flush=True)
+        result = run_tool(tool, args)
+        if not result.get("ok"):
+            # Refusals (bash disabled, deny rule, not allowlisted, not installed,
+            # timeout) never reach a process, so say so next to the request.
+            print(f"[tool-agent] refused/failed {tool}: {result.get('error', '')} "
+                  f"args={args_s}", flush=True)
+        self._send(200, result)
 
 
 def main():

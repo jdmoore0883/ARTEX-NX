@@ -1,9 +1,38 @@
 # Bug-bounty scope import
 
-`scripts/import-bounty.py` turns a bug-bounty program's scope into files that
-ARTEX-NX imports as a **target** (engagement) with its **scope rules**. Each
-platform is handled by a separate **importer**. You pick one with a
-sub-command, and you can add your own.
+ARTEX-NX can turn a bug-bounty program's scope into a **target**
+(engagement) with its **scope rules**. Each platform is handled by a separate
+**importer** module, and you can add your own. There are two front ends over
+the same code (`bounty_importers/service.py`):
+
+- the **Bounty** tab in the WebUI (and `/api/v1/bounty/...`, see API.md);
+- the CLI, `scripts/import-bounty.py`, with one sub-command per importer.
+
+## WebUI: the Bounty tab
+
+1. **Bounty** lists every importer: built-in and custom, with whether its
+   credentials are set. Open one.
+2. **Settings** is a form generated from the importer's own options
+   (`add_arguments()`). Save credentials and defaults there. Tokens and
+   cookies go to `bounty_importers.json` next to the database (mode 600,
+   or `$ARTEXNX_BOUNTY_CONFIG`). They are never shown again: leave a secret
+   blank to keep it, or tick *clear saved* to remove it. If nothing is saved,
+   the importer's environment variable (e.g. `H1_API_TOKEN`) is used, as on
+   the CLI. Untick **enabled** to hide an importer from use.
+3. **Fetch programs** runs as a background job, because platform APIs are
+   rate-limited. Upload fields (the `file` importer) are used for this run
+   only and are not saved.
+4. Tick programs, then click **Export selected**. This writes the same
+   `<importer>-<handle>.target.json` / `.scope.txt` files as the CLI into
+   `bounty-export/<importer>/` in the repo root (or `$ARTEXNX_BOUNTY_EXPORT`).
+5. Click **Review scope**, then either **create target** (a new target with
+   the program's name and rules) or **add to target** (merge the rules into an
+   existing target, skipping duplicates).
+
+The **Exports** list also shows files the CLI wrote to the same folder. Jobs
+are kept in memory and cleared on restart, but the export files stay.
+
+## CLI
 
 ```
 python3 scripts/import-bounty.py --list-importers
@@ -125,8 +154,10 @@ The CLI loads every `*.py` that does **not** start with `_` from:
 
 If a custom importer reuses a built-in name or alias, it is skipped with a
 warning. A file that fails to import is also reported and skipped; the rest
-of the CLI keeps working. Importers are ordinary Python running as your user,
-so only load files you trust.
+of the CLI and the WebUI keep working. Importers are ordinary Python running
+as your user, and inside the WebUI process when used from the Bounty tab, so
+only load files you trust. There is deliberately no way to upload importer
+code through the WebUI.
 
 ### 2. Start from the template
 
@@ -186,6 +217,15 @@ python3 scripts/import-bounty.py acmebounty --handle some-program
 | `setup(args)` | optional; call `super().setup(args)`, then raise `ImporterError("what to check")` on bad config |
 | `list_programs()` | required; return `Program`s. Set `open` to `True`/`False`/`None` (unknown) so `--only-open` works |
 | `fetch_scope(program)` | return `ScopeItem`s. **Or** skip it: fill `Program.scope` in `list_programs()` (good for files or bulk dumps) and the default implementation returns it |
+| `secret_args` | optional tuple of option dests the WebUI treats as secrets (password field, never echoed). Default: dests containing `token`, `cookie`, `passw`, `secret`, `api_key`, `credential` |
+| `upload_args` | optional tuple of dests the WebUI fills from file uploads. Default: a positional `nargs="+"` with `metavar="FILE"` |
+
+**The WebUI form** is built from `add_arguments()`, so you don't write any UI:
+`store_true` becomes a checkbox, `choices` a select (or checkboxes with
+`action="append"`), `append` / `nargs` a one-per-line textarea, and anything
+else a text field. `type=` is applied and validated on save. `help=` becomes
+the field's tooltip. A custom importer appears on the Bounty tab on the next
+page load; if it fails to load, the error is shown there.
 
 **`Program` fields:** `handle`, `name`, `platform`, `url`, `open`,
 `state`, `scope`, `aliases` (extra names `--handle` matches), and `raw` (a

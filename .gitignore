@@ -8,6 +8,7 @@ uploads/
 targets/
 hackerone-export/
 bounty-export/
+bounty_importers.json
 # private custom bounty importers (keep the template + README)
 scripts/bounty_importers/custom/*
 !scripts/bounty_importers/custom/README.md

@@ -22,8 +22,8 @@ import os
 import sys
 
 from . import custom_dirs, discover
-from .base import ImporterError, normalise
-from .output import write_index, write_program
+from .base import ImporterError
+from .service import add_common_options, export_programs, filter_programs, program_state
 
 
 def _pre_parse_dirs(argv: list) -> list:
@@ -53,18 +53,7 @@ def build_parser(registry: dict) -> argparse.ArgumentParser:
                                          (sys.modules[cls.__module__].__doc__ or "")).strip()
                             or cls.description,
                             formatter_class=argparse.RawDescriptionHelpFormatter)
-        g = sp.add_argument_group("common options")
-        g.add_argument("--out", default="", help=f"output dir (default ./bounty-export/{name})")
-        g.add_argument("--handle", action="append", default=[],
-                       help="only this program handle or name (repeatable)")
-        g.add_argument("--only-open", action="store_true",
-                       help="only programs accepting submissions")
-        g.add_argument("--list", action="store_true",
-                       help="list programs and exit (no files written)")
-        g.add_argument("--guess-untyped", action="store_true",
-                       help="import untyped/'other' in-scope items that parse as host/URL/IP")
-        g.add_argument("--bare-hosts", action="store_true",
-                       help="keep exact hosts bare (NB: bare host rules match subdomains)")
+        add_common_options(sp.add_argument_group("common options"), name)
         imp.add_arguments(sp.add_argument_group(f"{cls.title or name} options"))
         sp.set_defaults(_importer_cls=cls, _importer_name=name)
     return ap
@@ -107,57 +96,25 @@ def main(argv: list | None = None) -> int:
         sys.stderr.write(f"error: {name}: importer is incomplete — {e}\n")
         return 1
 
-    if args.handle:
-        wanted = {h.lower() for h in args.handle}
-        programs = [p for p in programs
-                    if {p.handle.lower(), (p.name or "").lower(),
-                        *(a.lower() for a in p.aliases)} & wanted]
-    if args.only_open:
-        unknown = sum(1 for p in programs if p.open is None)
-        if unknown:
-            sys.stderr.write(f"note: {unknown} program(s) have unknown status and are "
-                             "dropped by --only-open\n")
-        programs = [p for p in programs if p.open is True]
+    programs, unknown = filter_programs(programs, args.handle, args.only_open)
+    if unknown:
+        sys.stderr.write(f"note: {unknown} program(s) have unknown status and are "
+                         "dropped by --only-open\n")
 
     if args.list or not programs:
         for p in programs:
-            state = p.state or {True: "open", False: "closed", None: "?"}[p.open]
-            print(f"{p.handle:40} {state:10} {p.name}")
+            print(f"{p.handle:40} {program_state(p):10} {p.name}")
         if not programs:
             sys.stderr.write("no matching programs.\n")
         return 0
 
     out = args.out or os.path.join(".", "bounty-export", name)
-    os.makedirs(out, exist_ok=True)
-    index, total_in, total_ex, failed = [], 0, 0, 0
-    for p in programs:
-        sys.stderr.write(f"• {p.handle} … ")
-        sys.stderr.flush()
-        try:
-            items = imp.fetch_scope(p)
-        except Exception as e:  # noqa: BLE001 — one bad program must not stop the run
-            failed += 1
-            msg = str(e) if isinstance(e, ImporterError) else f"{type(e).__name__}: {e}"
-            sys.stderr.write(f"skip ({msg})\n")
-            index.append(f"- **{p.name}** (`{p.handle}`): error — {msg}")
-            continue
-        n = normalise(items, guess_untyped=args.guess_untyped, bare_hosts=args.bare_hosts)
-        skipped = list(p.raw.get("pre_skipped", [])) + n.skipped
-        inc = sum(1 for k, _ in n.entries if k == "include")
-        exc = len(n.entries) - inc
-        total_in += inc
-        total_ex += exc
-        stem = write_program(out, name, title, p, n.entries, skipped)
-        extra = f", {len(skipped)} not imported" if skipped else ""
-        sys.stderr.write(f"{inc} in / {exc} out{extra}\n")
-        if not inc:
-            sys.stderr.write("    note: no include rules — the target would have an empty "
-                             "scope; see the comments in the .scope.txt\n")
-        index.append(f"- **{p.name}** (`{p.handle}`): {inc} include, {exc} exclude{extra} — "
-                     f"`{stem}.target.json`, `{stem}.scope.txt`")
-
-    write_index(out, title, index, total_in, total_ex, len(programs))
+    res = export_programs(imp, name, title, programs, out,
+                          guess_untyped=args.guess_untyped, bare_hosts=args.bare_hosts,
+                          progress=lambda m: sys.stderr.write(f"• {m}\n"))
+    failed = res["failed"]
     sys.stderr.write(f"\nDone. {len(programs) - failed}/{len(programs)} program(s) → {out}\n"
-                     "Import a target: WebUI → Targets → Import → <file>.target.json\n"
+                     "Import a target: WebUI → Bounty → Exports, or Targets → Import → "
+                     "<file>.target.json\n"
                      "These files hold real engagement data — keep them out of the repo.\n")
     return 1 if failed and failed == len(programs) else 0

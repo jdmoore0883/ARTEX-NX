@@ -73,7 +73,35 @@ curl -s $AUTH -o report.pdf "$API/tasks/$TID/report?template=technical&fmt=pdf"
 # triage a finding
 curl -s $AUTH -X PATCH -H 'Content-Type: application/json' \
   -d '{"status":"verified"}' $API/findings/$FID
+
+# bounty import: list programs (background job), export two, create a target
+JOB=$(curl -s $AUTH -H 'Content-Type: application/json' -d '{}' \
+  $API/bounty/importers/hackerone/programs | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+curl -s $AUTH $API/bounty/jobs/$JOB                 # poll until "status" != "running"
+curl -s $AUTH -H 'Content-Type: application/json' \
+  -d '{"handles":["acme","acme-labs"]}' $API/bounty/jobs/$JOB/export
+curl -s $AUTH $API/bounty/exports/hackerone/hackerone-acme.scope.txt   # REVIEW it
+curl -s $AUTH -X POST $API/bounty/exports/hackerone/hackerone-acme/target
+
+# bounty import from a file (multipart: JSON "payload" + "files")
+curl -s $AUTH -F 'payload={"all":true,"options":{"name":"Acme Corp"}}' \
+  -F files=@scope.csv $API/bounty/importers/file/export
 ```
+
+### Bounty import endpoints
+
+| Endpoint | Does |
+|---|---|
+| `GET /bounty/importers[/{name}]` | importers (built-in + custom) and their settings `fields`; secrets are reported only as set / not set |
+| `PUT /bounty/importers/{name}/config` | save `enabled`, `options` (by field `dest`), `common` (`only_open`, `guess_untyped`, `bare_hosts`), `clear` |
+| `POST /bounty/importers/{name}/programs` | start a "fetch programs" job (202) |
+| `POST /bounty/jobs/{jid}/export` | export the chosen `handles` of a finished list job (202) |
+| `POST /bounty/importers/{name}/export` | list + export in one job; needs `handles` or `"all": true` |
+| `GET /bounty/jobs[/{jid}]` | job status, log, warnings, `programs`, `result` (in memory; reset on restart) |
+| `GET /bounty/exports`, `GET /bounty/exports/{importer}/{filename}` | export files (also CLI output) |
+| `POST /bounty/exports/{importer}/{stem}/target` | create a new target from `.target.json` |
+| `POST /bounty/exports/{importer}/{stem}/scope` | add `.scope.txt` to `{"target_id": ...}` |
+| `DELETE /bounty/exports/{importer}/{stem}` | delete an export's files |
 
 ## Keeping parity
 

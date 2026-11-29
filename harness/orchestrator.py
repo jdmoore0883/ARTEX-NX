@@ -65,6 +65,15 @@ def _log(msg: str):
     log.info(msg)
 
 
+def _args_json(args, limit: int = 2000) -> str:
+    """Compact, stable JSON of a tool call's requested args, for log lines."""
+    try:
+        s = json.dumps(args, sort_keys=True, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        s = repr(args)
+    return s if len(s) <= limit else s[:limit] + "…(truncated)"
+
+
 @dataclass
 class EngineConfig:
     db_path: str
@@ -335,28 +344,38 @@ class Engine:
         task = self.g.get_task(task_id)
         cid = task["company_id"] if task else None
         scfg = {"db_path": self.cfg.db_path}
+        # The requested args, exactly as the model/playbook asked. Recorded even
+        # when the tool is refused before an argv exists (e.g. bash disabled),
+        # so a failure can always be traced back to what was actually attempted.
+        args_json = _args_json(args)
         log.debug("tool dispatch — %s", logkit.kv(
             task=task_id[:8], intent=(intent.get("id") or "")[:8], tool=tool,
-            target=args.get("target")))
+            target=args.get("target"), args=args_json))
         result = dispatcher.dispatch(tool, args)
         self.g.add_trace(task_id, "worker", tool, result.argv, result.stdout,
                          result.stderr, result.exit_code, result.duration_ms,
-                         intent_id=intent.get("id"))
+                         intent_id=intent.get("id"), args=args)
         # Per-task scan file + commands log (AutoRecon-style, segregated on disk).
         if cid:
             storage.save_scan(scfg, cid, task_id, tool, str(args.get("target", "")),
                               result.argv, result.stdout, result.stderr,
-                              result.exit_code, result.duration_ms, error=result.error)
+                              result.exit_code, result.duration_ms, error=result.error,
+                              args=args)
         ctx = logkit.kv(task=task_id[:8], tool=tool, exit=result.exit_code,
                         ms=result.duration_ms, argv=" ".join(result.argv))
         if not result.ok:
             if str(result.error).startswith("SCOPE DENIED"):
                 log.warning("tool blocked — %s", logkit.kv(
-                    task=task_id[:8], tool=tool, reason=result.error))
+                    task=task_id[:8], tool=tool, reason=result.error,
+                    args=args_json))
             else:
                 log.error("tool failed — %s", logkit.kv(
-                    task=task_id[:8], tool=tool, error=result.error,
-                    stderr=(result.stderr or "")[:300]))
+                    task=task_id[:8], intent=(intent.get("id") or "")[:8],
+                    tool=tool, error=result.error, args=args_json,
+                    argv=" ".join(result.argv) or None,
+                    stderr=(result.stderr or "")[:300],
+                    hint="args= is what the worker requested; see the task's "
+                         "scans/_commands.log and the traces table for the full record"))
         else:
             log.debug("tool ok — %s", ctx)
         if result.traffic:

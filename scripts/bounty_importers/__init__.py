@@ -67,23 +67,30 @@ def custom_dirs(extra: list | None = None) -> list:
     return out
 
 
-def discover(extra_dirs: list | None = None) -> dict:
+def discover(extra_dirs: list | None = None, warnings: list | None = None) -> dict:
     """Return {name: ImporterClass}. Built-ins first; a custom importer that
-    reuses a built-in name (or alias) is skipped with a warning."""
+    reuses a built-in name (or alias) is skipped with a warning. Warnings go to
+    stderr and, if given, are also appended to `warnings`."""
     registry: dict = {}
     taken: set = set()
+
+    def _warn(msg: str) -> None:
+        msg = msg.rstrip("\n")
+        sys.stderr.write(f"warning: {msg}\n")
+        if warnings is not None:
+            warnings.append(msg)
 
     def add(cls, origin):
         names = [cls.name, *getattr(cls, "aliases", ())]
         bad = [n for n in names if not _NAME_RE.match(n)]
         if bad:
-            sys.stderr.write(f"warning: {origin}: invalid importer name(s) {bad} — "
-                             "use lowercase letters, digits and '-'; skipped\n")
+            _warn(f"{origin}: invalid importer name(s) {bad} — "
+                  "use lowercase letters, digits and '-'; skipped")
             return
         clash = [n for n in names if n in taken]
         if clash:
-            sys.stderr.write(f"warning: {origin}: importer name(s) {clash} already "
-                             "taken; skipped (rename the custom importer)\n")
+            _warn(f"{origin}: importer name(s) {clash} already "
+                  "taken; skipped (rename the custom importer)")
             return
         registry[cls.name] = cls
         taken.update(names)
@@ -96,7 +103,7 @@ def discover(extra_dirs: list | None = None) -> dict:
     for d in custom_dirs(extra_dirs):
         if not os.path.isdir(d):
             if d != CUSTOM_DIR:
-                sys.stderr.write(f"warning: importer dir {d} does not exist\n")
+                _warn(f"importer dir {d} does not exist")
             continue
         for fn in sorted(os.listdir(d)):
             if not fn.endswith(".py") or fn.startswith("_"):
@@ -105,13 +112,13 @@ def discover(extra_dirs: list | None = None) -> dict:
             try:
                 mod = _load_file(path)
             except Exception as e:  # noqa: BLE001 — a broken plugin must not kill the CLI
-                sys.stderr.write(f"warning: could not load custom importer {path}: "
-                                 f"{type(e).__name__}: {e} — fix or remove the file\n")
+                _warn(f"could not load custom importer {path}: "
+                      f"{type(e).__name__}: {e} — fix or remove the file")
                 continue
             classes = _importers_in(mod, path)
             if not classes:
-                sys.stderr.write(f"warning: {path} defines no Importer subclass "
-                                 "with a `name`; ignored\n")
+                _warn(f"{path} defines no Importer subclass "
+                      "with a `name`; ignored")
             for cls in classes:
                 add(cls, path)
     return registry

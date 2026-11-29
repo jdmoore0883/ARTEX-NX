@@ -107,8 +107,10 @@ def next_scan_seq(cfg: dict, cid: str, task_id: str) -> int:
 
 def save_scan(cfg: dict, cid: str, task_id: str, tool: str, target: str,
               argv: list, stdout: str, stderr: str, exit_code: int,
-              duration_ms: int, error: str = "") -> str:
+              duration_ms: int, error: str = "", args: dict | None = None) -> str:
     """Save one command's output as its own file and append to _commands.log.
+    `args` is the tool call as requested; it is recorded so a call refused
+    before an argv was built (empty argv) still shows what was attempted.
     Returns the output filename (relative to scans/)."""
     try:
         ensure_task(cfg, cid, task_id)
@@ -116,10 +118,17 @@ def save_scan(cfg: dict, cid: str, task_id: str, tool: str, target: str,
         seq = next_scan_seq(cfg, cid, task_id)
         host = slug(_host(target)) or "cmd"
         fname = f"{seq:03d}_{slug(tool)}_{host}.txt"
-        cmdline = " ".join(argv) if argv else f"{tool} {target}"
+        args_s = json.dumps(args, sort_keys=True, ensure_ascii=False,
+                            default=str) if args else ""
+        if argv:
+            cmdline = " ".join(argv)
+        else:   # never built (refused by the dispatcher or the tool agent)
+            cmdline = f"{tool} {args_s or target}".rstrip() + "   [not executed]"
         with open(os.path.join(d, fname), "w", encoding="utf-8") as f:
             f.write(f"# command : {cmdline}\n")
             f.write(f"# tool    : {tool}\n# target  : {target}\n")
+            if args_s:
+                f.write(f"# args    : {args_s}\n")
             f.write(f"# exit    : {exit_code}   duration: {duration_ms} ms\n")
             f.write(f"# time    : {_dt.datetime.now().isoformat(timespec='seconds')}\n")
             if error:
