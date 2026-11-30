@@ -179,7 +179,8 @@ CREATE TABLE IF NOT EXISTS llm_calls (
     input_tokens  INTEGER DEFAULT 0,
     output_tokens INTEGER DEFAULT 0,
     cost_usd    REAL DEFAULT 0,
-    created_at  REAL NOT NULL
+    created_at  REAL NOT NULL,
+    backend     TEXT DEFAULT ''
 );
 
 -- retest results for the retester loop
@@ -279,6 +280,10 @@ class Graph:
         tcols = {r["name"] for r in self._conn.execute("PRAGMA table_info(traces)")}
         if "args" not in tcols:
             self._conn.execute("ALTER TABLE traces ADD COLUMN args TEXT DEFAULT '{}'")
+        # Which reasoner served each LLM call (0.35.0: claude | local | fallback).
+        lcols = {r["name"] for r in self._conn.execute("PRAGMA table_info(llm_calls)")}
+        if "backend" not in lcols:
+            self._conn.execute("ALTER TABLE llm_calls ADD COLUMN backend TEXT DEFAULT ''")
         # Resume-after-restart markers (set on a clean service stop; see the WebUI).
         kcols = {r["name"] for r in self._conn.execute("PRAGMA table_info(tasks)")}
         for name, ddl in (("resume_pending", "INTEGER NOT NULL DEFAULT 0"),
@@ -710,11 +715,12 @@ class Graph:
             (task_id, like, like, like, limit))]
 
     def record_llm(self, task_id: str, role: str, input_tokens: int,
-                   output_tokens: int, cost_usd: float = 0.0) -> None:
+                   output_tokens: int, cost_usd: float = 0.0, backend: str = "") -> None:
         with self.tx() as c:
             c.execute("INSERT INTO llm_calls(id,task_id,role,input_tokens,output_tokens,"
-                      "cost_usd,created_at) VALUES(?,?,?,?,?,?,?)",
-                      (_id(), task_id, role, input_tokens, output_tokens, cost_usd, now()))
+                      "cost_usd,created_at,backend) VALUES(?,?,?,?,?,?,?,?)",
+                      (_id(), task_id, role, input_tokens, output_tokens, cost_usd, now(),
+                       backend))
 
     # ------- overview for the planner -------
     def graph_overview(self, task_id: str) -> dict:
@@ -902,10 +908,11 @@ class Graph:
                            r.get("note", ""), r.get("created_at", now())))
             for lc in data.get("llm_calls", []):
                 c.execute("INSERT INTO llm_calls(id,task_id,role,input_tokens,output_tokens,"
-                          "cost_usd,created_at) VALUES(?,?,?,?,?,?,?)",
+                          "cost_usd,created_at,backend) VALUES(?,?,?,?,?,?,?,?)",
                           (nid(lc["id"]), nid(lc["task_id"]), lc.get("role", ""),
                            lc.get("input_tokens", 0), lc.get("output_tokens", 0),
-                           lc.get("cost_usd", 0), lc.get("created_at", now())))
+                           lc.get("cost_usd", 0), lc.get("created_at", now()),
+                           lc.get("backend") or ""))
         return cid, idmap
 
     def delete_company(self, company_id: str) -> None:

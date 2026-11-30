@@ -8,11 +8,12 @@ session rather than a metered API key. The harness stays in control of the
 ReAct loop; the model only ever returns a JSON decision describing the next
 action(s), which the harness then executes.
 
-If you prefer a fully local model, set ARTEXNX_LLM_CMD to any command that reads
-a prompt on stdin and writes the model's text to stdout (e.g. `ollama run llama3`);
-the JSON protocol is identical.
+Alternatives: `reasoner = "local"` uses agents/local_llm.py (an
+OpenAI-compatible llama.cpp server addressed by llm_url/llm_token, like the tool
+agent); ARTEXNX_LLM_CMD runs any command that reads a prompt on stdin and writes
+the model's text to stdout. The JSON protocol is identical for all of them.
 
-No network client, no API key, lives here.
+No network client, no API key, lives in THIS module (see local_llm.py).
 """
 
 from __future__ import annotations
@@ -37,6 +38,13 @@ class LLMRateLimitError(LLMError):
     `except LLMError` handlers still catch it."""
 
 
+class LLMUnavailableError(LLMRateLimitError):
+    """The reasoning backend could not be reached or is busy (e.g. the local
+    llama-server is down). Handled like a rate limit: the task PAUSES
+    ('interrupted', resumable) instead of failing, unless the operator chose
+    Claude fallback (Settings -> llm_unavailable_action)."""
+
+
 # Substrings that mark a provider-side usage/rate limit rather than a real error.
 # Matched case-insensitively against the envelope subtype+result, stderr, stdout.
 _RATE_LIMIT_MARKERS = (
@@ -57,6 +65,7 @@ class LLMResult:
     input_tokens: int = 0
     output_tokens: int = 0
     cost_usd: float = 0.0
+    backend: str = ""          # which reasoner served the call (recorded per call)
 
 
 def _extract_json(text: str) -> dict:
@@ -95,6 +104,14 @@ class ClaudeDriver:
     """Drives `claude -p` (headless). Each call is a fresh, stateless invocation;
     the harness passes the full context every turn, which keeps the audit trail
     explicit and avoids hidden session state."""
+
+    @property
+    def backend(self) -> str:
+        return "cmd" if self.custom_cmd else "claude"
+
+    @property
+    def label(self) -> str:
+        return "cmd" if self.custom_cmd else f"claude:{self.model or 'default'}"
 
     def __init__(self, model: str | None = None, extra_args: list[str] | None = None,
                  timeout: int = 1200):
@@ -212,4 +229,5 @@ class ClaudeDriver:
     def decide(self, system: str, user: str) -> tuple[dict, LLMResult]:
         """Return the parsed JSON decision plus accounting."""
         res = self.complete(system, user)
+        res.backend = self.label
         return _extract_json(res.text), res

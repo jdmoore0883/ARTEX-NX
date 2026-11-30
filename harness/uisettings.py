@@ -29,7 +29,17 @@ DEFAULTS = {
     "pb_max_tool_execs": 40,              # per-task cap on rule-driven tool runs
     "pb_max_chain_depth": 3,              # per-intent cap on chained rule runs
     "pb_enabled_packs": [],               # [] = all packs; else list of pack names
+    # ----- Reasoner (runtime overrides of config.json; "" = use config.json) -----
+    "reasoner": "",                       # "" | claude | local
+    "reasoner_planner": "",               # "" | claude | local
+    "reasoner_worker": "",
+    "reasoner_retester": "",
+    # Local model down/unreachable: pause the task (default) or retry the call on
+    # Claude (sends that prompt, incl. target data, to Anthropic; logged).
+    "llm_unavailable_action": "pause",    # pause | fallback_claude
 }
+
+REASONER_KEYS = ("reasoner", "reasoner_planner", "reasoner_worker", "reasoner_retester")
 
 # The automation keys (subset of DEFAULTS) a target may override per-engagement.
 PB_KEYS = (
@@ -64,6 +74,11 @@ def load_settings(cfg: dict) -> dict:
     except (TypeError, ValueError):
         s["log_retention_days"] = 14
     s["auto_resume_tasks"] = bool(s.get("auto_resume_tasks", True))
+    for k in REASONER_KEYS:
+        if s.get(k) not in ("", "claude", "local"):
+            s[k] = ""
+    if s.get("llm_unavailable_action") not in ("pause", "fallback_claude"):
+        s["llm_unavailable_action"] = "pause"
     s = sanitize_pb(s)
     return s
 
@@ -109,3 +124,14 @@ def save_settings(cfg: dict, updates: dict) -> dict:
         json.dump(s, f)
     os.replace(tmp, path)
     return load_settings(cfg)
+
+
+def effective_llm_cfg(cfg: dict, settings: dict | None = None) -> dict:
+    """config.json reasoner keys with the WebUI's non-empty runtime overrides on top."""
+    import config as _config  # local: keep import graph flat
+    out = {k: cfg.get(k, _config.DEFAULTS.get(k)) for k in _config.LLM_KEYS}
+    s = settings if settings is not None else load_settings(cfg)
+    for k in REASONER_KEYS:
+        if s.get(k):
+            out[k] = s[k]
+    return out

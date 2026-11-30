@@ -351,18 +351,40 @@ Binding off-loopback (`0.0.0.0`) with no credentials is refused at startup.
 
 ## Reasoning backend
 
-Each reasoning turn runs one command that returns a JSON decision. By default it's
-the Claude Code CLI (`claude -p`, no API key). Override via environment:
+Each reasoning turn returns a JSON decision that the harness validates and
+executes; the model never runs anything itself. Two backends, chosen per role:
 
-| Variable | Meaning |
-|----------|---------|
-| `ARTEXNX_CLAUDE_BIN` | path to the `claude` binary (default `claude`) |
-| `ARTEXNX_MODEL` / config `model` | model name passed to `claude --model` |
-| `ARTEXNX_LLM_CMD` | **replace** the reasoning command entirely, e.g. `"ollama run llama3"`, for a fully local model. Reads the prompt on stdin, prints the model's text to stdout. |
+| `reasoner` | What runs | Data leaves the box? |
+|---|---|---|
+| `claude` (default) | the Claude Code CLI (`claude -p`, your subscription, no API key) | yes, prompts (incl. tool output) go to Anthropic |
+| `local` | a local model behind llama.cpp `llama-server` (OpenAI-compatible HTTP), addressed by `llm_url` / `llm_token` like the tool agent | no (when `llm_url` is on your network) |
 
-On an all-in-one systemd install, the `artexnx-web` service runs as the user who
-signed into `claude`. To use a local model instead, add an `Environment=ARTEXNX_LLM_CMD=...`
-line to `/etc/systemd/system/artexnx-web.service` and `systemctl daemon-reload && systemctl restart artexnx-web`.
+Config keys (`config.json`; env override in brackets):
+
+| Key | Meaning |
+|---|---|
+| `reasoner` [`ARTEXNX_REASONER`] | `claude` or `local` for every role |
+| `reasoner_planner` / `reasoner_worker` / `reasoner_retester` | per-role override (`""` = use `reasoner`). E.g. Claude as planner + local workers. |
+| `llm_url` [`ARTEXNX_LLM_URL`] | local server base URL (default `http://127.0.0.1:8798`) |
+| `llm_token` [`ARTEXNX_LLM_TOKEN`] | bearer token (`llama-server --api-key-file`) |
+| `llm_model` [`ARTEXNX_LLM_MODEL`] | model name sent to the server (optional for llama-server) |
+| `llm_format` | `hermes` (default: actions declared as functions, reads `tool_calls` / `<tool_call>` blocks) or `json_schema` (constrained decision JSON) |
+| `llm_temperature` / `llm_top_p` | sampling (default 0.1 / 0.95) |
+| `llm_timeout` | seconds per call (default 1200; CPU inference is slow) |
+| `tool_output_chars` [`ARTEXNX_TOOL_OUTPUT_CHARS`] | max tool stdout shown to the model per turn (default 16000; ~6000 suits an 8k-32k context). Full output is always kept in traces/scans. |
+| `model` [`ARTEXNX_MODEL`] | model passed to `claude --model` |
+| [`ARTEXNX_CLAUDE_BIN`] | path to the `claude` binary |
+| [`ARTEXNX_LLM_CMD`] | replace the Claude CLI with any command that reads the prompt on stdin and prints the model's text (tests, other CLIs). Does not affect `local`. |
+
+Runtime Settings (`webui_settings.json`) can override `reasoner` and the
+per-role keys, and set `llm_unavailable_action`: `pause` (default: the task is
+paused as `interrupted` and can be resumed) or `fallback_claude` (that call is
+retried on Claude and logged, so its prompt goes to Anthropic). Each LLM call
+records which backend served it (`llm_calls.backend`).
+
+Until the installer sets it up, run the server yourself, e.g.
+`llama-server -m model.gguf -c 16384 --jinja --host 127.0.0.1 --port 8798`, then set
+`"reasoner": "local"` in `config.json` and restart `artexnx-web`.
 
 ## Tuning
 
@@ -371,6 +393,7 @@ line to `/etc/systemd/system/artexnx-web.service` and `systemctl daemon-reload &
 | `max_planner_rounds` | hard cap on planner wake-ups per task |
 | `max_worker_turns` | max tool/reasoning turns per intent |
 | `model` | model passed to the `claude` CLI |
+| `tool_output_chars` | tool stdout shown to the model per turn |
 
 ## Troubleshooting
 

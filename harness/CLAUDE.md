@@ -11,7 +11,12 @@ graph.py          SQLite dual-graph store (asset graph + exploration graph). ALL
 scope.py          ScopeGate (include/exclude, domains+CIDR) + argv deny rules. Deterministic.
 tools.py          ToolDispatcher: scope-checks a tool call, then HTTP to the tool agent.
                   Adding a tool: see tool-agent/CLAUDE.md.
-agents/llm.py     ClaudeDriver: runs `claude -p` (or ARTEXNX_LLM_CMD), parses JSON out. NO API.
+agents/llm.py     ClaudeDriver: runs `claude -p` (or ARTEXNX_LLM_CMD), parses JSON out. No
+                  network client here. LLMError / LLMRateLimitError / LLMUnavailableError.
+agents/local_llm.py  LocalLLMDriver: llama-server (OpenAI API) via urllib; Hermes adapter
+                  (role_tools / decision_from_reply) -> the SAME decision JSON.
+agents/routing.py make_driver(role, cfg): claude | local per role; FallbackDriver applies
+                  Settings `llm_unavailable_action` (pause | fallback_claude) per call.
 agents/rules.py   RuleDriver: the DETERMINISTIC reasoner. Emits the SAME JSON decisions
                   as ClaudeDriver from playbook rules, or abstains (None). Consulted
                   BEFORE the LLM in run_worker. Also classify_llm_action() for learning.
@@ -93,6 +98,15 @@ progress past `ARTEXNX_STALL_SECONDS`). Restart/continue (`restart_task`) calls
 `reset_claimed_intents` (claimed→frontier) + `extend_budget` if exhausted, then
 enqueues — the engine resumes from graph state, it does not restart from zero.
 Tests: `tests/test_task_status.py`.
+
+## Reasoner selection (0.35.0)
+
+`Engine._llm(role)` builds one driver per role per run from config.json
+(`config.LLM_KEYS`) + WebUI overrides (`uisettings.effective_llm_cfg`).
+`LLMUnavailableError` subclasses `LLMRateLimitError`, so a down local server
+PAUSES the task (`interrupted`) through the existing rate-limit path. Every
+`llm_calls` row records `backend`. Tool stdout shown to the model is capped at
+`tool_output_chars`. Tests: tests/test_local_llm.py (stub HTTP server).
 
 ## Gotchas
 

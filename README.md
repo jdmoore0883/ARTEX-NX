@@ -113,7 +113,8 @@ no API key). Override it with environment variables:
 |----------|---------|
 | `ARTEXNX_CLAUDE_BIN` | path to the `claude` binary (default `claude`) |
 | `ARTEXNX_MODEL` | model name passed to `claude --model` (optional) |
-| `ARTEXNX_LLM_CMD` | **fully replace** the reasoning command, e.g. `ollama run llama3`. Reads the prompt on stdin, writes the model's text to stdout. Use this for a fully local model. |
+| `ARTEXNX_REASONER` | `claude` (default) or `local` (a llama.cpp `llama-server` at `ARTEXNX_LLM_URL`). See [docs/USAGE.md](docs/USAGE.md#reasoning-backend). |
+| `ARTEXNX_LLM_CMD` | replace the Claude CLI with any command that reads the prompt on stdin and writes the model's text to stdout. |
 
 No path uses a billed API key.
 

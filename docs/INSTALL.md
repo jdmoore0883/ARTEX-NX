@@ -50,8 +50,9 @@ You have three practical ways to get that login onto a (possibly headless) tools
    over SSH.
 
 All three end in the same place: a signed-in `claude` CLI the harness can call.
-If you'd rather run a **fully local model** instead, skip the Claude login and set
-`ARTEXNX_LLM_CMD` (e.g. `"ollama run llama3"`) — see [USAGE.md](USAGE.md#reasoning-backend).
+If you'd rather run a **fully local model** instead, skip the Claude login and use
+`"reasoner": "local"` with a llama.cpp `llama-server` — see
+[USAGE.md](USAGE.md#reasoning-backend).
 
 ---
 

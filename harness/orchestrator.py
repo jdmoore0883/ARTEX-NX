@@ -20,7 +20,7 @@ import os
 import sys
 import textwrap
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -29,11 +29,13 @@ import logkit
 import playbooks
 import storage
 import uisettings
-from agents.llm import ClaudeDriver, LLMError, LLMRateLimitError
+from agents.llm import LLMError, LLMRateLimitError, LLMUnavailableError
+from agents.routing import make_driver
 from agents.rules import RuleDriver, classify_llm_action
+from config import LLM_KEYS
 from graph import Graph
 from scope import ScopeGate, looks_like_target
-from tools import ToolAgentClient, ToolDispatcher
+from tools import TOOL_CATALOGUE, ToolAgentClient, ToolDispatcher
 
 log = logkit.get_logger()
 
@@ -64,6 +66,15 @@ def _log(msg: str):
     log.info(msg)
 
 
+def _pause_hint(e: Exception) -> str:
+    if isinstance(e, LLMUnavailableError):
+        return ("local LLM server unreachable/busy: check the artexnx-llm service and "
+                "llm_url (Settings can fall back to Claude instead); task paused as "
+                "'interrupted' and can be resumed")
+    return ("reasoning subscription usage/rate limit; task paused as 'interrupted' "
+            "and can be resumed when quota returns")
+
+
 def _args_json(args, limit: int = 2000) -> str:
     """Compact, stable JSON of a tool call's requested args, for log lines."""
     try:
@@ -82,6 +93,19 @@ class EngineConfig:
     max_planner_rounds: int = 12
     max_worker_turns: int = 10
     untrusted_boundary: bool = True
+    tool_output_chars: int = 16000
+    llm: dict = field(default_factory=dict)   # reasoner keys (config.LLM_KEYS)
+
+    @classmethod
+    def from_cfg(cls, cfg: dict) -> EngineConfig:
+        """Build from the merged config dict (config.load_config())."""
+        return cls(db_path=cfg["db_path"], agent_url=cfg["agent_url"],
+                   agent_token=cfg.get("agent_token", ""), model=cfg.get("model", ""),
+                   max_planner_rounds=int(cfg.get("max_planner_rounds", 12)),
+                   max_worker_turns=int(cfg.get("max_worker_turns", 10)),
+                   untrusted_boundary=bool(cfg.get("untrusted_boundary", True)),
+                   tool_output_chars=int(cfg.get("tool_output_chars", 16000)),
+                   llm={k: cfg[k] for k in LLM_KEYS if k in cfg})
 
 
 class Engine:
@@ -89,7 +113,21 @@ class Engine:
         self.cfg = cfg
         self.cfg_dict = {"db_path": cfg.db_path}   # for uisettings/playbooks/learning
         self.g = Graph(cfg.db_path)
-        self.llm = ClaudeDriver(model=cfg.model or None)
+        self._drivers: dict = {}
+
+    def _llm(self, role: str):
+        """The reasoning driver for a role (claude | local, per Settings), built
+        once per Engine (i.e. per run) so a Settings change applies to the next run.
+        The 'unavailable' action is re-read on every call."""
+        if role not in self._drivers:
+            settings = uisettings.load_settings(self.cfg_dict)
+            base = {**self.cfg.llm, "model": self.cfg.model or self.cfg.llm.get("model", "")}
+            llm_cfg = uisettings.effective_llm_cfg(base, settings)
+            self._drivers[role] = make_driver(
+                role, llm_cfg, tool_names=sorted(TOOL_CATALOGUE),
+                action_getter=lambda: uisettings.load_settings(
+                    self.cfg_dict)["llm_unavailable_action"])
+        return self._drivers[role]
 
     def _automation(self, company_id: str) -> dict:
         """Effective playbook automation settings for a target: global defaults
@@ -154,8 +192,9 @@ class Engine:
 
             Decide the next directions. Dispatch 0..N intents, or prove_goal, or done.
         """)
-        decision, res = self.llm.decide(system, user)
-        self.g.record_llm(task_id, "planner", res.input_tokens, res.output_tokens, res.cost_usd)
+        decision, res = self._llm("planner").decide(system, user)
+        self.g.record_llm(task_id, "planner", res.input_tokens, res.output_tokens, res.cost_usd,
+                          backend=res.backend)
         self.g.add_spend(task_id, turns=1, tokens=res.input_tokens + res.output_tokens)
         return decision
 
@@ -257,7 +296,7 @@ class Engine:
                 Turn {turn+1}/{self.cfg.max_worker_turns}. Decide next actions.
             """)
             try:
-                decision, res = self.llm.decide(system, user)
+                decision, res = self._llm("worker").decide(system, user)
             except LLMRateLimitError as e:
                 # Subscription usage/rate limit after retries were exhausted. Don't
                 # burn the rest of the intent's turns hammering it; stop this intent.
@@ -266,8 +305,7 @@ class Engine:
                 log.warning("worker reasoning rate-limited — %s",
                             logkit.kv(task=task_id[:8], intent=intent["id"][:8],
                                       turn=turn + 1, error=str(e),
-                                      hint="reasoning subscription usage/rate limit; "
-                                           "task will pause and can be resumed later"))
+                                      hint=_pause_hint(e)))
                 break
             except LLMError as e:
                 _log(f"worker LLM error: {e}")
@@ -275,7 +313,8 @@ class Engine:
                           logkit.kv(task=task_id[:8], intent=intent["id"][:8],
                                     turn=turn + 1, error=str(e)), exc_info=True)
                 break
-            self.g.record_llm(task_id, "worker", res.input_tokens, res.output_tokens, res.cost_usd)
+            self.g.record_llm(task_id, "worker", res.input_tokens, res.output_tokens, res.cost_usd,
+                              backend=res.backend)
             self.g.add_spend(task_id, turns=1, tokens=res.input_tokens + res.output_tokens)
             turn_tokens = res.input_tokens + res.output_tokens
 
@@ -416,7 +455,7 @@ class Engine:
             body = f"TOOL {tool} FAILED: {result.error}\n{result.stderr[:2000]}"
         else:
             body = (f"$ {' '.join(result.argv)}\n(exit {result.exit_code}, "
-                    f"{result.duration_ms}ms)\n{result.stdout[:16000]}")
+                    f"{result.duration_ms}ms)\n{result.stdout[:max(500, self.cfg.tool_output_chars)]}")
         return frame_untrusted(body) if self.cfg.untrusted_boundary else body
 
     # ---------- retester ----------
@@ -446,8 +485,9 @@ class Engine:
 
                 Decide whether it still reproduces.
             """)
-            decision, res = self.llm.decide(system, user)
-            self.g.record_llm(task_id, "retester", res.input_tokens, res.output_tokens, res.cost_usd)
+            decision, res = self._llm("retester").decide(system, user)
+            self.g.record_llm(task_id, "retester", res.input_tokens, res.output_tokens, res.cost_usd,
+                              backend=res.backend)
             for act in decision.get("actions", []):
                 if act.get("type") == "run_tool":
                     last_output = self._exec_tool(task_id, {"id": finding["intent_id"]},
@@ -496,16 +536,17 @@ class Engine:
                 _log(f"planner LLM rate-limited -> interrupted: {e}")
                 log.warning("planner reasoning rate-limited — %s", logkit.kv(
                     task=task_id[:8], round=rnd + 1, error=str(e),
-                    hint="reasoning subscription usage/rate limit; task paused as "
-                         "'interrupted' and can be resumed when quota returns"))
+                    hint=_pause_hint(e)))
                 self.g.set_task_status(task_id, "interrupted")
                 return {"status": "interrupted", "error": str(e)}
             except LLMError as e:
                 _log(f"planner LLM error: {e}")
                 log.error("planner reasoning failed — %s", logkit.kv(
                     task=task_id[:8], round=rnd + 1, error=str(e),
-                    hint="is the 'claude' CLI installed and logged in? "
-                         "run: claude --version"), exc_info=True)
+                    hint="reasoner=claude: is the 'claude' CLI installed and logged in "
+                         "(claude --version)? reasoner=local: is llama-server up at "
+                         "llm_url, and does the model answer in the expected format?"),
+                    exc_info=True)
                 self.g.set_task_status(task_id, "failed")
                 return {"status": "failed", "error": str(e)}
             outcome = self.apply_planner(task_id, decision)

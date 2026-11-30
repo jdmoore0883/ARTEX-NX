@@ -18,7 +18,28 @@ DEFAULTS = {
     "max_planner_rounds": 12,
     "max_worker_turns": 10,
     "untrusted_boundary": True,
+    # ----- reasoner (see harness/agents/routing.py) -----
+    "reasoner": "claude",              # claude | local
+    "reasoner_planner": "",            # per-role override; "" = use `reasoner`
+    "reasoner_worker": "",
+    "reasoner_retester": "",
+    "llm_url": "http://127.0.0.1:8798",  # local llama-server (OpenAI-compatible)
+    "llm_token": "",
+    "llm_model": "",
+    "llm_timeout": 1200,
+    "llm_temperature": 0.1,
+    "llm_top_p": 0.95,
+    "llm_format": "hermes",            # hermes | json_schema
+    # Max chars of a tool's stdout shown to the model per turn (full output is
+    # always kept in traces/scans). Lower it for small-context local models.
+    "tool_output_chars": 16000,
 }
+
+# Reasoner keys the Engine passes to agents/routing.py (also overridable at
+# runtime from WebUI Settings, see uisettings.REASONER_KEYS).
+LLM_KEYS = ("reasoner", "reasoner_planner", "reasoner_worker", "reasoner_retester",
+            "llm_url", "llm_token", "llm_model", "llm_timeout", "llm_temperature",
+            "llm_top_p", "llm_format", "model")
 
 
 def load_config(path: str | None = None) -> dict:
@@ -42,8 +63,20 @@ def load_config(path: str | None = None) -> dict:
         "ARTEXNX_KALI_URL": "agent_url",      # legacy
         "ARTEXNX_KALI_TOKEN": "agent_token",  # legacy
         "ARTEXNX_MODEL": "model",
+        "ARTEXNX_REASONER": "reasoner",
+        "ARTEXNX_LLM_URL": "llm_url",
+        "ARTEXNX_LLM_TOKEN": "llm_token",
+        "ARTEXNX_LLM_MODEL": "llm_model",
+        "ARTEXNX_TOOL_OUTPUT_CHARS": "tool_output_chars",
     }
     for env, key in env_map.items():
         if os.environ.get(env):
             cfg[key] = os.environ[env]
+    # numeric keys may arrive as strings (env, hand-edited JSON)
+    for key, typ in (("llm_timeout", int), ("tool_output_chars", int),
+                     ("llm_temperature", float), ("llm_top_p", float)):
+        try:
+            cfg[key] = typ(cfg[key])
+        except (TypeError, ValueError):
+            cfg[key] = DEFAULTS[key]
     return cfg

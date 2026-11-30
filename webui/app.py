@@ -143,12 +143,7 @@ def g() -> Graph:
 
 
 def _engine() -> Engine:
-    ec = EngineConfig(db_path=CFG["db_path"], agent_url=CFG["agent_url"],
-                      agent_token=CFG["agent_token"], model=CFG.get("model", ""),
-                      max_planner_rounds=CFG["max_planner_rounds"],
-                      max_worker_turns=CFG["max_worker_turns"],
-                      untrusted_boundary=CFG["untrusted_boundary"])
-    return Engine(ec)
+    return Engine(EngineConfig.from_cfg(CFG))
 
 
 def _queue_position(task_id: str) -> int:

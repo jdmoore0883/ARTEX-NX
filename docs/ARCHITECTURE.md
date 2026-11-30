@@ -25,8 +25,14 @@ ARTEX-NX instead invokes the local `claude` CLI headlessly
 the harness passes the full, explicit context every time, which keeps the audit
 trail clean and avoids hidden session state. Because the model only ever returns
 a **JSON decision** that the harness executes, the harness — not the model —
-owns tool execution, scope checks, evidence capture and budgets. Swap the CLI for
-any local-model command via `ARTEXNX_LLM_CMD`; the contract is unchanged.
+owns tool execution, scope checks, evidence capture and budgets.
+
+A **local reasoner** (`reasoner = "local"`, per role if wanted) talks to a
+llama.cpp `llama-server` over its OpenAI-compatible API instead
+(`harness/agents/local_llm.py`, routed by `agents/routing.py`). The role's
+actions are declared as functions (Hermes tool-calling) and the reply is
+translated back into the same decision JSON, so the contract is unchanged.
+`ARTEXNX_LLM_CMD` can still replace the Claude CLI with any stdin/stdout command.
 
 ## Dual graph (SQLite)
 
@@ -81,7 +87,7 @@ accumulated on the task, so it survives process restarts.
 
 - **Browser/authenticated capture**: ingest batches into `traffic` (an endpoint
   like ARTEX's `/api/traffic/ingest` could post here).
-- **Multi-backend reasoning**: `ARTEXNX_LLM_CMD` already allows local models; a
-  rotation wrapper could alternate commands per turn.
+- **Multi-backend reasoning**: per-role `reasoner_*` keys already mix Claude and a
+  local model; a rotation policy could alternate per turn.
 - **ScopeSentry / external asset import**: bulk `upsert_asset()` by company.
 - **Coverage graph**: `anchors` + `graph_overview()` already expose tested/untested.

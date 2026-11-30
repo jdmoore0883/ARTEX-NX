@@ -4,6 +4,42 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.35.0 — 2026-11-29
+
+- **Local reasoner (harness side).** New `reasoner = "local"` drives a local model
+  behind llama.cpp `llama-server` (OpenAI-compatible HTTP), addressed by
+  `llm_url` / `llm_token` exactly like the tool agent, so the model server can
+  live on this box or another one. Claude stays the default and fully supported.
+  - `harness/agents/local_llm.py` (`LocalLLMDriver`, stdlib urllib). Default
+    `llm_format = "hermes"`: each role's JSON actions are declared as functions,
+    and the reply's `tool_calls` (or `<tool_call>{...}</tool_call>` blocks, or a
+    plain decision JSON) are translated into the SAME decision JSON as before.
+    Unknown actions / malformed arguments are rejected. `json_schema` mode
+    (constrained decision JSON) is the fallback option. Sampling defaults to
+    temperature 0.1 / top_p 0.95.
+  - **Per-role reasoner:** `reasoner_planner` / `reasoner_worker` /
+    `reasoner_retester` (e.g. Claude planner + local workers). Runtime overrides
+    live in `webui_settings.json` (WebUI controls arrive in a later release).
+  - **Local server down/busy** raises `LLMUnavailableError`: by default the task
+    PAUSES (`interrupted`, resumable), like a Claude rate limit. Setting
+    `llm_unavailable_action = "fallback_claude"` instead retries that call on
+    Claude and logs a warning (its prompt then goes to Anthropic). Never silent.
+  - Token usage from the server is recorded, so `budget_tokens` keeps working.
+    New `llm_calls.backend` column (migrated) records which backend served each
+    call, including fallbacks; it survives export/import.
+- **`tool_output_chars`** (config / `ARTEXNX_TOOL_OUTPUT_CHARS`, default 16000):
+  how much tool stdout the model sees per turn; lower it for small-context models.
+  Full output is still kept in traces, scans and evidence.
+- `ARTEXNX_LLM_CMD` now replaces only the Claude CLI (the `claude` backend); it
+  no longer overrides a `local` reasoner. Existing setups that only set
+  `ARTEXNX_LLM_CMD` behave as before.
+- `EngineConfig.from_cfg()` replaces three hand-built configs (WebUI, CLI run,
+  CLI retest), so new config keys reach the engine everywhere.
+- Docs: USAGE "Reasoning backend" rewritten; ARCHITECTURE, README, INSTALL,
+  CLAUDE.md files updated. Tests: `tests/test_local_llm.py` (stub OpenAI server:
+  translation, token/sampling, 503/unreachable, pause vs fallback, per-role
+  routing, end-to-end task with backend recorded).
+
 ## 0.34.1 — 2026-11-29
 
 - **Security: free-form `flags` can no longer widen scope.** Only `args.target`

@@ -42,9 +42,11 @@ example distro.
 
 An autonomous, multi-agent **penetration-testing harness** — a from-scratch
 reimplementation of the ideas in [ARTEX](https://github.com/BaaRai/ARTEX) with one
-deliberate difference: **no LLM API**. Reasoning is driven by the local
-**Claude Code CLI** (`claude -p`), using the operator's subscription, not a
-metered key. Everything is designed to run **on one tools host**.
+deliberate difference: **no metered LLM API**. Reasoning is driven by the local
+**Claude Code CLI** (`claude -p`, the operator's subscription) or, per role, by a
+**local model** behind llama.cpp `llama-server` (`reasoner = "local"`, addressed
+by `llm_url`/`llm_token` like the tool agent). Everything is designed to run **on
+one tools host**; the model server (like the tool agent) may live elsewhere.
 
 Core loop: a **planner** decomposes a goal into **intents**; **workers** each claim
 one intent and run **real tools** on the tools host; results are written back into a
@@ -58,7 +60,9 @@ The harness owns a **ReAct loop**. The model is only ever asked to return a **JS
 decision**; the harness executes it. The model never touches tools, the DB, scope,
 or budgets directly. This is what makes "no API" work (swap the CLI for any
 command via `ARTEXNX_LLM_CMD`) and what keeps the whole thing auditable. **Preserve
-this boundary.** If you add a capability, add it as (a) a JSON action the harness
+this boundary.** The local reasoner keeps it: its function calls are translated
+into the same decision JSON and validated (agents/local_llm.py). If you add a
+capability, add it as (a) a JSON action the harness
 interprets, and/or (b) a deterministic gate — never by letting the model act.
 
 ## Where the detail lives

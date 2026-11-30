@@ -105,13 +105,7 @@ def main():
             for row in g.list_tasks():
                 print(f"{row['id'][:8]}  [{row['status']:8}] {row['title']}  :: {row['goal'][:60]}")
         elif args.op == "run":
-            ecfg = EngineConfig(
-                db_path=cfg["db_path"], agent_url=cfg["agent_url"],
-                agent_token=cfg["agent_token"], model=cfg.get("model", ""),
-                max_planner_rounds=cfg["max_planner_rounds"],
-                max_worker_turns=cfg["max_worker_turns"],
-                untrusted_boundary=cfg["untrusted_boundary"])
-            eng = Engine(ecfg)
+            eng = Engine(EngineConfig.from_cfg(cfg))
             result = eng.run_task(args.a1)
             print(json.dumps({k: (len(v) if k == "findings" else v)
                               for k, v in result.items()}, indent=2))
@@ -121,9 +115,7 @@ def main():
             if fnd["evidence"]:
                 print(f"           evidence: {fnd['evidence'][:120]}")
     elif args.cmd == "retest":
-        ecfg = EngineConfig(db_path=cfg["db_path"], agent_url=cfg["agent_url"],
-                            agent_token=cfg["agent_token"], model=cfg.get("model", ""))
-        eng = Engine(ecfg)
+        eng = Engine(EngineConfig.from_cfg(cfg))
         print(json.dumps(eng.run_retester(args.finding_id, args.note), indent=2))
     elif args.cmd == "version":
         from version import get_version
