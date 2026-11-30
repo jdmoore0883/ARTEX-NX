@@ -42,6 +42,8 @@ Plain Debian (12/13) and other non-Kali hosts are now supported end to end.
 - **Flask 2.2+** (`webui/requirements.txt`): Debian 12's Flask works; tested
   with Python 3.11 + Flask/Werkzeug 2.2.2.
 - docs/INSTALL.md: distro-neutral prerequisites and a Debian section.
+- `tool-agent/install-tools.sh` is executable again in the repo, so the documented
+  `sudo /opt/artexnx/tool-agent/install-tools.sh` works after an `--all` install.
 
 ## 0.40.0 — 2026-11-30
 
