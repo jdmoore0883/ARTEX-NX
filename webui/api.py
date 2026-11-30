@@ -1181,6 +1181,27 @@ def update_reasoner():
     return ok(M.svc_set_reasoner(body()))
 
 
+@op("GET", "/settings/reasoner/models", "Local models installable from the WebUI",
+    "Settings")
+def get_llm_models():
+    """Each model, whether its download is configured yet, the installed one, and
+    whether the root updater can apply a change here."""
+    return ok(M.svc_llm_models())
+
+
+@op("POST", "/settings/reasoner/model", "Install / switch the local model on this host",
+    "Settings", ui=["settings_llm_model"], json_body=obj({
+        "model": {"type": "string", "enum": ["bimo", "test"]},
+        "force": {**BOOL, "description": "Interrupt running/queued tasks (the services "
+                  "restart)"}}, ["model"]))
+def request_llm_model():
+    """Asks the root updater to re-run the installer (installed branch) with
+    `--reasoner local --llm-model <model>`. 409 while tasks run unless force, or
+    when that download is not configured yet; 503 without the updater."""
+    d = body()
+    return ok(M.svc_llm_model_request(d.get("model", ""), force=bool(d.get("force"))))
+
+
 @op("GET", "/settings/org/logo", "Get the organization logo", "Settings",
     ui=["org_logo"], responses=binary("image/*", "Logo image"))
 def get_org_logo():

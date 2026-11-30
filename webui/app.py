@@ -609,6 +609,91 @@ def svc_set_reasoner(updates: dict) -> dict:
     return svc_reasoner_state(check_health=False)
 
 
+def _llm_pins() -> dict:
+    """KEY="value" pairs from scripts/llm-pins.conf (data-only file)."""
+    out = {}
+    try:
+        with open(os.path.join(ROOT, "scripts", "llm-pins.conf")) as f:
+            for line in f:
+                k, sep, v = line.strip().partition("=")
+                if sep and k.startswith("ARTEXNX_") and not k.startswith("#"):
+                    out[k] = v.split("#", 1)[0].strip().strip('"')
+    except OSError:
+        pass
+    return out
+
+
+def _pinned(v: str) -> bool:
+    return bool(v) and not v.startswith("__REPLACE_ME_")
+
+
+def svc_llm_models() -> dict:
+    """Which local models can be installed from the WebUI (via the root updater),
+    whether each download is configured yet, and the installed one."""
+    pins = _llm_pins()
+    bimo_ok = _pinned(pins.get("ARTEXNX_LLM_GGUF_BASE_URL", "")) and any(
+        _pinned(pins.get(f"ARTEXNX_LLM_GGUF_FILE_{q}", "")) and
+        _pinned(pins.get(f"ARTEXNX_LLM_GGUF_SHA256_{q}", ""))
+        for q in ("Q4_K_M", "Q5_K_M", "Q8_0"))
+    test_ok = (_pinned(pins.get("ARTEXNX_LLM_TEST_URL", "")) and
+               _pinned(pins.get("ARTEXNX_LLM_TEST_SHA256", "")))
+    llama_ok = _pinned(pins.get("ARTEXNX_LLAMACPP_TAG", ""))
+    installed = ""
+    try:
+        with open(os.path.join(ROOT, "llm", "models", ".active")) as f:
+            installed = f.read().strip()
+    except OSError:
+        pass
+    avail = updater.availability()
+    return {
+        "installed": installed,          # bimo | test | file | "" (none on this host)
+        "models": [
+            {"id": "bimo", "name": pins.get("ARTEXNX_LLM_MODEL_NAME", "Bimo-7B-CyberAgent"),
+             "available": bimo_ok, "note": "sized to this host's RAM/VRAM"},
+            {"id": "test", "name": pins.get("ARTEXNX_LLM_TEST_NAME", "tiny test model"),
+             "available": test_ok, "note": "TEST ONLY: exercises the whole path on small boxes"},
+        ],
+        "llama_cpp_pinned": llama_ok,
+        "can_apply": bool(avail.get("can_apply")),
+        "reason": "" if avail.get("can_apply") else avail.get("reason", ""),
+    }
+
+
+def svc_llm_model_request(model: str, force: bool = False, user: str = "") -> dict:
+    """Install / switch the local model on THIS host. The WebUI is unprivileged:
+    it asks the root updater to re-run the installer for the installed branch
+    with a fixed, whitelisted flag (--reasoner local --llm-model test|bimo).
+    That restarts the services, so running/queued tasks block it unless force."""
+    model = (model or "").strip().lower()
+    info = svc_llm_models()
+    m = next((x for x in info["models"] if x["id"] == model), None)
+    if not m:
+        raise ServiceError("Choose bimo or test.")
+    if not m["available"]:
+        raise ServiceError(f"The {m['name']} download is not configured yet "
+                           "(scripts/llm-pins.conf).", 409)
+    if not info["can_apply"]:
+        raise ServiceError(f"The updater is not available here: {info['reason']}", 503)
+    if updater.read_status().get("state") == "running":
+        raise ServiceError("An update is already running.", 409)
+    if _active_runs() and not force:
+        raise ServiceError(
+            f"{len(_active_runs())} task(s) are running or queued; installing a model "
+            "restarts the services and interrupts them. Confirm interrupting them.", 409)
+    try:
+        req = updater.write_request(updater.installed_ref(), int(_time.time()),
+                                    user or _display_user(), RUNNING_VERSION,
+                                    llm_model=model)
+    except (updater.UpdateError, OSError) as e:
+        LOG.error("local model request failed — %s", logkit.kv(
+            model=model, error=str(e), hint="re-run install.sh to (re)install the updater"),
+            exc_info=True)
+        raise ServiceError(f"Could not request the model install: {e}", 503)
+    LOG.warning("local model install requested — %s", logkit.kv(
+        model=model, user=req["requested_by"], forced=bool(force)))
+    return {**req, "model": model}
+
+
 def svc_set_log_level(level: str) -> None:
     level = (level or "").strip()
     if level not in logkit.VALID_LEVELS:
@@ -1067,6 +1152,11 @@ TIP = {
                  "tool output from targets, go to Anthropic). Local = a model behind "
                  "llama.cpp llama-server at llm_url (data stays on your network). "
                  "Mix per role, e.g. Claude as planner with local workers."),
+    "llm_model": ("Installs or switches the local model on this host through the "
+                  "updater (the WebUI cannot do it itself): it re-runs the installer "
+                  "for the installed branch, downloads and verifies the model, sets "
+                  "the reasoner to local and restarts the services. The test model "
+                  "is only for checking that everything works on small boxes."),
     "llm_unavailable": ("If the local model server is down or busy: Pause keeps the "
                         "task resumable and sends nothing elsewhere. Fall back retries "
                         "that call on Claude and logs it, so its prompt leaves your "
@@ -4232,6 +4322,39 @@ _CMP_BADGE = {"newer": "<span class='st st-done'>newer</span>",
               "unknown": "<span class='st'>?</span>"}
 
 
+def _llm_model_form() -> str:
+    info = svc_llm_models()
+    esc = _html_escape
+    cur = {"bimo": "Bimo-7B", "test": "test model", "file": "your own GGUF"}.get(
+        info["installed"], "none on this host")
+    any_ok = any(m["available"] for m in info["models"])
+    # With nothing installable, still SHOW the first option's label (a select whose
+    # options are all disabled renders blank) and disable the button instead.
+    opts = "".join(
+        f"<option value='{m['id']}' "
+        f"{'' if m['available'] else 'disabled'}{' selected' if not any_ok and i == 0 else ''}>"
+        f"{esc(m['name'])}{'' if m['available'] else ' (download not configured yet)'}</option>"
+        for i, m in enumerate(info["models"]))
+    disabled = "" if info["can_apply"] and any_ok else "disabled"
+    why = ("" if info["can_apply"] else
+           f"<div class='muted'>Not available here: {esc(info['reason'])}</div>")
+    warn = ("" if info["llama_cpp_pinned"] else
+            "<div class='muted'>llama.cpp is not pinned yet in "
+            "<code>scripts/llm-pins.conf</code>, so the installer cannot fetch "
+            "<code>llama-server</code> itself.</div>")
+    return f"""
+      <form method="post" action="{url_for('settings_llm_model')}" class="inline"
+            style="margin-top:12px">
+        <div><label>Local model on this host
+          <span class="hint" title="{TIP['llm_model']}">?</span>
+          <span class="muted">(installed: <b>{esc(cur)}</b>)</span></label>
+          <select name="model">{opts}</select></div>
+        <label style="display:inline"><input type="checkbox" name="force" value="1"
+          style="width:auto"> interrupt running tasks</label>
+        <button class="btn ghost sm" {disabled}>Install / switch</button>
+      </form>{why}{warn}"""
+
+
 def _reasoner_card() -> str:
     st = svc_reasoner_state()
     esc = _html_escape
@@ -4281,6 +4404,7 @@ def _reasoner_card() -> str:
         </div>
         <div style="margin-top:10px"><button class="btn ghost sm">Save</button></div>
       </form>
+      {_llm_model_form()}
       <div class="muted" style="margin-top:10px">Local model server:
         <code>{esc(st['llm_url'])}</code> · {health} · format <code>{esc(st['llm_format'])}</code>
         · token {'set' if st['llm_token_set'] else 'not set'}
@@ -4604,6 +4728,18 @@ def settings_reasoner():
     except ServiceError as e:
         flash(str(e)); return redirect(url_for("settings"))
     flash("Reasoner settings saved. They apply from the next task run.")
+    return redirect(url_for("settings"))
+
+
+@app.route("/settings/reasoner/model", methods=["POST"])
+def settings_llm_model():
+    try:
+        svc_llm_model_request(request.form.get("model", ""),
+                              force=request.form.get("force") == "1")
+    except ServiceError as e:
+        flash(str(e)); return redirect(url_for("settings"))
+    flash("Local model install requested. The updater re-runs the installer now and "
+          "restarts the services; progress shows under Software updates.")
     return redirect(url_for("settings"))
 
 

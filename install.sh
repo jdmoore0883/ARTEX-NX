@@ -89,7 +89,8 @@ Reasoner / local model options (all, web, llm):
                         http://10.0.0.6:8798 (with --llm-token); nothing installed here
   --llm-token TOKEN     bearer token printed by that host's --llm install
   --llm-port N          local model server port (default 8798)
-  --llm-test-model      install the tiny TEST model instead of Bimo-7B (small boxes)
+  --llm-model M         bimo (default) | test; on an existing install this switches model
+  --llm-test-model      same as --llm-model test: the tiny TEST model (small boxes)
   --llm-model-file F    use this GGUF file (copied into place) instead of downloading
   --llm-quant Q         Q4_K_M | Q5_K_M | Q8_0 (default: largest that fits RAM/VRAM)
   --llm-ctx N           context length (default: largest of 32768/16384/8192 that fits)
@@ -187,6 +188,8 @@ parse_args() {
       --agent)                        MODE="agent" ;;
       --llm|--llm-only|--model-server) MODE="llm" ;;
       --llm-test-model)               LLM_MODEL="test" ;;
+      --llm-model)     LLM_MODEL="${2:?--llm-model needs a value}"; shift ;;
+      --llm-model=*)   LLM_MODEL="${1#*=}" ;;
       --with-claude)                  WANT_CLAUDE="yes" ;;
       --reasoner)      REASONER="${2:?--reasoner needs a value}"; shift ;;
       --reasoner=*)    REASONER="${1#*=}" ;;
@@ -241,6 +244,7 @@ parse_args() {
     shift
   done
   case "${REASONER}" in ""|claude|local) ;; *) die "--reasoner must be claude or local" ;; esac
+  case "${LLM_MODEL}" in ""|bimo|test|file) ;; *) die "--llm-model must be bimo or test (or use --llm-model-file)" ;; esac
   case "${LLM_QUANT}" in ""|Q4_K_M|Q5_K_M|Q8_0) ;; *) die "--llm-quant must be Q4_K_M, Q5_K_M or Q8_0" ;; esac
   case "${LLM_BUILD}" in ""|prebuilt|source|cuda-toolkit) ;; *) die "--llm-build must be prebuilt, source or cuda-toolkit" ;; esac
   [[ -z "${LLM_CTX}" || "${LLM_CTX}" =~ ^[0-9]+$ ]] || die "--llm-ctx must be a number"
@@ -599,7 +603,8 @@ resolve_llm() {   # every reasoner / model question, asked up front
     if [[ "${REASONER}" == "local" ]]; then
       if [[ -n "${LLM_URL}" ]]; then
         LLM_LOCAL=0                                   # remote server: nothing installed here
-      elif [[ "${IS_UPDATE}" -eq 1 && "${EXIST_LLM}" -eq 0 && "${REASONER_GIVEN}" -eq 0 ]]; then
+      elif [[ "${IS_UPDATE}" -eq 1 && "${EXIST_LLM}" -eq 0 && "${REASONER_GIVEN}" -eq 0 \
+               && -z "${LLM_MODEL}" ]]; then
         LLM_LOCAL=0                                   # update: keep a remote / self-managed server as is
       else
         LLM_LOCAL=1; LLM_DIR="${PREFIX}/llm"; LLM_BIND="127.0.0.1"

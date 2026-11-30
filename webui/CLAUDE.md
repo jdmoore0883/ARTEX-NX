@@ -71,7 +71,12 @@ Flask UI: targets CRUD + tasks + findings + reports + playbooks + logs + Setting
   runtime overrides of the per-role reasoner + `llm_unavailable_action` in
   uisettings; server URL/token/model stay install-time config.json keys (the
   token is never rendered or returned). Health is probed only when a role uses
-  `local`.
+  `local`. **Local model install/switch** (`_llm_model_form`, `svc_llm_models` /
+  `svc_llm_model_request`, route `settings_llm_model`, API
+  `/api/v1/settings/reasoner/model[s]`): writes an updater request with a
+  whitelisted `llm_model` (test|bimo); the ROOT updater maps it to fixed
+  installer flags (`LLM_MODEL_FLAGS` in scripts/artexnx-updater.py). Availability
+  comes from `scripts/llm-pins.conf` (placeholders = not installable).
 - **Logs** page is static by default (no `POLL`); a Refresh button + Live checkbox
   drive a page-local poller that skips updates while text is selected. Force
   rotation calls `logkit.force_rotate()`.

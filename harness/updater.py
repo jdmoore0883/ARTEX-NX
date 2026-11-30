@@ -228,17 +228,25 @@ def read_request(conf: dict | None = None) -> dict:
         return {}
 
 
+LLM_MODELS = ("test", "bimo")
+
+
 def write_request(ref: str, run_at: int, requested_by: str, from_version: str,
-                  conf: dict | None = None) -> dict:
-    """Atomically write the request file (replaces any pending request)."""
+                  conf: dict | None = None, llm_model: str = "") -> dict:
+    """Atomically write the request file (replaces any pending request).
+    `llm_model` ("test" | "bimo") also installs/switches the local model."""
     conf = conf if conf is not None else load_conf()
     avail = availability(conf)
     if not avail["can_apply"]:
         raise UpdateError(avail["reason"])
     if not valid_ref(ref):
         raise UpdateError(f"invalid branch name: {ref!r}")
+    if llm_model and llm_model not in LLM_MODELS:
+        raise UpdateError(f"invalid local model: {llm_model!r}")
     req = {"ref": ref, "run_at": int(run_at), "requested_at": int(time.time()),
            "requested_by": (requested_by or "")[:64], "from_version": from_version[:40]}
+    if llm_model:
+        req["llm_model"] = llm_model
     rp = request_path(conf)
     tmp = f"{rp}.tmp{os.getpid()}"
     with open(tmp, "w") as f:

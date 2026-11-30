@@ -143,6 +143,9 @@ curl -s $AUTH -OJ $API/backups/artexnx-backup-20261129-020000-nightly.tar.gz
 | `GET /settings/reasoner` | effective reasoner per role (`planner`/`worker`/`retester`: `claude` or `local`), config.json values vs runtime overrides, `llm_unavailable_action`, local server URL/model/format, and a live `health` check when a role uses the local model. The token is never returned. |
 | `PATCH /settings/reasoner` | any of `reasoner`, `reasoner_planner`, `reasoner_worker`, `reasoner_retester` (`""` = use config.json, `claude`, `local`) and `llm_unavailable_action` (`pause` \| `fallback_claude`). Applies from the next task run. |
 
+| `GET /settings/reasoner/models` | local models installable from the WebUI (`bimo`, `test`), whether each download is configured yet, the installed one, and whether the updater can apply a change here |
+| `POST /settings/reasoner/model` | `{"model": "test"\|"bimo", "force": false}` → the root updater re-runs the installer (installed branch) with `--reasoner local --llm-model <model>` and restarts the services. 409 while tasks run (unless `force`) or when that download is not configured; 503 without the updater |
+
 `GET /tasks/{tid}` also returns `llm_backends`: calls and tokens per backend
 (e.g. `local:default`, `claude:default (fallback)`).
 

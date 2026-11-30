@@ -46,6 +46,10 @@ paths:
   REQUEST_DIR=`<prefix>/data/update`), and the `artexnx-update.{service,path,timer}`
   units. `start_services` must never restart `artexnx-update.service` (it is
   what runs install.sh during a WebUI update). uninstall.sh removes it all.
+  A request may carry `llm_model` (only `test`|`bimo`, validated as a str in
+  `read_request`); the updater appends FIXED flags from `LLM_MODEL_FLAGS`. Never
+  pass request content to install.sh any other way: the request dir is
+  writable by the unprivileged WebUI user.
 - The old `install-allinone.sh` + `tool-agent/install.sh` are deprecated forwarders.
 - `scripts/ensure-claude.sh`: distro-agnostic install/repair/locate of the Claude
   Code CLI (native installer first, npm fallback, stub repair). Sourced by the

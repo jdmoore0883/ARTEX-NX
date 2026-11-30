@@ -385,6 +385,14 @@ retried on Claude and logged, so its prompt goes to Anthropic). Each LLM call
 records which backend served it (`llm_calls.backend`); the task page shows the
 per-backend call counts.
 
+**Settings → Reasoner → Local model on this host** installs or switches the local
+model (Bimo-7B, or the tiny *test* model for checking the whole path on a small
+box). The WebUI is unprivileged, so it asks the root updater (the same one that
+applies **Software updates**) to re-run the installer for the installed branch with
+`--reasoner local --llm-model <model>`. Only those two values are accepted. Progress
+and the result show under Software updates. The services restart, so running
+tasks are interrupted only if you tick the box.
+
 The installer sets all of this up (`--reasoner local`, see
 [INSTALL.md](INSTALL.md#choosing-the-reasoner-claude-or-a-local-model)): the
 `artexnx-llm` service, the model, `llm_url` / `llm_token` and a lower

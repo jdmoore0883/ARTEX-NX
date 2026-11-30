@@ -4,6 +4,28 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.38.0 — 2026-11-29
+
+- **Install or switch the local model from the WebUI** (Settings → Reasoner →
+  *Local model on this host*) and the API (`GET /api/v1/settings/reasoner/models`,
+  `POST /api/v1/settings/reasoner/model`). Choices: Bimo-7B, or the tiny **test**
+  model for checking the whole path on small boxes. The WebUI stays
+  unprivileged: it writes an update request carrying `llm_model`, and the root
+  updater re-runs the installer for the installed branch with FIXED flags
+  (`--reasoner local --llm-model test|bimo`). The request can only name one of
+  those two values. Progress shows under Software updates. Running tasks block it
+  unless "interrupt running tasks" is ticked, and a download that is not
+  configured yet (`scripts/llm-pins.conf` placeholder) cannot be chosen.
+- Installer: `--llm-model bimo|test` (`--llm-test-model` stays as an alias). On
+  an existing install it switches the model; on an update it also sets up the
+  server when one was not installed before.
+- Root updater hardening: a request whose `llm_model` is not a string (e.g. a
+  JSON list) is now rejected cleanly instead of crashing the updater.
+- Docs: API.md, USAGE, webui/CLAUDE.md, install rules. Tests:
+  `tests/test_llm_model_switch.py` (request writing + validation, root-updater
+  whitelist and argv, WebUI/API refusal for unconfigured downloads, request
+  written when configured).
+
 ## 0.37.0 — 2026-11-29
 
 - **Installer: every question first, then one "Proceed?".** `install.sh` now

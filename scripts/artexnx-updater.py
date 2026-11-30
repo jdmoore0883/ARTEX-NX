@@ -55,6 +55,15 @@ HISTORY_KEEP = 20
 INSTALL_TIMEOUT = 40 * 60
 
 
+# A WebUI request may also switch the local model. The request is untrusted, so
+# it can only name one of these keys; the installer flags are fixed HERE.
+LLM_MODEL_FLAGS = {
+    "": [],
+    "test": ["--reasoner", "local", "--llm-model", "test"],
+    "bimo": ["--reasoner", "local", "--llm-model", "bimo"],
+}
+
+
 def valid_ref(ref) -> bool:
     return (isinstance(ref, str) and bool(REF_RE.match(ref)) and ".." not in ref
             and "//" not in ref and not ref.endswith((".lock", "/", ".")))
@@ -145,7 +154,10 @@ def read_request(path: str) -> dict | None:
         raise ValueError("invalid run_at in request") from e
     who = str(data.get("requested_by") or "")
     who = re.sub(r"[^A-Za-z0-9._@ -]", "", who)[:64]
-    return {"ref": ref, "run_at": run_at, "requested_by": who}
+    llm_model = data.get("llm_model") or ""
+    if not isinstance(llm_model, str) or llm_model not in LLM_MODEL_FLAGS:
+        raise ValueError("invalid llm_model in request")
+    return {"ref": ref, "run_at": run_at, "requested_by": who, "llm_model": llm_model}
 
 
 # --------------------------------------------------------------------------- #
@@ -198,9 +210,9 @@ def read_version(path: str) -> str:
         return "unknown"
 
 
-def run_install(src: str, repo: str, ref: str, log_file: str) -> int:
+def run_install(src: str, repo: str, ref: str, log_file: str, llm_model: str = "") -> int:
     cmd = ["bash", os.path.join(src, "install.sh"), "--update", "--yes",
-           "--source", src, "--ref", ref, "--repo", repo]
+           "--source", src, "--ref", ref, "--repo", repo, *LLM_MODEL_FLAGS[llm_model]]
     fd = os.open(log_file, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "a") as lf:
         lf.write(f"[{now_iso()}] $ {' '.join(cmd)}\n")
@@ -259,7 +271,8 @@ def main() -> int:
                  from_version=from_v, to_version="", requested_by=req["requested_by"],
                  started_at=int(time.time()), finished_at=0, message="", log_file=log_file)
     log(log_file, f"update starting: {repo}@{ref} (installed {from_v}) "
-                  f"requested_by={req['requested_by'] or '-'}")
+                  f"requested_by={req['requested_by'] or '-'}"
+                  + (f" llm_model={req['llm_model']}" if req["llm_model"] else ""))
 
     work = tempfile.mkdtemp(prefix="artexnx-update.")   # root-only, 0700
     try:
@@ -279,10 +292,11 @@ def main() -> int:
                          message="download validated (--no-install; nothing changed)")
             return 0
         log(log_file, f"downloaded {repo}@{ref} ({new_v}); running install.sh --update")
-        rc = run_install(src, repo, ref, log_file)
+        rc = run_install(src, repo, ref, log_file, req["llm_model"])
         installed = read_version(os.path.join(prefix, "VERSION"))
         if rc == 0:
-            msg = f"updated {from_v} -> {installed}; services restarted"
+            msg = f"updated {from_v} -> {installed}; services restarted" + (
+                f"; local model: {req['llm_model']}" if req["llm_model"] else "")
             log(log_file, msg)
             write_status(status_file, state="success", phase="", to_version=installed,
                          message=msg, finished_at=int(time.time()))
