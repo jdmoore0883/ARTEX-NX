@@ -30,8 +30,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(ROOT, "harness"))
 
-from config import load_config          # noqa: E402
-import webauth                           # noqa: E402
+import webauth  # noqa: E402
+from config import load_config  # noqa: E402
 
 
 def main() -> int:

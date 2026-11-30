@@ -24,6 +24,12 @@ paths:
   defaults. `write_config` MERGES into config.json, `write_agent_env` keeps the
   token, and `start_services` RESTARTS (not `enable --now`, which leaves old code
   running). Never regenerate a password or reset bind on update.
+- **WebUI updater** (`setup_updater`, all/web modes): installs
+  `scripts/artexnx-updater.py` as root-owned `/usr/local/sbin/artexnx-updater`,
+  writes `/etc/artexnx-update.conf` (REPO, REF via `installed_ref`, PREFIX,
+  REQUEST_DIR=`<prefix>/data/update`), and the `artexnx-update.{service,path,timer}`
+  units. `start_services` must never restart `artexnx-update.service` (it is
+  what runs install.sh during a WebUI update). uninstall.sh removes it all.
 - The old `install-allinone.sh` + `tool-agent/install.sh` are deprecated forwarders.
 - `scripts/ensure-claude.sh`: distro-agnostic install/repair/locate of the Claude
   Code CLI (native installer first, npm fallback, stub repair). Sourced by the
@@ -31,4 +37,8 @@ paths:
 - `run-all.sh`: no-systemd foreground launcher.
 - Invariant 6: `claude` auth is per-OS-user, so the `artexnx-web` service runs as
   the invoking user. Credentials live in the service file (mode 600).
+- **Python 3.11+** (stdlib `tomllib`): `install_base_pkgs` calls `ensure_python`, which
+  checks `/usr/bin/python3` (what the units' `ExecStart` runs) against `MIN_PYTHON`
+  and dies otherwise. Keep `MIN_PYTHON`, `ruff.toml` `target-version` and
+  docs/INSTALL.md in sync.
 - Run `shellcheck` on changed `.sh` files.

@@ -103,6 +103,39 @@ curl -s $AUTH -F 'payload={"all":true,"options":{"name":"Acme Corp"}}' \
 | `POST /bounty/exports/{importer}/{stem}/scope` | add `.scope.txt` to `{"target_id": ...}` |
 | `DELETE /bounty/exports/{importer}/{stem}` | delete an export's files |
 
+### Update endpoints
+
+| Endpoint | Does |
+|---|---|
+| `GET /updates/status` | running/installed version, repo + installed branch, `can_apply`/`reason`, `status` of the root updater, `pending` request, cached `last_check` (no network) |
+| `POST /updates/check` | fetch every branch's `VERSION` from GitHub; each branch gets `compare` = newer / same / older / unknown |
+| `POST /updates/apply` | `{"ref": "dev", "run_at": "now" \| Unix time \| ISO-8601, "force": false}` (202). 409 if an update is running, or tasks are active and `force` is false |
+| `DELETE /updates/pending` | cancel a pending/scheduled update |
+
+```bash
+curl -s $AUTH -X POST $API/updates/check
+curl -s $AUTH -H 'Content-Type: application/json' \
+  -d '{"ref":"main","run_at":"2026-12-01T02:00:00Z"}' $API/updates/apply
+```
+
+### Backup endpoints
+
+| Endpoint | Does |
+|---|---|
+| `GET /backups` | list stored whole-instance backups (+ `backups_dir`) |
+| `POST /backups` | `{"include_logs": false, "label": "before-upgrade"}` → create one (201) |
+| `GET /backups/{name}` | download the archive |
+| `POST /backups/upload` | multipart `backup` → store + verify an archive (not applied) |
+| `POST /backups/{name}/restore` | `{"confirm": true, "restore_connection": false}` → REPLACE all data; 409 while tasks are queued/running or for a newer-version backup. Returns what was restored + the `safety_backup` name |
+| `DELETE /backups/{name}` | delete a stored backup |
+
+Root-only system files (`--system`) are CLI-only: `scripts/artexnx-backup.py`.
+
+```bash
+curl -s $AUTH -H 'Content-Type: application/json' -d '{"label":"nightly"}' $API/backups
+curl -s $AUTH -OJ $API/backups/artexnx-backup-20261129-020000-nightly.tar.gz
+```
+
 ## Keeping parity
 
 The WebUI form routes and the API call the same shared functions in

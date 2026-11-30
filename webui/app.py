@@ -29,28 +29,40 @@ import queue
 import sys
 import threading
 
+from flask import (
+    Flask,
+    Response,
+    flash,
+    jsonify,
+    redirect,
+    render_template_string,
+    request,
+    send_file,
+    url_for,
+)
+
 
 def _html_escape(s: str) -> str:
     return _html.escape(s or "")
 
-from flask import (Flask, jsonify, redirect, render_template_string, request,
-                   url_for, flash, Response)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(ROOT, "harness"))
 
-from config import load_config          # noqa: E402
-from graph import Graph                  # noqa: E402
+import backup  # noqa: E402
+import branding  # noqa: E402
+import learning  # noqa: E402
+import logkit  # noqa: E402
+import playbooks  # noqa: E402
+import reports  # noqa: E402
+import uisettings  # noqa: E402
+import updater  # noqa: E402
+import webauth  # noqa: E402
+from config import load_config  # noqa: E402
+from graph import Graph  # noqa: E402
 from orchestrator import Engine, EngineConfig  # noqa: E402
-import reports                           # noqa: E402
-import webauth                           # noqa: E402
-import logkit                            # noqa: E402
-import uisettings                        # noqa: E402
-import branding                          # noqa: E402
-import playbooks                         # noqa: E402
-import learning                          # noqa: E402
-from version import get_version          # noqa: E402
+from version import get_version  # noqa: E402
 
 CFG = load_config()
 _ui = uisettings.load_settings(CFG)
@@ -67,7 +79,7 @@ def _log_errors(e):
     from werkzeug.exceptions import HTTPException
     if not isinstance(e, HTTPException):
         LOG.error("unhandled WebUI error — %s", logkit.kv(
-            path=request.path, method=request.method, error=str(e)), exc_info=True)
+            path=request.path, method=request.method, error=str(e)), exc_info=e)
     return e
 
 # ---- Authentication (HTTP Basic) --------------------------------------------
@@ -76,7 +88,6 @@ def _log_errors(e):
 # then (2) ARTEXNX_WEB_USER / ARTEXNX_WEB_PASSWORD env vars. On loopback with
 # neither, auth is off (dev convenience). Off loopback with neither, the app
 # refuses to start (see __main__).
-import hmac as _hmac  # noqa: E402
 
 WEB_USER = os.environ.get("ARTEXNX_WEB_USER", "operator")
 WEB_PASSWORD = os.environ.get("ARTEXNX_WEB_PASSWORD", "")
@@ -117,12 +128,14 @@ def _check_auth():
 # Tasks can be created and started at any time. To avoid two engine runs
 # competing for the single tool agent, runs are SERIALIZED: a start enqueues the
 # task and one background worker thread processes the queue in order. RUN_STATE
-# tracks live status; QUEUE_ORDER gives each queued task a position.
-RUN_STATE: dict[str, str] = {}          # task_id -> queued|running|done|failed:...
-_RUN_QUEUE: "queue.Queue[str]" = queue.Queue()
+# tracks LIVE status only (queued|running) and is in-memory; the DB task status
+# is the source of truth for everything else (done/capped/failed/interrupted).
+RUN_STATE: dict[str, str] = {}          # task_id -> queued|running
+_RUN_QUEUE: queue.Queue[str] = queue.Queue()
 _QUEUED: list[str] = []                  # ordered list of queued task_ids
 _QLOCK = threading.Lock()
 _worker_started = False
+_SHUTTING_DOWN = threading.Event()       # set by the SIGTERM handler
 
 
 def g() -> Graph:
@@ -167,27 +180,60 @@ def enqueue_task(task_id: str) -> str:
     return "queued"
 
 
+_FINAL_DB_STATES = ("done", "capped", "failed", "stopped", "interrupted")
+
+
+def _run_one(task_id: str) -> None:
+    """Run one task to completion. Afterwards the task leaves RUN_STATE so its
+    displayed status comes from the DB (the engine's final status), never from
+    an in-memory guess that a restart would lose."""
+    try:
+        LOG.info("task run starting — %s", logkit.kv(task=task_id[:8]))
+        _engine().run_task(task_id)
+        final = (g().get_task(task_id) or {}).get("status")
+        if final not in _FINAL_DB_STATES and not _SHUTTING_DOWN.is_set():
+            LOG.error("task run ended without a final status — %s", logkit.kv(
+                task=task_id[:8], status=final,
+                hint="engine returned but left a non-final DB status; marked failed. "
+                     "This is a bug in orchestrator.run_task's exit paths"))
+            g().set_task_status(task_id, "failed")
+            final = "failed"
+        LOG.info("task run finished — %s", logkit.kv(task=task_id[:8], status=final))
+    except Exception as e:  # a crashing run must not kill the worker thread
+        if _SHUTTING_DOWN.is_set():
+            LOG.warning("task run stopped by shutdown — %s", logkit.kv(
+                task=task_id[:8], error=str(e)))
+        else:
+            LOG.error("task run crashed — %s", logkit.kv(
+                task=task_id[:8], error=str(e),
+                hint="see the traceback; the task is marked failed and can be "
+                     "restarted to continue"), exc_info=True)
+            try:
+                g().set_task_status(task_id, "failed")
+            except Exception as e2:
+                LOG.error("could not mark crashed task failed — %s", logkit.kv(
+                    task=task_id[:8], error=str(e2), hint="check DB access/permissions"),
+                    exc_info=True)
+    finally:
+        with _QLOCK:
+            if RUN_STATE.get(task_id) == "running":
+                RUN_STATE.pop(task_id, None)
+        _stall_warned.discard(task_id)
+
+
 def _run_worker_loop():
     while True:
         _RUN_QUEUE.get()   # a token signals there is work; the actual next task is
         # taken from the HEAD of _QUEUED so drag-and-drop reordering takes effect.
         with _QLOCK:
-            if not _QUEUED:
+            if not _QUEUED or _SHUTTING_DOWN.is_set():
                 _RUN_QUEUE.task_done()
                 continue
             task_id = _QUEUED.pop(0)
             RUN_STATE[task_id] = "running"
         try:
-            LOG.info("task run starting — %s", logkit.kv(task=task_id[:8]))
-            _engine().run_task(task_id)
-            RUN_STATE[task_id] = "done"
-            LOG.info("task run finished — %s", logkit.kv(task=task_id[:8]))
-        except Exception as e:  # noqa: BLE001
-            RUN_STATE[task_id] = f"failed: {e}"
-            LOG.error("task run crashed — %s", logkit.kv(
-                task=task_id[:8], error=str(e)), exc_info=True)
+            _run_one(task_id)
         finally:
-            _stall_warned.discard(task_id)
             _RUN_QUEUE.task_done()
 
 
@@ -272,7 +318,7 @@ def svc_export_target(cid: str) -> tuple[str, bytes]:
         path = storage.export_bundle(CFG, data, cid)
         with open(path, "rb") as f:
             blob = f.read()
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         LOG.error("target export failed — %s", logkit.kv(
             target=cid[:8], error=str(e), hint="check disk space/permissions under targets/"),
             exc_info=True)
@@ -285,8 +331,9 @@ def svc_export_target(cid: str) -> tuple[str, bytes]:
 
 def svc_import_target(raw: bytes) -> str:
     """Import an export bundle as a NEW target; returns the new target id."""
-    import storage
     import shutil as _sh
+
+    import storage
     if not raw:
         raise ServiceError("No file selected.")
     try:
@@ -303,7 +350,7 @@ def svc_import_target(raw: bytes) -> str:
             db.set_company_details(new_cid, logo_path=logo, logo_mime=mime)
         _sh.rmtree(extracted, ignore_errors=True)
         return new_cid
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         LOG.error("target import failed — %s", logkit.kv(
             error=str(e), hint="is the file an ARTEX-NX export (.tar.gz or data.json)?"),
             exc_info=True)
@@ -503,6 +550,16 @@ def svc_save_credentials(user: str, password: str, confirm: str) -> None:
     LOG.warning("WebUI credentials changed — %s", logkit.kv(user=user))
 
 
+def svc_set_auto_resume(enabled) -> bool:
+    """Turn 'resume tasks after a restart' on/off. Returns the saved value."""
+    if isinstance(enabled, str):
+        enabled = enabled.strip().lower() in ("1", "true", "yes", "on")
+    enabled = bool(enabled)
+    uisettings.save_settings(CFG, {"auto_resume_tasks": enabled})
+    LOG.info("auto-resume setting changed — %s", logkit.kv(enabled=enabled))
+    return enabled
+
+
 def svc_set_log_level(level: str) -> None:
     level = (level or "").strip()
     if level not in logkit.VALID_LEVELS:
@@ -527,7 +584,7 @@ def svc_rotate_logs() -> str:
     try:
         ts = logkit.force_rotate(CFG, retention_days=s["log_retention_days"],
                                  run_user=os.environ.get("ARTEXNX_RUN_USER", ""))
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         LOG.error("forced rotation failed — %s", logkit.kv(
             error=str(e), hint="check logrotate is installed and logs/ is writable"),
             exc_info=True)
@@ -536,14 +593,199 @@ def svc_rotate_logs() -> str:
     return ts
 
 
+# ---- Software updates (Settings → Updates) ----------------------------------
+# The WebUI only writes a request file; the root-owned artexnx-update.service
+# applies it (see harness/updater.py for the full design).
+RUNNING_VERSION = get_version()   # what THIS process loaded; VERSION on disk may be newer
+_UPDATE_MAX_AHEAD = 366 * 86400
+
+
+def _active_runs() -> list[str]:
+    return [t for t, st in RUN_STATE.items() if st in ("running", "queued")]
+
+
+def svc_update_check(force: bool = False) -> dict:
+    """Branches of the update repo with their VERSION, each compared with the
+    running version. Cached ~5 min unless force."""
+    return _decorate_check(updater.check(force=force), log_errors=True)
+
+
+def _decorate_check(data: dict, log_errors: bool = False) -> dict:
+    if data.get("error") and log_errors:
+        LOG.error("update check failed — %s", logkit.kv(
+            repo=data.get("repo"), error=data["error"],
+            hint="the WebUI host needs outbound HTTPS to api.github.com and "
+                 "raw.githubusercontent.com; a 403 is the GitHub API rate limit"))
+    out = dict(data)
+    out["branches"] = []
+    for b in data.get("branches", []):
+        cmp = updater.compare_versions(b["version"], RUNNING_VERSION) if b["version"] else None
+        out["branches"].append({**b, "compare": {1: "newer", 0: "same", -1: "older"}.get(
+            cmp, "unknown")})
+    return out
+
+
+def svc_update_state() -> dict:
+    """Everything the Updates card shows, minus the (network) branch check."""
+    conf = updater.load_conf()
+    disk = get_version()
+    cached = updater.cached()
+    return {
+        "running_version": RUNNING_VERSION, "installed_version": disk,
+        "restart_pending": disk != RUNNING_VERSION,
+        "repo": updater.repo(conf), "installed_ref": updater.installed_ref(conf),
+        "mode": conf.get("MODE", ""),
+        **updater.availability(conf),
+        "pending": updater.read_request(conf), "status": updater.read_status(conf),
+        "active_runs": len(_active_runs()),
+        "last_check": _decorate_check(cached) if cached else None,
+    }
+
+
+def _parse_run_at(run_at) -> int:
+    """None/''/'now' -> now; int epoch; or ISO-8601 (naive = server local time)."""
+    from datetime import datetime
+    now = int(_time.time())
+    if run_at in (None, "", "now", 0):
+        return now
+    if isinstance(run_at, (int, float)) and not isinstance(run_at, bool):
+        ts = int(run_at)
+    else:
+        try:
+            ts = int(datetime.fromisoformat(str(run_at).strip()).timestamp())
+        except ValueError:
+            raise ServiceError("run_at must be 'now', a Unix time, or an ISO-8601 date/time.")
+    if ts < now - 120:
+        raise ServiceError("The scheduled time is in the past.")
+    if ts > now + _UPDATE_MAX_AHEAD:
+        raise ServiceError("The scheduled time is more than a year ahead.")
+    return max(ts, now)
+
+
+def svc_update_apply(ref: str, run_at=None, force: bool = False, user: str = "") -> dict:
+    """Queue an update to branch `ref`, now or at `run_at`. Running/queued tasks
+    block an immediate update unless force (the restart would interrupt them)."""
+    ref = (ref or "").strip()
+    if not updater.valid_ref(ref):
+        raise ServiceError("Choose a valid branch.")
+    st = updater.read_status()
+    if st.get("state") == "running":
+        raise ServiceError("An update is already running.", 409)
+    known = [b["name"] for b in (updater.cached() or {}).get("branches", [])]
+    if known and ref not in known:
+        raise ServiceError(f"Branch '{ref}' is not in the repository's branch list. "
+                           "Check for updates again.", 404)
+    ts = _parse_run_at(run_at)
+    immediate = ts <= _time.time() + 30
+    if immediate and _active_runs() and not force:
+        raise ServiceError(
+            f"{len(_active_runs())} task(s) are running or queued; updating restarts the "
+            "WebUI and interrupts them. Schedule the update for later, or confirm "
+            "interrupting them.", 409)
+    try:
+        req = updater.write_request(ref, ts, user or _display_user(), RUNNING_VERSION)
+    except (updater.UpdateError, OSError) as e:
+        LOG.error("update request failed — %s", logkit.kv(
+            ref=ref, error=str(e), hint="re-run install.sh to (re)install the updater "
+                                        "units and the request directory"), exc_info=True)
+        raise ServiceError(f"Could not request the update: {e}", 503)
+    LOG.warning("update %s — %s", "requested" if immediate else "scheduled", logkit.kv(
+        ref=ref, run_at=_time.strftime("%Y-%m-%d %H:%M:%S", _time.localtime(ts)),
+        from_version=RUNNING_VERSION, user=req["requested_by"], forced=bool(force)))
+    return {**req, "immediate": immediate}
+
+
+def svc_update_cancel() -> bool:
+    """Cancel a pending (scheduled or not-yet-started) update."""
+    try:
+        removed = updater.cancel_request()
+    except OSError as e:
+        raise ServiceError(f"Could not cancel: {e}", 500)
+    if removed:
+        LOG.warning("scheduled update cancelled — %s", logkit.kv(user=_display_user()))
+    return removed
+
+
+# ---- whole-instance backup / restore (logic: harness/backup.py) -------------
+def svc_backup_list() -> list[dict]:
+    return backup.list_backups(CFG)
+
+
+def svc_backup_create(include_logs: bool = False, label: str = "") -> dict:
+    try:
+        info = backup.create_backup(CFG, include_logs=include_logs, label=label)
+    except backup.BackupError as e:
+        LOG.error("instance backup failed — %s", logkit.kv(
+            error=str(e), hint="check free disk space and permissions on the backups "
+                               f"dir ({backup.backups_dir(CFG)})"), exc_info=True)
+        raise ServiceError(str(e), 500)
+    LOG.info("instance backup created — %s", logkit.kv(
+        name=info["name"], bytes=info["bytes"], user=_display_user()))
+    return info
+
+
+def svc_backup_path(name: str) -> str:
+    try:
+        return backup.backup_path(CFG, name)
+    except backup.BackupError as e:
+        raise ServiceError(str(e), 404)
+
+
+def svc_backup_delete(name: str) -> None:
+    svc_backup_path(name)
+    backup.delete_backup(CFG, name)
+    LOG.warning("instance backup deleted — %s", logkit.kv(name=name, user=_display_user()))
+
+
+def svc_backup_upload(file_storage) -> dict:
+    if not file_storage or not file_storage.filename:
+        raise ServiceError("No file selected.")
+    try:
+        info = backup.store_upload(CFG, file_storage.save, file_storage.filename)
+    except backup.BackupError as e:
+        raise ServiceError(str(e))
+    LOG.info("instance backup uploaded — %s", logkit.kv(name=info["name"], user=_display_user()))
+    return info
+
+
+def svc_backup_restore(name: str, confirm: bool, restore_connection: bool = False) -> dict:
+    """Replace ALL instance data with a stored backup (pre-restore backup first)."""
+    if not confirm:
+        raise ServiceError("Tick the confirmation box: restore replaces ALL current data.")
+    path = svc_backup_path(name)
+    with _QLOCK:
+        busy = [t for t, st in RUN_STATE.items() if st in ("queued", "running")]
+        if busy:
+            raise ServiceError(f"{len(busy)} task(s) are queued or running. Wait for them "
+                               "to finish (or remove them from the queue) before restoring.", 409)
+        try:
+            rep = backup.restore_backup(CFG, path, restore_connection=restore_connection)
+        except backup.BackupError as e:
+            raise ServiceError(str(e), 409)
+        except Exception as e:
+            LOG.error("instance restore failed — %s", logkit.kv(
+                backup=name, error=str(e),
+                hint="the pre-restore safety backup in the backups dir holds the previous "
+                     "state; restore it with scripts/artexnx-backup.py restore NAME --yes"),
+                exc_info=True)
+            raise ServiceError(f"Restore failed: {e}", 500)
+    LOG.warning("instance restored from backup — %s", logkit.kv(
+        backup=name, from_version=rep.get("from_version"),
+        safety_backup=rep.get("safety_backup"), user=_display_user()))
+    return rep
+
+
 def _task_state(t: dict) -> str:
-    """Best status for a task: live RUN_STATE if present, else DB status."""
-    return RUN_STATE.get(t["id"], t["status"])
+    """Status to show: the live queue state while a run is queued/running,
+    otherwise the DB status (the source of truth, survives restarts)."""
+    live = RUN_STATE.get(t["id"])
+    return live if live in ("running", "queued") else t["status"]
 
 
 import datetime as _dt  # noqa: E402
-_TERMINAL_STATES = ("done", "failed", "stopped", "interrupted")
-_TERMINAL_LABEL = {"done": "Completed", "failed": "Failed",
+
+_TERMINAL_STATES = ("done", "capped", "failed", "stopped", "interrupted")
+_TERMINAL_LABEL = {"done": "Completed", "capped": "Capped", "failed": "Failed",
                    "stopped": "Stopped", "interrupted": "Interrupted"}
 
 
@@ -589,7 +831,8 @@ def _queue_items(db) -> list[dict]:
 
 _STATUS_LABEL = {
     "created": "created", "queued": "● queued", "running": "● running",
-    "wrapup": "wrapping up", "done": "✓ completed", "interrupted": "⚠ interrupted",
+    "wrapup": "wrapping up", "done": "✓ completed", "capped": "◼ capped",
+    "interrupted": "⚠ interrupted",
 }
 
 
@@ -597,14 +840,14 @@ def status_badge(state: str) -> str:
     """Colored status pill for a task state (handles 'failed: ...' too)."""
     base = "failed" if str(state).startswith("failed") else str(state)
     cls = {"done": "st-done", "failed": "st-failed", "running": "st-running",
-           "queued": "st-queued", "wrapup": "st-wrapup",
+           "queued": "st-queued", "wrapup": "st-wrapup", "capped": "st-capped",
            "interrupted": "st-interrupted"}.get(base, "st")
     label = _STATUS_LABEL.get(base, "✕ error" if base == "failed" else base)
     return f"<span class='st {cls}'>{label}</span>"
 
 
 # ---- Task health / stall detection ------------------------------------------
-import time as _time
+import time as _time  # noqa: E402
 
 STALL_SECONDS = int(os.environ.get("ARTEXNX_STALL_SECONDS", "300"))  # no progress -> suspect
 _watch_started = False
@@ -621,19 +864,120 @@ def _task_health(t: dict) -> dict:
 
 def _reconcile_orphans():
     """On startup, any task the DB still thinks is running/wrapup but which this
-    process is not actually running (e.g. after a crash/restart) is marked
-    'interrupted' so it can be restarted and continued."""
+    process is not running was cut off by an UNCLEAN stop (crash, kill, OOM). A
+    clean stop marks its tasks itself (_mark_active_for_resume). Mark it
+    'capped' if it had used its budget, else 'interrupted' so it can be
+    restarted and continued."""
     try:
         db = g()
         for t in db.tasks_by_status(["running", "wrapup"]):
-            if RUN_STATE.get(t["id"]) not in ("running", "queued"):
-                db.set_task_status(t["id"], "interrupted")
-                LOG.warning("recovered orphaned task — %s", logkit.kv(
-                    task=t["id"][:8], title=t["title"],
-                    note="was 'running' in DB but not active; marked interrupted — "
-                         "restart to continue where it left off"))
-    except Exception as e:  # noqa: BLE001
-        LOG.error("orphan reconcile failed — %s", logkit.kv(error=str(e)), exc_info=True)
+            if RUN_STATE.get(t["id"]) in ("running", "queued"):
+                continue
+            new = "capped" if Graph.budget_spent(t) else "interrupted"
+            db.set_task_status(t["id"], new)
+            LOG.warning("recovered orphaned task — %s", logkit.kv(
+                task=t["id"][:8], title=t["title"], status=new,
+                note=f"was '{t['status']}' in DB but not active (the service stopped "
+                     f"uncleanly: crash/kill); marked {new} — restart to continue "
+                     f"where it left off"))
+    except Exception as e:
+        LOG.error("orphan reconcile failed — %s", logkit.kv(
+            error=str(e), hint="check DB access/permissions"), exc_info=True)
+
+
+# ---- Clean shutdown + resume after restart ----------------------------------
+# On SIGTERM/SIGINT (systemd stop/restart, an upgrade, Ctrl-C) the running task is
+# marked 'interrupted' and it + the queue are recorded in the DB (resume_pending,
+# resume_rank: 0 = was running, 1..n = queue order). On the next start, if
+# auto-resume is on, they are re-queued in that order. Only tasks a CLEAN stop
+# recorded are resumed: a crash is never auto-retried (it could be the task's fault).
+
+def _auto_resume_enabled() -> bool:
+    env = os.environ.get("ARTEXNX_AUTO_RESUME", "").strip().lower()
+    if env in ("0", "false", "no", "off"):
+        return False
+    if env in ("1", "true", "yes", "on"):
+        return True
+    return bool(uisettings.load_settings(CFG).get("auto_resume_tasks", True))
+
+
+def _mark_active_for_resume() -> list[str]:
+    """Record the running task (rank 0) and the queue (rank 1..n) for resume and
+    mark the running one interrupted. Returns the recorded task ids."""
+    with _QLOCK:
+        running = [t for t, st in RUN_STATE.items() if st == "running"]
+        queued = [t for t in _QUEUED if t not in running]
+    db = g()
+    order = [(t, 0) for t in running] + [(t, i) for i, t in enumerate(queued, 1)]
+    for tid, rank in order:
+        if rank == 0:
+            db.set_task_status(tid, "interrupted")
+        db.mark_for_resume(tid, rank)
+    if order:
+        LOG.warning("service stopping; tasks recorded for resume — %s", logkit.kv(
+            running=",".join(t[:8] for t in running) or "-",
+            queued=",".join(t[:8] for t in queued) or "-",
+            auto_resume=_auto_resume_enabled()))
+    return [t for t, _ in order]
+
+
+def _on_shutdown_signal(signum, _frame):
+    if _SHUTTING_DOWN.is_set():
+        return
+    _SHUTTING_DOWN.set()
+    try:
+        _mark_active_for_resume()
+    except Exception as e:
+        LOG.error("could not record tasks on shutdown — %s", logkit.kv(
+            signal=signum, error=str(e),
+            hint="running tasks will be recovered as 'interrupted' on next start "
+                 "but not auto-resumed; check DB access/permissions"), exc_info=True)
+    raise SystemExit(0)
+
+
+def _resume_after_restart() -> list[str]:
+    """Re-queue tasks a clean stop recorded (if auto-resume is on). Returns the
+    re-queued task ids. Markers are always cleared so nothing resumes twice."""
+    try:
+        db = g()
+        pending = db.pending_resumes()
+        if not pending:
+            return []
+        auto = _auto_resume_enabled()
+        resumed, skipped = [], []
+        for t in pending:
+            tid = t["id"]
+            db.clear_resume(tid)
+            if t["resume_rank"] == 0:
+                # Was running at the stop. If it reached a final state in the
+                # instant before the stop, leave it. A 'failed' here is the stop
+                # killing its LLM/tool subprocess, not a real failure.
+                if t["status"] in ("done", "capped"):
+                    continue
+                if t["status"] != "interrupted":
+                    db.set_task_status(tid, "interrupted")
+            if not auto:
+                skipped.append(tid)
+                continue
+            db.reset_claimed_intents(tid)
+            enqueue_task(tid)
+            resumed.append(tid)
+        if resumed:
+            _ensure_worker()
+            LOG.warning("resumed tasks after restart — %s", logkit.kv(
+                tasks=",".join(t[:8] for t in resumed),
+                note="re-queued in their previous order (auto-resume is on)"))
+        if skipped:
+            LOG.warning("tasks not resumed after restart — %s", logkit.kv(
+                tasks=",".join(t[:8] for t in skipped),
+                hint="auto-resume is off (Settings or ARTEXNX_AUTO_RESUME); "
+                     "use Restart / continue on each task"))
+        return resumed
+    except Exception as e:
+        LOG.error("resume after restart failed — %s", logkit.kv(
+            error=str(e), hint="check DB access/permissions; restart tasks manually"),
+            exc_info=True)
+        return []
 
 
 def _watchdog_loop():
@@ -652,8 +996,11 @@ def _watchdog_loop():
                                  "You can restart it to continue where it left off."))
                 else:
                     _stall_warned.discard(t["id"])
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as e:
+            # Never let the watchdog thread die, but don't hide why a check failed.
+            LOG.warning("stall check failed — %s", logkit.kv(
+                error=str(e), hint="watchdog keeps running; check DB access/permissions"),
+                exc_info=True)
 
 
 def _ensure_watchdog():
@@ -661,6 +1008,7 @@ def _ensure_watchdog():
     if not _watch_started:
         _watch_started = True
         _reconcile_orphans()
+        _resume_after_restart()
         threading.Thread(target=_watchdog_loop, daemon=True).start()
 
 
@@ -692,9 +1040,29 @@ TIP = {
     "status": ("created → queued → running → done. 'queued' means another run is "
                "in progress; this one starts when it finishes."),
     "queue": ("Tasks run one at a time. The running task is on top; queued tasks "
-              "run top-to-bottom. Drag a queued task to move it earlier or later."),
+              "run top-to-bottom. Drag a queued task (or tap ▲/▼ on a touch screen) to move it earlier or later."),
     "auth": ("WebUI login. Stored as a salted hash in a credentials file; "
              "changing it here takes effect immediately (no restart)."),
+    "updates": ("Checks the GitHub repo this install came from for every branch and the "
+                "version on each. Applying an update downloads that branch and runs its "
+                "installer as root (via the artexnx-update systemd units), keeping your "
+                "config, data and login, then restarts the services."),
+    "update_branch": ("Any branch of the repo: main = production, dev = in-progress work; "
+                      "other branches (e.g. alpha/beta) appear here automatically. "
+                      "Switching to an older version is allowed."),
+    "update_when": ("Apply now, or pick a date/time (your browser's time zone). A scheduled "
+                    "update starts within a minute of that time. Running and queued tasks are "
+                    "interrupted; with 'Resume tasks after a restart' on (Settings) "
+                    "they are re-queued automatically once the service is back."),
+    "backup": ("A whole-instance backup is one .tar.gz with everything needed to bring "
+               "this ARTEX-NX back on this or another host. Restore REPLACES all current "
+               "data and is refused while tasks are running or queued."),
+    "auto_resume": ("When the service stops cleanly (an upgrade, a systemd restart, "
+                    "Ctrl-C), the running task and the queue are remembered. With this "
+                    "on, they are re-queued in the same order when the service starts "
+                    "again and continue where they left off. A crash is never "
+                    "auto-resumed. The ARTEXNX_AUTO_RESUME=0/1 environment variable "
+                    "overrides this."),
     "auth_user": "The username required to sign in to this WebUI.",
     "auth_pass": "The new password. Stored hashed; the plaintext is never saved.",
     "report": ("Generate a shareable report of this task's findings from an "
@@ -782,8 +1150,11 @@ a <b>turn budget</b>.</p>
 <div class="card"><h2>Turns &amp; budgets</h2>
 <p>{TIP['turns']}</p>
 <p>You'll see <code>turns 7/40</code> on a task — that's spent / budget. When the
-budget is hit the task enters a forced wrap-up rather than stopping abruptly.
-There's also a token budget (total model tokens) that works the same way. Set the
+budget is hit the task stops cleanly between steps and is marked <b>capped</b>
+(it also ends as capped if it reaches the planner-round limit). That's different
+from <b>completed</b>, which means the planner proved the goal or ran out of things to
+test. <b>Restart / continue</b> on a capped task adds 20 turns and picks up where it
+stopped. There's also a token budget (total model tokens) that works the same way. Set the
 turn budget when you create a task; raise it for broader targets, lower it to keep
 runs short and cheap.</p></div>
 
@@ -952,6 +1323,7 @@ STRUCTURAL_CSS = """
  .st-running{color:var(--accent);border-color:var(--accent)}
  .st-queued,.st-wrapup{color:var(--warn);border-color:var(--warn)}
  .st-interrupted{color:var(--warn);border-color:var(--warn)}
+ .st-capped{color:var(--muted);border-color:var(--muted)}
  .hint{display:inline-block;width:15px;height:15px;line-height:15px;text-align:center;
    border-radius:50%;background:var(--ghost);color:var(--muted);font-size:10px;
    cursor:help;border:1px solid var(--line);vertical-align:middle;margin-left:4px}
@@ -971,6 +1343,55 @@ STRUCTURAL_CSS = """
  .pager button.cur{background:var(--accent);color:var(--accent-txt);border-color:var(--accent)}
  .pager button:disabled{opacity:.4;cursor:default}
  .pager .pinfo{color:var(--muted);font-size:12px;margin-left:auto}
+ /* ---- Responsive layout (phones / tablets) ---- */
+ header{flex-wrap:wrap;row-gap:6px}
+ .hbrand{display:flex;align-items:center;gap:10px}
+ #mainnav{display:flex;flex-wrap:wrap;gap:6px 16px;align-items:center;flex:1}
+ .hmeta{display:flex;gap:10px;align-items:center;margin-left:auto}
+ .navtoggle{display:none;width:auto;padding:4px 12px;font-size:18px;line-height:1.2}
+ .tscroll{overflow-x:auto;-webkit-overflow-scrolling:touch;max-width:100%}
+ .card,.flash{overflow-wrap:anywhere} code,pre{overflow-wrap:anywhere}
+ /* Badges and column headers must not break mid-word inside narrow table cells. */
+ .pill,.st,th,td button,td .btn,td select{white-space:nowrap;overflow-wrap:normal}
+ /* Table text breaks between words only (break-word doesn't shrink min-content),
+    so columns never collapse to a letter wide; .tscroll scrolls any excess. */
+ table{overflow-wrap:break-word}
+ img,video{max-width:100%}
+ .qmove{display:none;background:var(--ghost);color:var(--txt);border:1px solid var(--line);
+   border-radius:6px;padding:4px 10px;font-size:13px;width:auto}
+ #tip-pop{position:absolute;z-index:100;max-width:min(320px,calc(100vw - 16px));
+   background:var(--panel);color:var(--txt);border:1px solid var(--accent);border-radius:8px;
+   padding:8px 10px;font-size:12px;line-height:1.45;box-shadow:0 6px 24px rgba(0,0,0,.35)}
+ @media (max-width:860px){
+   header{padding:10px 14px}
+   .hbrand{width:100%} .navtoggle{display:inline-block;margin-left:auto}
+   #mainnav{display:none;flex-direction:column;align-items:stretch;gap:0;width:100%;
+     max-height:calc(100vh - 60px);overflow-y:auto}
+   header.navopen #mainnav{display:flex}
+   #mainnav a{padding:10px 4px;border-bottom:1px solid var(--line)}
+   header a.navactive{border-bottom:1px solid var(--line);border-left:3px solid var(--accent);padding-left:8px}
+   .hmeta{margin:8px 0 2px;flex-wrap:wrap}
+   .hagent{flex-basis:100%;font-size:12px}
+ }
+ @media (max-width:640px){
+   .wrap{padding:12px} .card{padding:12px;border-radius:8px}
+   /* 16px inputs stop iOS from zooming the page when a field gets focus */
+   input,select,textarea{font-size:16px}
+   .inline{flex-wrap:wrap}
+   .inline>*{flex:1 1 140px;min-width:0}
+   .inline>button,.inline>.btn,.inline>input[type=submit]{flex:0 0 auto}
+   .row>div{min-width:min(160px,100%)}
+   td,th{padding:6px 6px}
+   /* Text cells keep a readable width; the .tscroll wrapper scrolls the rest. */
+   td{min-width:4.5em} td:has(>input[type=checkbox]:only-child){min-width:0}
+   .pager .pinfo{margin-left:0;flex-basis:100%}
+ }
+ @media (hover:none),(pointer:coarse){
+   .btn.sm{padding:7px 12px} .pager button{padding:6px 11px;min-width:36px}
+   .hint{width:22px;height:22px;line-height:22px;font-size:12px}
+   .qmove{display:inline-block} ul.queue .qgrip{display:none}
+   ul.queue li.queued{cursor:default}
+ }
 """
 
 BASE = """
@@ -984,7 +1405,11 @@ BASE = """
    document.documentElement.setAttribute('data-theme',t);}}catch(e){}})();
 </script>
 <style>{{ structural_css }}</style></head><body>
-<header><b>ARTEX-NX</b> <span class="muted" style="font-size:11px">v{{ version }}</span>
+<header id="topbar">
+ <div class="hbrand"><b>ARTEX-NX</b> <span class="muted" style="font-size:11px">v{{ version }}</span>
+  <button type="button" class="navtoggle btn ghost" aria-label="Menu" aria-controls="mainnav"
+    aria-expanded="false" onclick="toggleNav()">☰</button></div>
+ <nav id="mainnav">
  <a href="{{ url_for('index') }}" class="{{ 'navactive' if active=='targets' }}">Targets</a>
  <a href="{{ url_for('tasks') }}" class="{{ 'navactive' if active=='tasks' }}">Tasks</a>
  <a href="{{ url_for('findings_all') }}" class="{{ 'navactive' if active=='findings' }}">Findings</a>
@@ -995,10 +1420,11 @@ BASE = """
  <a href="{{ url_for('help_page') }}" class="{{ 'navactive' if active=='help' }}">Help</a>
  <a href="{{ url_for('settings') }}" class="{{ 'navactive' if active=='settings' }}">Settings</a>
  <a href="{{ url_for('api_docs') }}" target="_blank" title="REST API explorer (Swagger UI)">API</a>
- <span class="muted" style="margin-left:auto">agent: {{ agent }}</span>
+ <span class="hmeta"><span class="muted hagent">agent: {{ agent }}</span>
  <select id="themeSel" title="Theme" onchange="applyTheme(this.value)"></select>
  <button class="btn sm ghost themebtn" title="Toggle dark / light"
-   onclick="toggleMode()">◐</button>
+   onclick="toggleMode()">◐</button></span>
+ </nav>
 </header>
 <div class="wrap">
  {% with msgs = get_flashed_messages() %}{% for m in msgs %}<div class="flash">{{ m }}</div>{% endfor %}{% endwith %}
@@ -1023,6 +1449,46 @@ BASE = """
    }
    applyTheme(THEMES[(THEMES.indexOf(c)+1)%THEMES.length]);
  }
+ // ---- Responsive helpers: mobile nav, scrollable tables, tap-to-show hints ----
+ function toggleNav(force){
+   var h=document.getElementById('topbar'); if(!h) return;
+   var open=(force===undefined)?!h.classList.contains('navopen'):!!force;
+   h.classList.toggle('navopen',open);
+   var b=h.querySelector('.navtoggle'); if(b) b.setAttribute('aria-expanded',open?'true':'false');
+ }
+ function wrapTables(root){
+   // Wrap every table in a horizontal-scroll box so wide tables never widen the page.
+   // The table element itself is kept (pollers patch it by id), only re-parented.
+   [].forEach.call((root||document).querySelectorAll('table'),function(t){
+     var p=t.parentElement; if(!p || p.classList.contains('tscroll')) return;
+     var w=document.createElement('div'); w.className='tscroll';
+     p.insertBefore(w,t); w.appendChild(t);
+   });
+ }
+ wrapTables(document);
+ try{ new MutationObserver(function(ms){
+     for(var i=0;i<ms.length;i++){ if(ms[i].addedNodes.length){ wrapTables(document); return; } }
+   }).observe(document.body,{childList:true,subtree:true}); }catch(e){}
+ function hideTip(){var p=document.getElementById('tip-pop'); if(p) p.hidden=true;}
+ document.addEventListener('click',function(e){
+   var t=e.target, h=t.closest?t.closest('.hint'):null;
+   if(!h){ if(!(t.closest&&t.closest('#tip-pop'))) hideTip(); return; }
+   // Tooltips are title= attributes, which touch screens never show: tap opens a popover.
+   e.preventDefault(); e.stopPropagation();
+   var txt=h.getAttribute('title')||h.getAttribute('data-tip')||'';
+   if(!txt) return;
+   var p=document.getElementById('tip-pop');
+   if(!p){ p=document.createElement('div'); p.id='tip-pop'; p.setAttribute('role','tooltip');
+     document.body.appendChild(p); }
+   if(!p.hidden && p._for===h){ hideTip(); return; }
+   p._for=h; p.textContent=txt; p.hidden=false;
+   var r=h.getBoundingClientRect(), pw=p.offsetWidth, vw=document.documentElement.clientWidth;
+   var left=Math.max(8, Math.min(r.left, vw-pw-8));
+   p.style.left=(left+window.scrollX)+'px'; p.style.top=(r.bottom+window.scrollY+6)+'px';
+ }, true);
+ window.addEventListener('resize',function(){ hideTip();
+   if(window.innerWidth>860) toggleNav(false); });
+ document.addEventListener('keydown',function(e){ if(e.key==='Escape'){ hideTip(); toggleNav(false);} });
  (function(){
    var sel=document.getElementById('themeSel');
    THEMES.forEach(function(n){var o=document.createElement('option');o.value=n;
@@ -1068,11 +1534,11 @@ BASE = """
    markLive();
  }
  var STATUS_LABEL={created:'created',queued:'● queued',running:'● running',
-   wrapup:'wrapping up',done:'✓ completed',interrupted:'⚠ interrupted'};
+   wrapup:'wrapping up',done:'✓ completed',capped:'◼ capped',interrupted:'⚠ interrupted'};
  function stBadge(state){
    var base=(''+state).indexOf('failed')===0?'failed':(''+state);
    var cls={done:'st-done',failed:'st-failed',running:'st-running',queued:'st-queued',
-     wrapup:'st-wrapup',interrupted:'st-interrupted'}[base]||'st';
+     wrapup:'st-wrapup',capped:'st-capped',interrupted:'st-interrupted'}[base]||'st';
    var label=STATUS_LABEL[base]||(base==='failed'?'✕ error':base);
    return '<span class="st '+cls+'">'+esc(label)+'</span>';
  }
@@ -1121,6 +1587,17 @@ BASE = """
      li.addEventListener('dragleave', function(){ li.classList.remove('qdragover'); });
    });
  }
+ var QMOVE='<button type="button" class="qmove" title="Move up" aria-label="Move up" onclick="queueMove(this,-1)">▲</button>'
+   +'<button type="button" class="qmove" title="Move down" aria-label="Move down" onclick="queueMove(this,1)">▼</button>';
+ function queueMove(btn, dir){
+   // Touch-friendly reorder: swap with the neighbouring queued row, then save.
+   var li=btn.closest('li.queued'), ul=li&&li.parentElement; if(!ul) return;
+   var sib=dir<0?li.previousElementSibling:li.nextElementSibling;
+   if(!sib||!sib.classList.contains('queued')) return;
+   if(dir<0) ul.insertBefore(li,sib); else ul.insertBefore(sib,li);
+   [].forEach.call(ul.querySelectorAll('li.queued .qpos'),function(s,i){s.textContent='#'+(i+1);});
+   qSuppressUntil=Date.now()+2500; queueSave();
+ }
  function renderQueue(list){
    var ul=document.getElementById('queue-list'); if(!ul) return;
    if(qDragging || Date.now()<qSuppressUntil){ markQLive(); return; }
@@ -1136,7 +1613,7 @@ BASE = """
          +'<span class="st st-running" style="margin-left:auto">● running</span></li>';
      return '<li class="qrow queued" draggable="true" data-tid="'+t.id+'"><span class="qgrip" title="Drag to reorder">⠿</span>'
        +'<a href="/task/'+t.id+'">'+esc(t.title)+'</a>'
-       +'<span class="muted qpos" style="margin-left:auto">#'+t.queue_position+'</span></li>';
+       +'<span class="muted qpos" style="margin-left:auto">#'+t.queue_position+'</span>'+QMOVE+'</li>';
    }).join('');
    ul.innerHTML = html || '<li class="muted" style="border:0">Nothing running or queued.</li>';
    queueAttach(); markQLive();
@@ -1226,11 +1703,15 @@ BASE = """
        return '<tr data-idx="'+i+'">'
          +'<td><input type="checkbox" class="cand-cb" style="width:auto"></td>'
          +'<td><code>'+esc(c.signature)+'</code> → <b>'+esc(c.tool)+'</b>'
-           +'<br><span class="muted" style="font-size:11px">'+esc(c.args_sig)+'</span></td>'
+           +'<br><span class="muted" style="font-size:11px">'+esc(c.args_sig)+'</span>'
+           +(c.promotable===false?'<br><span style="font-size:11px;color:var(--warn)">not promotable: '
+             +esc(c.blocked_reason||'')+'</span>':'')+'</td>'
          +'<td>'+c.times_seen+'</td><td>'+c.distinct_targets+'</td>'
          +'<td>'+nfmt(c.avg_tokens)+'</td><td>'+nfmt(c.total_tokens)+'</td>'
          +'<td>'+c.yield_count+'× <span class="muted" style="font-size:11px">'+c.scope_blocks+' blocked</span></td>'
-         +'<td><button class="btn sm cand-promote">promote</button> '
+         +'<td>'+(c.promotable===false
+             ?'<button class="btn sm cand-promote" disabled title="'+esc(c.blocked_reason||'')+'">promote</button> '
+             :'<button class="btn sm cand-promote">promote</button> ')
            +'<button class="btn sm ghost cand-dismiss">dismiss</button></td></tr>';
      }).join('');
      [].forEach.call(body.querySelectorAll('tr[data-idx]'), function(tr){
@@ -1287,7 +1768,10 @@ BASE = """
      body:JSON.stringify({action:action, items:items.map(function(c){
        return {signature:c.signature, tool:c.tool, args_sig:c.args_sig};})})})
      .then(function(r){return r.json();})
-     .then(function(){ items.forEach(function(c){delete candSel[candKey(c)];}); loadCandidates(); })
+     .then(function(d){ items.forEach(function(c){delete candSel[candKey(c)];});
+       var info=document.getElementById('cand-selinfo');
+       if(info && d && d.errors && d.errors.length) info.textContent=d.errors.join(' · ');
+       loadCandidates(); })
      .catch(function(){});
  }
  function candActionSelected(action){
@@ -1863,6 +2347,15 @@ def add_task(cid):
     return redirect(url_for("task_view", tid=r["id"]))
 
 
+# Up/down buttons for reordering queued tasks on touch screens, where HTML5
+# drag-and-drop doesn't fire. CSS shows them only on (hover:none)/(pointer:coarse).
+# Keep in sync with QMOVE in BASE.
+_QMOVE_HTML = ("<button type='button' class='qmove' title='Move up' aria-label='Move up' "
+               "onclick='queueMove(this,-1)'>▲</button>"
+               "<button type='button' class='qmove' title='Move down' aria-label='Move down' "
+               "onclick='queueMove(this,1)'>▼</button>")
+
+
 def _queue_li(item: dict) -> str:
     if item["state"] == "running":
         return (f"<li class='qrow running' data-tid='{item['id']}'>"
@@ -1872,7 +2365,8 @@ def _queue_li(item: dict) -> str:
     return (f"<li class='qrow queued' draggable='true' data-tid='{item['id']}'>"
             f"<span class='qgrip' title='Drag to reorder'>⠿</span>"
             f"<a href='{url_for('task_view', tid=item['id'])}'>{_html_escape(item['title'])}</a>"
-            f"<span class='muted qpos' style='margin-left:auto'>#{item['pos']}</span></li>")
+            f"<span class='muted qpos' style='margin-left:auto'>#{item['pos']}</span>"
+            f"{_QMOVE_HTML}</li>")
 
 
 def _render_queue_card(db) -> str:
@@ -1884,7 +2378,7 @@ def _render_queue_card(db) -> str:
             f"<span id='q-live' class='live' style='margin-left:10px'></span></h2>"
             f"<ul id='queue-list' class='queue'>{inner}</ul>"
             f"<div class='muted' style='font-size:12px'>Runs are serialized — one at a "
-            f"time. Drag a queued task to move it forward or back in line.</div></div>")
+            f"time. Drag a queued task (or tap ▲/▼ on a touch screen) to move it forward or back in line.</div></div>")
 
 
 @app.route("/tasks")
@@ -1953,7 +2447,7 @@ def task_view(tid):
     t = db.get_task(tid)
     if not t:
         flash("No such task."); return redirect(url_for("tasks"))
-    state = RUN_STATE.get(tid, t["status"])
+    state = _task_state(t)
     intents = db.list_intents(tid)
     facts = db.list_facts(tid)
     findings = db.list_findings(tid)
@@ -1970,7 +2464,7 @@ def task_view(tid):
         "<tr><td colspan=4 class='muted'>none yet</td></tr>"
 
     health = _task_health(t)
-    has_progress = (t["status"] in ("done", "failed", "interrupted", "wrapup")
+    has_progress = (t["status"] in ("done", "capped", "failed", "interrupted", "wrapup")
                     or bool(intents) or bool(facts))
     if has_progress:
         # Restart = continue where it left off (re-queues in-flight intents).
@@ -2295,10 +2789,10 @@ def reports_generate():
 # (platform APIs are throttled and can take minutes); results are files in
 # BOUNTY_EXPORT_ROOT, which the operator reviews before creating a target.
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
-import bounty_importers as _bi
-from bounty_importers import service as _bis
-from bounty_importers.base import ImporterError as _BIError
-from bounty_importers.base import capture_warnings as _bi_capture
+import bounty_importers as _bi  # noqa: E402
+from bounty_importers import service as _bis  # noqa: E402
+from bounty_importers.base import ImporterError as _BIError  # noqa: E402
+from bounty_importers.base import capture_warnings as _bi_capture  # noqa: E402
 
 BOUNTY_EXPORT_ROOT = os.path.abspath(
     os.environ.get("ARTEXNX_BOUNTY_EXPORT") or os.path.join(ROOT, "bounty-export"))
@@ -3425,7 +3919,7 @@ def playbooks_candidate_dismiss():
 
 @app.route("/api/playbooks/candidates")
 def api_playbooks_candidates():
-    return jsonify({"candidates": g().candidate_stats(min_recurrence=1)})
+    return jsonify({"candidates": learning.candidates(g())})
 
 
 @app.route("/api/playbooks/candidates/action", methods=["POST"])
@@ -3576,7 +4070,6 @@ def api_findings():
 # ---- Settings / authentication management -----------------------------------
 @app.route("/settings", methods=["GET"])
 def settings():
-    configured = webauth.auth_is_configured(AUTH_FILE, WEB_PASSWORD)
     src = ("credentials file" if webauth.load_creds(AUTH_FILE)
            else ("environment variables" if WEB_PASSWORD else "none (loopback, auth off)"))
     note = ("" if _auth_required() else
@@ -3608,7 +4101,23 @@ def settings():
       </div>
     </div>"""
 
-    body = org_card + f"""
+    env_ar = os.environ.get("ARTEXNX_AUTO_RESUME", "").strip()
+    ar_note = (f"<div class='muted'>Overridden by <code>ARTEXNX_AUTO_RESUME={_html_escape(env_ar)}"
+               f"</code> in the service environment (currently "
+               f"<b>{'on' if _auto_resume_enabled() else 'off'}</b>).</div>" if env_ar else "")
+    tasks_card = f"""
+    <div class="card"><h2>Tasks
+      <span class="hint" title="{TIP['auto_resume']}">?</span></h2>
+      <form method="post" action="{url_for('settings_tasks')}" class="inline">
+        <label style="display:inline"><input type="checkbox" name="auto_resume_tasks"
+          value="1" style="width:auto" {'checked' if s.get('auto_resume_tasks', True) else ''}>
+          Resume tasks after a restart (upgrade / service restart)</label>
+        <button class="btn ghost sm">Save</button>
+      </form>
+      {ar_note}
+    </div>"""
+
+    body = org_card + tasks_card + _update_card() + _backup_card() + f"""
     <div class="card"><h2>Authentication
       <span class="hint" title="{TIP['auth']}">?</span></h2>
       <div class="muted">Current username: <b>{_display_user()}</b> ·
@@ -3648,10 +4157,329 @@ def settings_save():
     return redirect(url_for("settings"))
 
 
+def _fmt_ts(ts) -> str:
+    try:
+        return _time.strftime("%Y-%m-%d %H:%M %Z", _time.localtime(int(ts))) if ts else ""
+    except (TypeError, ValueError, OverflowError):
+        return ""
+
+
+_CMP_BADGE = {"newer": "<span class='st st-done'>newer</span>",
+              "same": "<span class='st'>current</span>",
+              "older": "<span class='st st-queued'>older</span>",
+              "unknown": "<span class='st'>?</span>"}
+
+
+def _update_card() -> str:
+    s = svc_update_state()
+    esc = _html_escape
+    ref = s["installed_ref"]
+    head = (f"Running <b>{esc(s['running_version'])}</b> · installed from "
+            f"<code>{esc(s['repo'])}</code> @ <b>{esc(ref or 'unknown branch')}</b>")
+    if s["restart_pending"]:
+        head += (f" · <span class='st st-queued'>version {esc(s['installed_version'])} is "
+                 "on disk — restart artexnx-web to load it</span>")
+    if s["mode"] == "web":
+        head += ("<br>This host runs the web + logic services only; updating here does "
+                 "not update the remote tool agent (update it on that host).")
+
+    st = s["status"]
+    status_html = ""
+    if st.get("state") == "running":
+        status_html = (
+            f"<div style='margin-top:10px'><span class='st st-running'>● updating</span> "
+            f"to <b>{esc(st.get('ref', ''))}</b> ({esc(st.get('from_version', ''))} → "
+            f"{esc(st.get('to_version') or '…')}) · {esc(st.get('phase', ''))} · started "
+            f"{_fmt_ts(st.get('started_at'))}<div class='muted'>The services restart "
+            "during the update; this page reconnects by itself.</div></div>")
+    elif st.get("state") in ("success", "failed"):
+        badge = ("<span class='st st-done'>✓ last update succeeded</span>"
+                 if st["state"] == "success" else
+                 "<span class='st st-failed'>✕ last update failed</span>")
+        status_html = (f"<div style='margin-top:10px'>{badge} {esc(st.get('message', ''))} "
+                       f"<span class='muted'>({_fmt_ts(st.get('finished_at'))})</span></div>")
+    hist = st.get("history") or []
+    if hist:
+        rows = "".join(
+            f"<tr><td>{_fmt_ts(h.get('finished_at'))}</td><td>{esc(str(h.get('state')))}</td>"
+            f"<td>{esc(str(h.get('ref') or ''))}</td>"
+            f"<td>{esc(str(h.get('from_version') or ''))} → {esc(str(h.get('to_version') or ''))}</td>"
+            f"<td>{esc(str(h.get('requested_by') or ''))}</td>"
+            f"<td class='muted'>{esc(str(h.get('message') or ''))}</td></tr>" for h in hist[:10])
+        status_html += ("<details style='margin-top:6px'><summary class='muted'>Update history"
+                        "</summary><table><tr><th>Finished</th><th>Result</th><th>Branch</th>"
+                        f"<th>Version</th><th>By</th><th>Message</th></tr>{rows}</table></details>")
+
+    pend = s["pending"]
+    pend_html = ""
+    if pend.get("ref"):
+        when = ("now (starting…)" if int(pend.get("run_at", 0)) <= _time.time() + 30
+                else _fmt_ts(pend.get("run_at")))
+        pend_html = (
+            f"<div style='margin-top:10px' class='inline'><span class='st st-queued'>"
+            f"⏲ update to <b>{esc(str(pend['ref']))}</b> scheduled for {esc(when)}</span>"
+            f"<span class='muted'>by {esc(str(pend.get('requested_by') or '?'))}</span>"
+            f"<form method='post' action='{url_for('update_cancel')}' class='inline'>"
+            f"<button class='btn sm ghost'>Cancel</button></form></div>")
+
+    chk = s["last_check"]
+    check_html = (f"<form method='post' action='{url_for('update_check')}' class='inline' "
+                  f"style='margin-top:12px'><button class='btn ghost sm'>Check for updates</button>"
+                  f"<span class='muted'>"
+                  f"{('last checked ' + _fmt_ts(chk['checked_at'])) if chk else 'not checked yet'}"
+                  f"</span></form>")
+    table_html = form_html = ""
+    if chk and chk.get("error"):
+        table_html = f"<div class='st st-failed' style='margin-top:8px'>{esc(chk['error'])}</div>"
+    elif chk:
+        rows = "".join(
+            f"<tr><td><code>{esc(b['name'])}</code>"
+            f"{' <span class=muted>(installed)</span>' if b['name'] == ref else ''}</td>"
+            f"<td>{esc(b['version']) or '<span class=muted>' + esc(b['error']) + '</span>'}</td>"
+            f"<td>{_CMP_BADGE[b['compare']]}</td></tr>" for b in chk["branches"])
+        table_html = ("<table style='margin-top:8px'><tr><th>Branch</th><th>Version</th>"
+                      f"<th>vs running {esc(s['running_version'])}</th></tr>{rows}</table>")
+        usable = [b for b in chk["branches"] if b["version"]]
+        if not s["can_apply"]:
+            form_html = f"<div class='muted' style='margin-top:10px'>{esc(s['reason'])}</div>"
+        elif st.get("state") == "running":
+            form_html = ""
+        elif usable:
+            default = ref if any(b["name"] == ref for b in usable) else usable[0]["name"]
+            opts = "".join(
+                f"<option value='{esc(b['name'])}'{' selected' if b['name'] == default else ''}>"
+                f"{esc(b['name'])} — {esc(b['version'])} ({b['compare']})</option>"
+                for b in usable)
+            force_html = ""
+            if s["active_runs"]:
+                force_html = (
+                    f"<div style='margin-top:6px'><label style='display:inline'>"
+                    f"<input type='checkbox' name='force' value='1' style='width:auto'> "
+                    f"Interrupt the {s['active_runs']} running/queued task(s) if applying now "
+                    "(they can be restarted afterwards)</label></div>")
+            form_html = f"""
+      <form method="post" action="{url_for('update_apply')}" id="upd-form" style="margin-top:12px">
+        <div class="row">
+          <div style="max-width:320px"><label title="{TIP['update_branch']}">Branch</label>
+            <select name="ref">{opts}</select></div>
+          <div><label title="{TIP['update_when']}">When</label>
+            <div class="inline">
+              <label style="display:inline"><input type="radio" name="when" value="now"
+                checked style="width:auto"> Apply now</label>
+              <label style="display:inline"><input type="radio" name="when" value="schedule"
+                style="width:auto"> Schedule</label>
+              <input type="datetime-local" name="run_at_local" id="upd-at" style="max-width:220px">
+            </div></div>
+        </div>
+        <input type="hidden" name="run_at" id="upd-run-at" value="now">
+        {force_html}
+        <div style="margin-top:10px"><button>Apply update</button>
+          <span class="muted">Services restart automatically.</span></div>
+      </form>"""
+
+    live = st.get("state") == "running" or bool(pend.get("ref"))
+    script = f"""
+    <script>
+    (function(){{
+      var f=document.getElementById('upd-form');
+      if(f){{ f.addEventListener('submit',function(ev){{
+        var when=f.querySelector('input[name=when]:checked').value;
+        var hid=document.getElementById('upd-run-at');
+        if(when==='schedule'){{
+          var v=document.getElementById('upd-at').value;
+          if(!v){{ ev.preventDefault(); alert('Pick a date and time for the update.'); return; }}
+          hid.value=new Date(v).toISOString();   // browser-local time -> UTC
+        }} else {{
+          hid.value='now';
+          if(!confirm('Update now? The ARTEX-NX services will restart.')) ev.preventDefault();
+        }}
+      }}); }}
+      var live={'true' if live else 'false'};
+      if(!live) return;
+      var running={json.dumps(RUNNING_VERSION)}, seen={json.dumps(st.get('updated_at', 0))};
+      var el=document.getElementById('upd-live');
+      function poll(){{
+        fetch('{url_for('api_v1.get_update_status')}',{{headers:{{'Accept':'application/json'}}}})
+          .then(function(r){{ if(!r.ok) throw r; return r.json(); }})
+          .then(function(d){{
+            var st=d.status||{{}};
+            if(d.running_version!==running || (st.updated_at||0)!==seen){{ location.reload(); return; }}
+            el.textContent=st.state==='running' ? 'Updating ('+(st.phase||'')+')…' : '';
+            setTimeout(poll, (d.pending&&d.pending.ref&&d.pending.run_at*1000-Date.now()>120000)?30000:3000);
+          }})
+          .catch(function(){{ el.textContent='WebUI restarting — reconnecting…'; setTimeout(poll,3000); }});
+      }}
+      setTimeout(poll,3000);
+    }})();
+    </script>"""
+
+    return f"""
+    <div class="card" id="updates"><h2>Software updates
+      <span class="hint" title="{TIP['updates']}">?</span></h2>
+      <div class="muted">{head}</div>
+      {status_html}{pend_html}
+      <div class="muted" id="upd-live"></div>
+      {check_html}{table_html}{form_html}
+    </div>{script}"""
+
+
+@app.route("/settings/update/check", methods=["POST"])
+def update_check():
+    data = svc_update_check(force=True)
+    if data.get("error"):
+        flash(f"Update check failed: {data['error']}")
+    else:
+        newer = [b["name"] for b in data["branches"] if b["compare"] == "newer"]
+        flash(f"Newer version available on: {', '.join(newer)}." if newer
+              else "No newer version on any branch.")
+    return redirect(url_for("settings") + "#updates")
+
+
+@app.route("/settings/update/apply", methods=["POST"])
+def update_apply():
+    try:
+        r = svc_update_apply(request.form.get("ref") or "", request.form.get("run_at") or "now",
+                             force=request.form.get("force") == "1")
+    except ServiceError as e:
+        flash(str(e)); return redirect(url_for("settings") + "#updates")
+    flash(f"Update to '{r['ref']}' starting — the services will restart shortly."
+          if r["immediate"] else
+          f"Update to '{r['ref']}' scheduled for {_fmt_ts(r['run_at'])}.")
+    return redirect(url_for("settings") + "#updates")
+
+
+@app.route("/settings/update/cancel", methods=["POST"])
+def update_cancel():
+    try:
+        flash("Scheduled update cancelled." if svc_update_cancel()
+              else "No update was pending.")
+    except ServiceError as e:
+        flash(str(e))
+    return redirect(url_for("settings") + "#updates")
+
+
+def _backup_card() -> str:
+    esc = _html_escape
+    rows = []
+    for b in svc_backup_list():
+        if b.get("error"):
+            rows.append(f"<tr><td><code>{esc(b['name'])}</code></td><td colspan=4>"
+                        f"<span class='st st-failed'>unreadable</span></td></tr>")
+            continue
+        size = f"{b['bytes'] / 1048576:.1f} MB" if b["bytes"] >= 104858 else f"{b['bytes'] // 1024} KB"
+        extra = " · logs" if b.get("include_logs") else ""
+        extra += " · system files" if b.get("include_system") else ""
+        n = esc(b["name"])
+        rows.append(f"""<tr><td><code>{n}</code>{f"<div class='muted'>{esc(b['label'])}</div>" if b.get('label') else ''}</td>
+          <td>{esc(_fmt_ts(b.get('created_at')))}</td><td>{esc(b.get('app_version', ''))}{extra}</td>
+          <td>{size}</td>
+          <td><div class="inline">
+            <a class="btn ghost sm" href="{url_for('backup_download', name=b['name'])}">Download</a>
+            <form method="post" action="{url_for('backup_restore', name=b['name'])}" class="inline"
+                  onsubmit="return confirm('Replace ALL data on this instance with {n}?')">
+              <label style="display:inline" title="Restore replaces every target, task, finding, setting, playbook and login with the backup's. A pre-restore backup is taken first."><input type="checkbox" name="confirm" value="1" style="width:auto" required> replace all data</label>
+              <label style="display:inline" title="Also restore the tool-agent URL and token from the backup. Leave off when moving to a new host (its own agent link is kept)."><input type="checkbox" name="restore_connection" value="1" style="width:auto"> agent link</label>
+              <button class="btn sm">Restore</button></form>
+            <form method="post" action="{url_for('backup_delete', name=b['name'])}" class="inline"
+                  onsubmit="return confirm('Delete {n}?')"><button class="btn ghost sm">Delete</button></form>
+          </div></td></tr>""")
+    table = ("<table><tr><th>Backup</th><th>Created</th><th>Version</th><th>Size</th><th></th></tr>"
+             + "".join(rows) + "</table>") if rows else "<div class='muted'>No backups yet.</div>"
+    return f"""
+    <div class="card" id="backup"><h2>Backup &amp; restore
+      <span class="hint" title="{TIP['backup']}">?</span></h2>
+      <div class="muted">One file with this whole instance: database (targets, tasks,
+        findings, traffic, playbook learning), per-target files, settings, WebUI login,
+        playbooks, bounty importer settings and exports, config.json, custom report
+        templates, themes and importers. Stored in <code>{esc(backup.backups_dir(CFG))}</code>.
+        Backups hold password hashes and tokens — keep downloaded copies safe.</div>
+      <form method="post" action="{url_for('backup_create')}" class="inline" style="margin-top:10px">
+        <div><label>Label (optional)</label><input name="label" maxlength="40" placeholder="before-upgrade"></div>
+        <label style="display:inline"><input type="checkbox" name="include_logs" value="1"
+          style="width:auto"> include logs</label>
+        <button class="btn sm">Create backup</button>
+      </form>
+      <div style="margin-top:12px">{table}</div>
+      <form method="post" action="{url_for('backup_upload')}" enctype="multipart/form-data"
+            class="inline" style="margin-top:12px">
+        <div><label>Upload a backup (to restore it here)</label>
+          <input type="file" name="backup" accept=".gz,application/gzip" required></div>
+        <button class="btn ghost sm">Upload</button>
+      </form>
+      <div class="muted" style="margin-top:10px">Restoring needs no running or queued tasks,
+        takes a <i>pre-restore</i> backup first, and brings tasks that were running back as
+        <i>interrupted</i> (never auto-resumed). Restart <code>artexnx-web</code> afterwards.
+        Not included: the Claude CLI login (run <code>claude</code> once on a new host), the
+        scanner tools, and the root-only service files / agent token — for those use
+        <code>sudo python3 scripts/artexnx-backup.py create --system</code>.</div>
+    </div>"""
+
+
+@app.route("/settings/backup/create", methods=["POST"])
+def backup_create():
+    try:
+        info = svc_backup_create(request.form.get("include_logs") == "1",
+                                 request.form.get("label") or "")
+        flash(f"Backup created: {info['name']}")
+    except ServiceError as e:
+        flash(str(e))
+    return redirect(url_for("settings") + "#backup")
+
+
+@app.route("/settings/backup/<name>/download")
+def backup_download(name):
+    try:
+        path = svc_backup_path(name)
+    except ServiceError as e:
+        flash(str(e)); return redirect(url_for("settings") + "#backup")
+    return send_file(path, mimetype="application/gzip", as_attachment=True, download_name=name)
+
+
+@app.route("/settings/backup/upload", methods=["POST"])
+def backup_upload():
+    try:
+        info = svc_backup_upload(request.files.get("backup"))
+        flash(f"Backup uploaded and verified: {info['name']} (ARTEX-NX "
+              f"{info.get('app_version', '?')}). Use Restore to apply it.")
+    except ServiceError as e:
+        flash(str(e))
+    return redirect(url_for("settings") + "#backup")
+
+
+@app.route("/settings/backup/<name>/restore", methods=["POST"])
+def backup_restore(name):
+    try:
+        rep = svc_backup_restore(name, request.form.get("confirm") == "1",
+                                 request.form.get("restore_connection") == "1")
+        flash(f"Restored from {name}. Safety backup of the previous state: "
+              f"{rep.get('safety_backup') or 'none'}. " + " ".join(rep.get("notes", [])))
+    except ServiceError as e:
+        flash(str(e))
+    return redirect(url_for("settings") + "#backup")
+
+
+@app.route("/settings/backup/<name>/delete", methods=["POST"])
+def backup_delete(name):
+    try:
+        svc_backup_delete(name)
+        flash(f"Deleted {name}.")
+    except ServiceError as e:
+        flash(str(e))
+    return redirect(url_for("settings") + "#backup")
+
+
 @app.route("/settings/org", methods=["POST"])
 def settings_org():
     uisettings.save_settings(CFG, {"org_name": (request.form.get("org_name") or "").strip()})
     flash("Organization name saved.")
+    return redirect(url_for("settings"))
+
+
+@app.route("/settings/tasks", methods=["POST"])
+def settings_tasks():
+    on = svc_set_auto_resume(request.form.get("auto_resume_tasks") == "1")
+    flash("Tasks will be resumed after a restart." if on else
+          "Tasks will NOT be resumed after a restart; restart them manually.")
     return redirect(url_for("settings"))
 
 
@@ -3690,7 +4518,7 @@ def _apply_retention(days: int) -> None:
     try:
         run_user = os.environ.get("ARTEXNX_RUN_USER", "")
         logkit.write_logrotate_conf(CFG, days, run_user=run_user)
-    except OSError as e:  # noqa: BLE001
+    except OSError as e:
         LOG.warning("could not update logrotate conf — %s", logkit.kv(
             error=str(e), path=logkit.logrotate_conf_path(CFG)))
 
@@ -3834,9 +4662,9 @@ def log_download(name):
         flash("No such log file."); return redirect(url_for("logs_page"))
     try:
         data = logkit.read_log_bytes(path)   # decompresses .gz
-    except OSError as e:  # noqa: BLE001
+    except OSError as e:
         flash(f"Could not read log: {e}"); return redirect(url_for("logs_page"))
-    dl_name = name[:-3] if name.endswith(".gz") else name
+    dl_name = name.removesuffix(".gz")
     return Response(data, mimetype="text/plain",
                     headers={"Content-Disposition": f"attachment; filename={dl_name}"})
 
@@ -3845,6 +4673,7 @@ def log_download(name):
 # Registered last so it can reuse every helper above. It sits behind the same
 # _check_auth before_request hook as the HTML pages (invariant 7).
 import api as _api  # noqa: E402
+
 _api.init_app(app, sys.modules[__name__])
 
 
@@ -3859,6 +4688,9 @@ if __name__ == "__main__":
             "        Set a password:  python3 scripts/reset-auth.py --user NAME "
             "--password PASS\n"
             "        or set ARTEXNX_WEB_PASSWORD, or bind to 127.0.0.1.\n" % bind)
+    import signal
+    signal.signal(signal.SIGTERM, _on_shutdown_signal)
+    signal.signal(signal.SIGINT, _on_shutdown_signal)
     _ensure_worker()
     _ensure_watchdog()
     authmsg = ("auth: ON (user=%s)" % _display_user()) if _auth_required() \

@@ -14,7 +14,12 @@ import os
 from .base import Http, Importer, ImporterError, Program, ScopeItem, slug
 
 RAW = "https://raw.githubusercontent.com/arkadiyt/bounty-targets-data/{branch}/data/{file}"
-PLATFORMS = ("hackerone", "bugcrowd", "intigriti", "yeswehack", "hackenproof", "federacy")
+# Platforms the dataset currently publishes (fetched by default).
+PLATFORMS = ("hackerone", "bugcrowd", "intigriti", "yeswehack")
+# Platforms the dataset used to publish but has since dropped. Still accepted
+# by --platform (e.g. for an old --source copy); a missing file is skipped.
+LEGACY_PLATFORMS = ("hackenproof", "federacy")
+ALL_PLATFORMS = PLATFORMS + LEGACY_PLATFORMS
 ID_KEYS = ("asset_identifier", "endpoint", "target", "uri", "name")
 TYPE_KEYS = ("asset_type", "type", "category")
 
@@ -50,13 +55,14 @@ class BountyTargetsData(Importer):
     name = "bounty-targets-data"
     aliases = ("btd",)
     title = "bounty-targets-data"
-    description = ("Public scopes for HackerOne/Bugcrowd/Intigriti/YesWeHack/"
-                   "HackenProof/Federacy (no credentials; public programs only)")
+    description = ("Public scopes for HackerOne/Bugcrowd/Intigriti/YesWeHack "
+                   "(no credentials; public programs only)")
     official = False
 
     def add_arguments(self, p):
-        p.add_argument("--platform", action="append", default=[], choices=PLATFORMS,
-                       help="dataset platform(s) to read (repeatable; default: all)")
+        p.add_argument("--platform", action="append", default=[], choices=ALL_PLATFORMS,
+                       help="dataset platform(s) to read (repeatable; default: "
+                            + ", ".join(PLATFORMS) + ")")
         p.add_argument("--source", default="",
                        help="local directory or *_data.json file instead of downloading")
         p.add_argument("--branch", default="main", help="dataset git branch (default main)")
@@ -81,7 +87,7 @@ class BountyTargetsData(Importer):
                 # a single file: use it for its own platform (by file name), or
                 # for the one --platform given
                 named = os.path.basename(src).split("_data", 1)[0]
-                mine = named == platform if named in PLATFORMS else \
+                mine = named == platform if named in ALL_PLATFORMS else \
                     self.args.platform == [platform]
                 if not mine:
                     return None
@@ -91,13 +97,26 @@ class BountyTargetsData(Importer):
                 return None
             with open(path, encoding="utf-8") as f:
                 return json.load(f)
+        url = RAW.format(branch=self.args.branch, file=fname)
         try:
-            raw = self.http.get_bytes(RAW.format(branch=self.args.branch, file=fname))
+            raw = self.http.get_bytes(url)
         except ImporterError as e:
-            if e.status == 404 and self.args.branch == "main":
-                raw = self.http.get_bytes(RAW.format(branch="master", file=fname))
-            else:
+            if e.status != 404:
                 raise
+            raw = None
+            if self.args.branch == "main":
+                try:
+                    raw = self.http.get_bytes(RAW.format(branch="master", file=fname))
+                except ImporterError as e2:
+                    if e2.status != 404:
+                        raise
+            if raw is None:
+                # The dataset drops platforms from time to time (HackenProof and
+                # Federacy are gone). Skip it rather than failing the whole fetch.
+                self.warn(f"{fname} is not in the dataset ({url} returned 404); "
+                          f"skipping {platform}. The dataset may no longer "
+                          f"publish this platform.")
+                return None
         try:
             return json.loads(raw.decode("utf-8"))
         except ValueError:

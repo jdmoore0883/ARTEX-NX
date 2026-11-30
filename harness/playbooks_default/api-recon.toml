@@ -1,0 +1,11 @@
+name = "api-recon"
+version = "1.0.0"
+description = "API-surface discovery: when an HTTP/HTTPS service is in scope, probe it for exposed API documentation (Swagger/OpenAPI, Spring Boot Actuator, GraphQL introspection, SOAP/WSDL, REST/WADL) with the api-probe tool and parse out the endpoint list. Reimplements the fingerprint ideas from APIKit (github.com/API-Security/APIKit) inside the harness boundary: api-probe only probes the one in-scope origin, never follows redirects off-host, and never auto-sends requests to the endpoints it finds — the worker decides, per endpoint and per scope check, whether to exercise one. The model turns a hit into endpoint assets and into findings (exposed actuator / GraphQL introspection). Edit freely."
+
+[[rule]]
+id = "api-probe-service"
+name = "Probe an HTTP service for exposed API documentation"
+enabled = true
+origin = "builtin"
+when = { asset_kind = "service", service = "http|https" }
+then = { tool = "api-probe", args = { target = "{url}" } }

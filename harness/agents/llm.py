@@ -22,12 +22,33 @@ import os
 import re
 import shlex
 import subprocess
+import time
 from dataclasses import dataclass
-from typing import Optional
 
 
 class LLMError(RuntimeError):
     pass
+
+
+class LLMRateLimitError(LLMError):
+    """The reasoning provider signalled a usage/rate limit (e.g. the Claude
+    subscription quota), as opposed to a logic/parse error. Callers can pause and
+    resume the task rather than marking it failed. Subclass of LLMError so existing
+    `except LLMError` handlers still catch it."""
+
+
+# Substrings that mark a provider-side usage/rate limit rather than a real error.
+# Matched case-insensitively against the envelope subtype+result, stderr, stdout.
+_RATE_LIMIT_MARKERS = (
+    "usage limit", "rate limit", "rate_limit", "ratelimit",
+    "too many requests", " 429", "429 ", "overloaded", "capacity",
+    "quota", "usage_limit", "resets at",
+)
+
+
+def _looks_rate_limited(text: str) -> bool:
+    low = (text or "").lower()
+    return any(m in low for m in _RATE_LIMIT_MARKERS)
 
 
 @dataclass
@@ -75,7 +96,7 @@ class ClaudeDriver:
     the harness passes the full context every turn, which keeps the audit trail
     explicit and avoids hidden session state."""
 
-    def __init__(self, model: Optional[str] = None, extra_args: Optional[list[str]] = None,
+    def __init__(self, model: str | None = None, extra_args: list[str] | None = None,
                  timeout: int = 1200):
         # ARTEXNX_LLM_CMD overrides everything (local model path).
         self.custom_cmd = os.environ.get("ARTEXNX_LLM_CMD", "").strip()
@@ -83,6 +104,16 @@ class ClaudeDriver:
         self.model = model or os.environ.get("ARTEXNX_MODEL", "")
         self.extra_args = extra_args or []
         self.timeout = timeout
+        # On a transient usage/rate limit, retry with exponential backoff instead
+        # of failing the turn. Set ARTEXNX_LLM_RETRIES=0 to disable.
+        self.max_retries = max(0, int(os.environ.get("ARTEXNX_LLM_RETRIES", "3")))
+        self.retry_base = max(0.0, float(os.environ.get("ARTEXNX_LLM_BACKOFF", "5")))
+        self.retry_cap = max(self.retry_base,
+                             float(os.environ.get("ARTEXNX_LLM_BACKOFF_CAP", "120")))
+        # Minimum seconds between the START of consecutive calls — staggers
+        # back-to-back worker/planner turns so we don't hammer the subscription.
+        self.min_interval = max(0.0, float(os.environ.get("ARTEXNX_LLM_MIN_INTERVAL", "0")))
+        self._last_call = 0.0
 
     def _argv(self) -> list[str]:
         if self.custom_cmd:
@@ -93,13 +124,40 @@ class ClaudeDriver:
         argv += self.extra_args
         return argv
 
+    def _throttle(self) -> None:
+        """Stagger the START of consecutive calls by at least min_interval."""
+        if self.min_interval <= 0:
+            return
+        wait = self._last_call + self.min_interval - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        self._last_call = time.monotonic()
+
     def complete(self, system: str, user: str) -> LLMResult:
+        """Run one reasoning turn, retrying transient rate limits with backoff.
+
+        A persistent usage/rate limit (retries exhausted) surfaces as
+        LLMRateLimitError so the orchestrator can pause rather than fail the task.
+        """
+        attempt = 0
+        while True:
+            self._throttle()
+            try:
+                return self._run_once(system, user)
+            except LLMRateLimitError:
+                if attempt >= self.max_retries:
+                    raise
+                delay = min(self.retry_cap, self.retry_base * (2 ** attempt))
+                attempt += 1
+                time.sleep(delay)
+
+    def _run_once(self, system: str, user: str) -> LLMResult:
         prompt = f"{system}\n\n=== INPUT ===\n{user}\n"
         argv = self._argv()
         try:
             proc = subprocess.run(
                 argv, input=prompt, capture_output=True, text=True,
-                timeout=self.timeout)
+                timeout=self.timeout, check=False)   # non-zero exit handled below
         except FileNotFoundError:
             raise LLMError(
                 f"could not find reasoning command {argv[0]!r}. Install the Claude "
@@ -108,26 +166,47 @@ class ClaudeDriver:
         except subprocess.TimeoutExpired:
             raise LLMError(f"reasoning command timed out after {self.timeout}s")
 
-        if proc.returncode != 0:
-            raise LLMError(f"reasoning command failed ({proc.returncode}): "
-                           f"{proc.stderr[:500]}")
+        out = (proc.stdout or "").strip()
+        err = (proc.stderr or "").strip()
 
-        out = proc.stdout.strip()
-        # claude --output-format json wraps the reply; a custom command returns raw text.
-        if not self.custom_cmd:
+        # `claude -p --output-format json` wraps the reply in an envelope and reports
+        # errors THERE (on stdout, with is_error/subtype/result) — often with an
+        # empty stderr, and sometimes even with a zero exit code. Parse it so we can
+        # see the real reason instead of logging a blank message.
+        env = None
+        if not self.custom_cmd and out:
             try:
-                env = json.loads(out)
-                text = env.get("result", "") if isinstance(env, dict) else out
-                usage = env.get("usage", {}) if isinstance(env, dict) else {}
-                return LLMResult(
-                    text=text,
-                    input_tokens=int(usage.get("input_tokens", 0) or 0),
-                    output_tokens=int(usage.get("output_tokens", 0) or 0),
-                    cost_usd=float(env.get("total_cost_usd", 0) or 0)
-                    if isinstance(env, dict) else 0.0,
-                )
+                parsed = json.loads(out)
+                if isinstance(parsed, dict):
+                    env = parsed
             except json.JSONDecodeError:
-                return LLMResult(text=out)
+                env = None
+
+        env_error = bool(env.get("is_error")) if env else False
+        env_subtype = str(env.get("subtype", "")) if env else ""
+        env_result = str(env.get("result", "")) if env else ""
+
+        if proc.returncode != 0 or env_error:
+            # Best detail available: envelope result/subtype, else stderr, else stdout.
+            detail = env_result or env_subtype or err or out or "(no output)"
+            combined = " ".join(x for x in (env_subtype, env_result, err, out) if x)
+            if _looks_rate_limited(combined):
+                raise LLMRateLimitError(
+                    f"reasoning provider usage/rate limit (rc={proc.returncode}): "
+                    f"{detail[:500]}")
+            raise LLMError(
+                f"reasoning command failed (rc={proc.returncode}"
+                f"{', is_error' if env_error else ''}): {detail[:500]}")
+
+        # Success. claude wraps the reply; a custom command returns raw text.
+        if not self.custom_cmd and env is not None:
+            usage = env.get("usage", {}) or {}
+            return LLMResult(
+                text=str(env.get("result", "")),
+                input_tokens=int(usage.get("input_tokens", 0) or 0),
+                output_tokens=int(usage.get("output_tokens", 0) or 0),
+                cost_usd=float(env.get("total_cost_usd", 0) or 0),
+            )
         return LLMResult(text=out)
 
     def decide(self, system: str, user: str) -> tuple[dict, LLMResult]:

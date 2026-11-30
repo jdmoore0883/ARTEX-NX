@@ -10,7 +10,6 @@ from __future__ import annotations
 import json
 import os
 
-
 DEFAULTS = {
     "db_path": "data/artexnx.db",
     "agent_url": "http://127.0.0.1:8799",

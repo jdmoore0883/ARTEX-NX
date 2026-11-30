@@ -11,14 +11,11 @@ the tools host playing the role of the execution environment.
 from __future__ import annotations
 
 import json
-import os
-import urllib.request
 import urllib.error
+import urllib.request
 from dataclasses import dataclass
-from typing import Optional
 
-from scope import ScopeGate, ScopeDecision
-
+from scope import ScopeDecision, ScopeGate
 
 # The catalogue the model is told about. The tool agent owns the real argv
 # templates; this list is the planner/worker-visible contract.
@@ -33,12 +30,19 @@ TOOL_CATALOGUE = {
     "curl":    "Single HTTP request, captured as evidence. args: {target, method?, headers?, data?}",
     "subfinder": "Passive subdomain enumeration. args: {target, flags?}",
     "whatweb": "Web tech fingerprint. args: {target, flags?}",
+    "dig":     "DNS lookup (A/AAAA/CNAME/MX/TXT/NS/...). args: {target, type?, flags?}",
+    "tls-cert": "Fetch & parse the TLS certificate (subject/issuer/validity/SANs). args: {target, port?}",
+    "github-dork": "Search public GitHub code for leaked secrets referencing an in-scope domain (discovery only; does NOT validate found keys). args: {target (in-scope domain), pattern? (GitHub search qualifier/term, e.g. filename:.env), limit?}",
+    "api-probe": "Discover exposed API documentation on an in-scope host (Swagger/OpenAPI, Spring Boot Actuator, GraphQL introspection, SOAP/WSDL, REST/WADL) and parse out the endpoint/operation list. Probes the given origin only; never follows redirects or auto-sends to discovered endpoints. args: {target (in-scope URL/host)}",
     "bash":    "Guarded shell command on the tools host (allowlisted binaries only). args: {cmd}",
 }
 
-# tools whose target must pass the scope gate
+# tools whose target must pass the scope gate. github-dork's target is the
+# in-scope DOMAIN the search is restricted to, so it is gated like any host:
+# the worker may only dork for the client's own identifiers.
 TARGETED_TOOLS = {"nmap", "httpx", "nuclei", "katana", "ffuf", "dalfox",
-                  "sqlmap", "curl", "subfinder", "whatweb"}
+                  "sqlmap", "curl", "subfinder", "whatweb", "dig", "tls-cert",
+                  "github-dork", "api-probe"}
 
 
 @dataclass
@@ -50,7 +54,7 @@ class ToolResult:
     stderr: str
     exit_code: int
     duration_ms: int
-    traffic: Optional[dict] = None   # for HTTP tools: method/url/status/headers/body
+    traffic: dict | None = None   # for HTTP tools: method/url/status/headers/body
     error: str = ""
 
 

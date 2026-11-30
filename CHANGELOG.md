@@ -4,6 +4,248 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.34.0 — 2026-11-29
+
+- **New `api-probe` tool + `api-recon` playbook pack.** Discovers API
+  documentation an app has left reachable and parses the endpoint list out of it.
+  Reimplements (from scratch, stdlib-only) the fingerprint ideas from
+  [APIKit](https://github.com/API-Security/APIKit): Swagger/OpenAPI, Spring Boot
+  Actuator, GraphQL introspection, SOAP/WSDL and REST/WADL, each matched on a
+  *content signature* (not just a 200). Args: `{target}` (an in-scope URL/host).
+  Output lists each exposed doc, the endpoints/operations parsed from it, and any
+  sensitive Actuator endpoints (`env`, `heapdump`, `jolokia`, …); the most
+  significant hit's request/response is returned as `traffic` so a finding can
+  bind to evidence. Framed untrusted like every tool result.
+- **Scope stays enforced (invariant 2).** `api-probe` is a `TARGETED_TOOLS` entry,
+  so its `target` passes the same `ScopeGate.check()` as any host. The probe only
+  requests paths on that one in-scope origin, never follows redirects (a 3xx to
+  another host is not fetched), and never fetches a URL named *inside* a spec
+  (those often point off-host). It also does **not** auto-send requests to the
+  endpoints it finds — exercising one (including unauthenticated-access checks) is
+  a separate, scope-gated worker decision, so it can't silently hit a write
+  endpoint. Request volume is bounded (one origin, fixed candidate-path list).
+- The `api-recon` default pack fans `api-probe` out over every in-scope
+  `http`/`https` service. `worker.md` gained guidance: turn a hit into `endpoint`
+  assets and into findings (exposed Actuator severity-by-leak; GraphQL
+  introspection), and test endpoints for missing auth only with read-only methods.
+- Implemented stdlib-only in `tool-agent/agent_server.py` (like `tls-cert`), so it
+  needs no new binary on the tools host. Tests: `tests/test_api_probe.py`.
+
+## 0.33.0 — 2026-11-29
+
+- **New `github-dork` tool + `secrets-recon` playbook pack.** Searches public
+  GitHub code (`gh search code`) for leaked credentials that reference an
+  in-scope domain. The tool's `target` is the domain, so it passes the same
+  `ScopeGate.check()` as any host — a worker can only dork for the client's own
+  identifiers, never an arbitrary org. Args: `{target, pattern?, limit?}`;
+  `pattern` tokens are charset-validated and can never start with `-` (no gh-flag
+  smuggling), `limit` is capped at 100. Output is framed untrusted like every
+  tool result. **Discovery only:** a hit is reported as a finding with the
+  repo/path/line as evidence; the harness never authenticates the found key
+  against its vendor — verifying whether a key is live is left to a human.
+- The `secrets-recon` default pack fans the common exposure classes (`.env`
+  files, `api_key`/`password` references, AWS/GitHub/Slack token prefixes) out
+  over every in-scope `root_domain`/`subdomain`, each ANDed with the domain.
+  GitHub code search is rate-limited (~10 req/min); playbook caps bound the
+  fan-out, and large scopes should trim the enabled rule set.
+- `gh` (GitHub CLI) added to `tool-agent/install-tools.sh`; it reads
+  `GH_TOKEN`/`GITHUB_TOKEN` from the agent environment.
+- **Installer wiring:** `install.sh` (agent/all modes) now takes `--gh-token`
+  (or `ARTEXNX_GH_TOKEN`, falling back to a `GH_TOKEN`/`GITHUB_TOKEN` in env),
+  prompts for it interactively when unset, and writes/updates `GH_TOKEN` in
+  `/etc/artexnx-agent.env` (fresh installs get a commented placeholder; re-runs
+  upsert without clobbering the agent token or duplicating the line). The agent
+  install banner reports whether `github-dork` is enabled.
+- Tests: `tests/test_github_dork.py` (argv build, limit cap, flag/charset
+  rejection, scope gating of the domain, pack loads & rules fire).
+
+## 0.32.0 — 2026-11-29
+
+- **New: whole-instance backup & restore** (Settings → Backup & restore, API
+  `/api/v1/backups*`, CLI `scripts/artexnx-backup.py`). One `.tar.gz` holds the
+  database (consistent online snapshot), every per-target folder, Settings, the
+  WebUI login, playbook packs, bounty importer settings and exports,
+  `config.json`, anything else in the data dir, custom report templates /
+  themes / bounty importers and, optionally, the logs. As root, the CLI's
+  `--system` also covers `/etc/artexnx-agent.env`, `/etc/artexnx-update.conf`
+  and the `artexnx-*` systemd units. Backups are kept in `data/backups/`
+  (mode 600), can be downloaded, uploaded and verified.
+- Restore replaces all data: refused while tasks are queued/running or for a
+  backup from a newer version; takes a `pre-restore` safety backup first; swaps
+  the DB through the SQLite backup API; keeps this host's DB path and
+  tool-agent link unless asked; rewrites absolute logo paths for a different
+  install layout; brings running tasks back as `interrupted` with no
+  auto-resume; never overwrites installed template/theme/importer files.
+- Tests: `tests/test_backup.py` (two instances with different layouts,
+  round-trip, guards, unsafe archives, upload).
+
+## 0.31.0 — 2026-11-29
+
+- **Fix: learned rules no longer bake in a fixed target.** A model decision
+  that couldn't be tied to a known asset was recorded as signature `unknown`
+  with its raw args, and promoting it created a rule aimed at that one host on
+  every engagement. New `playbooks.promotable()` gate: candidates that are
+  `unknown`, have no `{host}/{url}/...` placeholder, glue a placeholder into a
+  larger name (`www.{url}`, `{host}.evil`) or prefix a scheme to `{url}`/`{value}`
+  (`https://{url}`) are refused by Promote and skipped by auto-promote. The
+  candidate list (UI + `GET /api/v1/playbooks/candidates`) now carries
+  `promotable` / `blocked_reason`; the UI shows the reason, disables Promote for
+  those rows (Dismiss still works) and shows promote errors.
+- **Fix: placeholders spliced into URLs (`https://www.{url}`).** Asset matching
+  and arg canonicalization used plain substring replacement, so asset
+  `acme.test` matched inside `www.acme.test`, and a host's scheme-less `url` won
+  over `{host}`. Both are now hostname-boundary aware, the most specific
+  matching asset wins, `{host}` is preferred for scheme-less values, and
+  `bash` `cmd` is also inspected for the target (`harness/agents/rules.py`,
+  `harness/playbooks.py`).
+- Tests extended in `tests/test_playbook_promote.py`.
+
+## 0.30.1 — 2026-11-29
+
+- **Fix: promoting a learned rule could corrupt the pack** (`could not parse
+  pack (toml): Illegal character '\n'`). The TOML writer (`_toml_str` in
+  `harness/playbooks.py`) only escaped `\` and `"`, so a model-chosen arg
+  containing a newline/tab/control char (e.g. curl `headers` as
+  `"K: V\nK: V"`) was written raw, and the next read of the pack failed. It now
+  escapes all control characters, quotes non-bare dict keys, maps `None` to
+  `""`, and `dump_pack_toml` re-parses its own output before anything is
+  written, so a bad serialization can no longer reach disk.
+- **Fix: curl `headers` given as a string or list no longer crash the tool
+  agent.** `build_argv` assumed a dict; it now also accepts `"K: V"` lines or a
+  list of them (`tool-agent/agent_server.py _norm_headers`).
+- Tests: `tests/test_playbook_promote.py`.
+
+## 0.30.0 — 2026-11-29
+
+- **Fix: reasoning failures are no longer logged with a blank message.**
+  `claude -p --output-format json` reports errors in its stdout envelope
+  (`is_error`/`subtype`/`result`), often with an empty stderr and sometimes a
+  zero exit code. The driver only read stderr, so the real reason was discarded
+  (`reasoning command failed (1): `). It now parses the envelope and surfaces the
+  envelope result/subtype (falling back to stderr, then stdout), and detects the
+  `is_error` flag even on a zero exit (`harness/agents/llm.py`).
+- **New: transient usage/rate limits are retried with exponential backoff**
+  instead of instantly failing the turn. Tunable via `ARTEXNX_LLM_RETRIES`
+  (default 3), `ARTEXNX_LLM_BACKOFF` (base seconds, default 5),
+  `ARTEXNX_LLM_BACKOFF_CAP` (default 120), and `ARTEXNX_LLM_MIN_INTERVAL`
+  (stagger between call starts, default 0).
+- **New error type `LLMRateLimitError`** (subclass of `LLMError`). A persistent
+  subscription usage/rate limit now **pauses** the task as `interrupted`
+  (resumable) rather than marking it `failed`; workers stop the current intent
+  instead of burning its remaining turns hammering the limit.
+- **New tools `dig` and `tls-cert`.** `dig{target,type?,flags?}` does DNS
+  lookups; `tls-cert{target,port?}` fetches and parses the server certificate
+  (subject/issuer/validity/SANs) via two shell-free `openssl` invocations. Both
+  are scope-gated and allowlisted — the worker previously reached for the
+  disabled `bash` tool to run these by hand.
+
+## 0.29.0 — 2026-11-29
+
+- **Fix: finished tasks no longer come back as "interrupted" after an upgrade
+  or restart.** A task that used up its budget was left in the DB as `wrapup`
+  forever. The WebUI showed "completed" from in-memory state only, so after a
+  restart the startup recovery saw `wrapup` and marked the task `interrupted`.
+- **New final status `capped`** (badge "◼ capped"): the task stopped because
+  its own turn/token budget, or the planner-round limit, ran out. `done` now
+  only means the goal was proved or the planner ran out of things to test.
+  Restart / continue on a capped task tops the budget up and carries on.
+- **One-time repair** on startup: tasks left as `wrapup`, and `interrupted`
+  tasks whose budget is spent, become `capped` (logged as "repaired task
+  statuses"). Tasks that really were cut off mid-run stay `interrupted`.
+- **The DB is the source of truth for task status.** `RUN_STATE` now holds only
+  live `queued`/`running`. A run that crashes is marked `failed` in the DB, not
+  just in memory, and a run that ends without a final status is logged and
+  marked `failed`.
+- **Clean shutdown + auto-resume.** On SIGTERM/SIGINT (systemd stop/restart,
+  upgrades, Ctrl-C) the running task is marked `interrupted` and it and the
+  queue are recorded in the DB (`tasks.resume_pending`, `resume_rank`). On the
+  next start they are re-queued in the same order. New setting **Settings →
+  Tasks → Resume tasks after a restart** (default **on**;
+  `PATCH /api/v1/settings/tasks`; `ARTEXNX_AUTO_RESUME=0|1` overrides it).
+  Tasks cut off by a crash or kill are never auto-resumed.
+- New `tests/` regression suite (`python3 -m unittest discover -s tests`) with a
+  stub reasoner. It needs no network or `claude` login.
+
+## 0.28.1 — 2026-11-29
+
+- **Python 3.11+ is now the documented and enforced minimum.** The harness
+  already needed it (stdlib `tomllib` in `harness/playbooks.py`), so 3.9/3.10
+  never actually worked despite `docs/INSTALL.md` saying 3.9+.
+  `install.sh` (all modes, incl. updates) now checks `/usr/bin/python3` — the
+  interpreter the services run — and stops with a clear message if it is
+  older; `run-all.sh` checks too. Docs updated.
+- **No more silent failures** in PDF export: each engine (weasyprint →
+  wkhtmltopdf → chromium) that fails now logs why before falling back to the
+  next one (a missing weasyprint is just a debug line). The WebUI stall
+  watchdog logs a failed check instead of swallowing it, and the unhandled-error
+  logger passes the exception itself to `exc_info`.
+- Lint cleanup across the code base (no functional change): ruff's auto-fixes
+  (unused imports and variables, import order, `Optional[X]` → `X | None`,
+  stale `# noqa`, `removeprefix/removesuffix`), explicit `check=False` on
+  `subprocess.run` calls that handle the exit code themselves, and an unused
+  variable in `run-all.sh` (shellcheck).
+- New `ruff.toml`: targets Python 3.11, enables `E402`/`BLE001` (already
+  annotated in the code), and ignores rules that clash with project
+  conventions (each one commented). `ruff check .` and `shellcheck` are clean.
+
+## 0.28.0 — 2026-11-29
+
+- **Responsive WebUI — fully usable from a phone or tablet.**
+  - Header collapses into a ☰ menu on narrow screens (≤860px) and wraps
+    instead of overflowing on mid-size screens. Desktop layout unchanged.
+  - Every table scrolls horizontally inside its card instead of widening the
+    page; table text wraps between words only, so columns stay readable.
+  - Inline form rows wrap on phones; inputs use 16px text so iOS doesn't
+    zoom on focus; long paths/code wrap instead of running off-screen.
+  - `?` help hints open as a tap popover (touch screens have no hover).
+  - Run queue: ▲/▼ buttons to reorder queued tasks on touch devices, where
+    drag-and-drop doesn't work.
+  - Bigger tap targets for small buttons and pagers on touch devices.
+
+## 0.27.1 — 2026-11-28
+
+- Docs: removed a note from `CLAUDE.md` that referred to private, out-of-tree
+  material. No functional change.
+
+## 0.27.0 — 2026-11-28
+
+- **Update ARTEX-NX from the WebUI** (Settings → Software updates).
+  - **Version check**: shows the running version and the branch it was
+    installed from; **Check for updates** lists every branch of the GitHub
+    repo with its `VERSION` and whether it is newer, current or older.
+  - **Branch selection**: `main` and `dev` first, then any other branch
+    (e.g. `alpha`, `beta`) automatically — nothing to change when a branch
+    is added. Switching to an older version is allowed.
+  - **Apply now or schedule** a date/time (browser time zone); a pending
+    schedule can be cancelled. "Apply now" is refused while tasks are
+    running/queued unless you confirm interrupting them.
+  - The services restart automatically. The page shows progress, reconnects
+    while the WebUI restarts, and keeps an update history.
+  - REST API: `GET /updates/status`, `POST /updates/check`,
+    `POST /updates/apply`, `DELETE /updates/pending`.
+- **New root updater, set up by `install.sh`** (all-in-one and web modes):
+  `/usr/local/sbin/artexnx-updater` plus `artexnx-update.service` / `.path` /
+  `.timer` and `/etc/artexnx-update.conf`. The unprivileged WebUI only writes a
+  request file. The updater validates it, downloads the chosen branch, and runs
+  that tree's `install.sh --update`. It never runs code from the install
+  folder. Installer output goes to the root-only
+  `/var/log/artexnx-update.log`. `uninstall.sh` removes all of it.
+  Existing installs get the updater the next time the installer runs.
+- `install.sh` records the installed branch (`--ref`, or the checkout's git
+  branch).
+
+## 0.26.2 — 2026-11-28
+
+- **Fix `bounty-targets-data` importer failing with HTTP 404.** The upstream
+  dataset no longer publishes `hackenproof_data.json` or `federacy_data.json`,
+  and one missing file aborted the whole **Fetch programs** job.
+  - Default platforms are now the four the dataset still publishes
+    (HackerOne, Bugcrowd, Intigriti, YesWeHack).
+  - `hackenproof` / `federacy` are still accepted by `--platform` (useful with
+    an old `--source` copy).
+  - A platform file that returns 404 is skipped with a warning instead of
+    failing the job; other HTTP errors still fail.
+
 ## 0.26.1 — 2026-11-28
 
 - **Log the requested tool args on every tool call**, so a failed or refused

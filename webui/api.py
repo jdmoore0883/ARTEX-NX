@@ -30,8 +30,9 @@ import dataclasses
 import json
 import os
 import re
+from collections.abc import Callable
 from types import ModuleType
-from typing import Any, Callable
+from typing import Any
 from urllib.parse import urlparse
 
 from flask import Blueprint, Response, request
@@ -1095,7 +1096,7 @@ CANDIDATE_ITEM = obj({"signature": STR, "tool": STR, "args_sig": STR},
 @op("GET", "/playbooks/candidates", "List learned-rule candidates", "Playbooks",
     ui=["api_playbooks_candidates", "playbooks_page"])
 def list_candidates():
-    return ok(_db().candidate_stats(min_recurrence=1))
+    return ok(M.learning.candidates(_db()))
 
 
 @op("POST", "/playbooks/candidates/action", "Promote or dismiss candidates", "Playbooks",
@@ -1125,6 +1126,7 @@ def get_settings():
     src = ("credentials file" if M.webauth.load_creds(M.AUTH_FILE)
            else ("environment variables" if M.WEB_PASSWORD else "none (loopback, auth off)"))
     return ok({"org_name": s.get("org_name", ""), "has_org_logo": has_logo,
+               "auto_resume_tasks": M._auto_resume_enabled(),
                "org_logo_url": f"{API_PREFIX}/settings/org/logo" if has_logo else None,
                "auth": {"required": M._auth_required(), "user": M._display_user(),
                         "source": src, "credentials_file": M.AUTH_FILE}})
@@ -1136,6 +1138,21 @@ def update_org():
     name = str(body().get("org_name") or "").strip()
     M.uisettings.save_settings(M.CFG, {"org_name": name})
     return ok({"org_name": name})
+
+
+@op("PATCH", "/settings/tasks", "Turn resume-tasks-after-restart on or off", "Settings",
+    ui=["settings_tasks"], json_body=obj({
+        "auto_resume_tasks": {**BOOL, "description": "Re-queue the running task and the "
+                              "queue after a clean service stop (upgrade/restart). "
+                              "ARTEXNX_AUTO_RESUME in the service environment overrides it."}},
+        ["auto_resume_tasks"]))
+def update_task_settings():
+    data = body()
+    val = data.get("auto_resume_tasks")
+    if not isinstance(val, bool):
+        raise ApiError("auto_resume_tasks must be true or false.")
+    return ok({"auto_resume_tasks": M.svc_set_auto_resume(val),
+               "effective": M._auto_resume_enabled()})
 
 
 @op("GET", "/settings/org/logo", "Get the organization logo", "Settings",
@@ -1172,6 +1189,107 @@ def put_credentials():
     M.svc_save_credentials(str(data.get("user") or ""), pw,
                            str(data["confirm"]) if "confirm" in data else pw)
     return ok({"updated": True, "user": M._display_user()})
+
+
+# --------------------------------------------------------------------------- #
+#  Software updates
+# --------------------------------------------------------------------------- #
+@op("GET", "/updates/status", "Running version, updater status, pending update",
+    "Updates", ui=["settings"])
+def get_update_status():
+    """No network call: `last_check` is the cached result of the last
+    `POST /updates/check` (null if none). `can_apply`/`reason` say whether this
+    install has the root updater (set up by install.sh). `status` is the root
+    updater's last/current run; `pending` is a requested-but-not-started update."""
+    return ok(M.svc_update_state())
+
+
+@op("POST", "/updates/check", "Check GitHub for branches and their versions", "Updates",
+    ui=["update_check"])
+def check_updates():
+    """Lists every branch of the update repo with its VERSION and `compare`
+    (newer / same / older / unknown) against the running version. On failure
+    `error` is set and `branches` is empty (HTTP 200)."""
+    return ok(M.svc_update_check(force=True))
+
+
+@op("POST", "/updates/apply", "Apply an update now or schedule it", "Updates",
+    ui=["update_apply"], json_body=obj({
+        "ref": {**STR, "description": "Branch name, e.g. main or dev"},
+        "run_at": {**STR, "description": "'now' (default), Unix time, or ISO-8601 "
+                   "(e.g. 2026-12-01T02:00:00Z; no offset = server local time)"},
+        "force": {**BOOL, "description": "Apply now even if tasks are running/queued "
+                  "(they are interrupted, and re-queued after the restart when "
+                  "auto_resume_tasks is on)"}}, ["ref"]))
+def apply_update():
+    """Writes the update request; the root updater applies it (immediately, or
+    within a minute of `run_at`) and restarts the services. Replaces any pending
+    request. 409 if an update is running, or tasks are active and force is not set."""
+    data = body()
+    run_at = data.get("run_at", "now")
+    if not isinstance(run_at, (str, int, float)) or isinstance(run_at, bool):
+        raise ApiError("run_at must be a string or number.")
+    return ok(M.svc_update_apply(need(data, "ref"), run_at, force=bool(data.get("force"))),
+              202)
+
+
+@op("DELETE", "/updates/pending", "Cancel a pending/scheduled update", "Updates",
+    ui=["update_cancel"])
+def cancel_update():
+    return ok({"cancelled": M.svc_update_cancel()})
+
+
+# --------------------------------------------------------------------------- #
+#  Backup & restore (whole instance)
+# --------------------------------------------------------------------------- #
+@op("GET", "/backups", "List whole-instance backups", "Backup", ui=["settings"])
+def list_backups():
+    return ok({"backups_dir": M.backup.backups_dir(M.CFG), "backups": M.svc_backup_list()})
+
+
+@op("POST", "/backups", "Create a whole-instance backup", "Backup", ui=["backup_create"],
+    status=201, json_body=obj({"include_logs": BOOL,
+                               "label": {**STR, "description": "Short label for the file name"}}))
+def create_backup():
+    """Database + every instance file (settings, login, playbooks, per-target files,
+    config.json, custom templates/themes/importers). Root-only service files are CLI-only
+    (`sudo scripts/artexnx-backup.py create --system`)."""
+    d = body()
+    return ok(M.svc_backup_create(bool(d.get("include_logs")), str(d.get("label") or "")), 201)
+
+
+@op("GET", "/backups/{name}", "Download a backup archive", "Backup", ui=["backup_download"],
+    responses=binary("application/gzip", "tar.gz instance backup"))
+def download_backup(name):
+    return M.send_file(M.svc_backup_path(name), mimetype="application/gzip",
+                       as_attachment=True, download_name=name)
+
+
+@op("POST", "/backups/upload", "Upload a backup archive (verified, not applied)", "Backup",
+    ui=["backup_upload"], status=201,
+    multipart=obj({"backup": {**FILE, "description": "artexnx-backup-*.tar.gz"}}, ["backup"]))
+def upload_backup():
+    return ok(M.svc_backup_upload(request.files.get("backup")), 201)
+
+
+@op("POST", "/backups/{name}/restore", "Restore: REPLACE all instance data with a backup",
+    "Backup", ui=["backup_restore"],
+    json_body=obj({"confirm": {**BOOL, "description": "Must be true"},
+                   "restore_connection": {**BOOL, "description":
+                                          "Also restore the tool-agent URL/token"}},
+                  ["confirm"]))
+def restore_backup(name):
+    """Refused (409) while tasks are queued or running. A `pre-restore` backup is taken
+    first. Restart artexnx-web afterwards to load the restored config.json."""
+    d = body()
+    return ok(M.svc_backup_restore(name, d.get("confirm") is True,
+                                   bool(d.get("restore_connection"))))
+
+
+@op("DELETE", "/backups/{name}", "Delete a backup", "Backup", ui=["backup_delete"])
+def delete_backup(name):
+    M.svc_backup_delete(name)
+    return ok({"deleted": name})
 
 
 # --------------------------------------------------------------------------- #
@@ -1226,7 +1344,7 @@ def get_log_file(name):
         data = M.logkit.read_log_bytes(path)
     except OSError as e:
         raise ApiError(f"Could not read log: {e}", 500)
-    return file_response(data, "text/plain", name[:-3] if name.endswith(".gz") else name)
+    return file_response(data, "text/plain", name.removesuffix(".gz"))
 
 
 # --------------------------------------------------------------------------- #
@@ -1252,7 +1370,8 @@ def openapi_spec() -> dict:
         "security": [{"basicAuth": []}],
         "tags": [{"name": n} for n in (
             "Meta", "Targets", "Scope", "Assets", "Contacts", "Tasks", "Findings",
-            "Reports", "Report templates", "Bounty import", "Playbooks", "Settings", "Logs")],
+            "Reports", "Report templates", "Bounty import", "Playbooks", "Settings", "Updates",
+            "Logs")],
         "paths": _PATHS,
         "components": {
             "securitySchemes": {"basicAuth": {"type": "http", "scheme": "basic"}},

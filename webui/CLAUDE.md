@@ -10,8 +10,10 @@ Flask UI: targets CRUD + tasks + findings + reports + playbooks + logs + Setting
 - **Live updates** via JSON polling (`/api/task|tasks|findings`) patching the DOM in
   place (`POLL` var + poller in `BASE`).
 - **Runs are SERIALIZED** through one worker thread + a queue
-  (`enqueue_task` / `_run_worker_loop`); `RUN_STATE` tracks state. `RUN_STATE` is
-  in-memory only (resets on restart) while the DB holds the durable task status.
+  (`enqueue_task` / `_run_worker_loop` → `_run_one`). `RUN_STATE` is in-memory
+  and holds ONLY live `queued`/`running`; a finished run is removed from it and
+  its status comes from the DB (source of truth). Clean stop/resume:
+  `harness/CLAUDE.md` "Task statuses, health & restart".
 - Tooltips in the `TIP` dict; `HELP_BODY` is `/help`.
 - Auth via `harness/webauth.py` (`_check_auth`). `scripts/reset-auth.py` sets/updates
   the WebUI user+password (flags or interactive); no restart needed.
@@ -53,9 +55,34 @@ Flask UI: targets CRUD + tasks + findings + reports + playbooks + logs + Setting
   (`bounty-export/`), reviewed before `svc_bounty_create_target` /
   `svc_bounty_add_scope`. Saved settings (incl. tokens) are in
   `bounty_importers.json` next to the DB, mode 600; secrets are never echoed.
+- **Settings → Software updates** (`_update_card`, `svc_update_*`, routes
+  `update_check|apply|cancel`, API `/api/v1/updates/*`): logic in
+  `harness/updater.py`. The WebUI is unprivileged and NEVER updates itself; it
+  writes `REQUEST_DIR/request.json` and the root `artexnx-update.service`
+  (`scripts/artexnx-updater.py`, run via `.path` + minutely `.timer`) applies it
+  with `install.sh --update`. Page loads never hit GitHub (cached check only).
+  Keep that split; never run anything as root from the run-user-writable prefix.
+- **Settings → Backup & restore** (`_backup_card`, `svc_backup_*`, routes
+  `backup_create|download|upload|restore|delete`, API `/api/v1/backups*`): logic in
+  `harness/backup.py`. Restore holds `_QLOCK` and is refused while `RUN_STATE` has
+  queued/running tasks. Root-only system files are CLI-only (`--system`).
 - **Logs** page is static by default (no `POLL`); a Refresh button + Live checkbox
   drive a page-local poller that skips updates while text is selected. Force
   rotation calls `logkit.force_rotate()`.
+
+## Responsive / mobile
+
+The whole UI must stay usable on a phone (~390px) and tablet. It's handled
+globally in `STRUCTURAL_CSS` + `BASE`, so new pages get it for free if they use the
+standard building blocks (`.card`, `.row`, `.inline`, tables, `.hint`):
+- Header collapses to a ☰ menu at ≤860px (`toggleNav`, `#mainnav`).
+- Every `<table>` is auto-wrapped in a `.tscroll` horizontal-scroll box by
+  `wrapTables()` (MutationObserver covers JS-rendered tables) — don't add your own.
+- `.hint` tooltips open as a tap popover (`#tip-pop`) since touch has no hover.
+- Queue reordering has ▲/▼ `.qmove` buttons on touch devices (HTML5 drag-and-drop
+  doesn't fire on touch); keep `_QMOVE_HTML` and JS `QMOVE` in sync.
+- Avoid fixed `width:`/`min-width:` in px wider than ~300px and `white-space:nowrap`
+  on long text. Check a new page at 390px wide before calling it done.
 
 ## How to add a theme
 

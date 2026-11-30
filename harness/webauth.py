@@ -20,7 +20,6 @@ import hashlib
 import hmac
 import json
 import os
-from typing import Optional
 
 PBKDF2_ITERATIONS = 200_000
 
@@ -37,7 +36,7 @@ def auth_file_path(cfg: dict) -> str:
             or default_auth_file(cfg.get("db_path", "data/artexnx.db")))
 
 
-def hash_password(password: str, salt: Optional[str] = None,
+def hash_password(password: str, salt: str | None = None,
                   iterations: int = PBKDF2_ITERATIONS) -> dict:
     salt = salt or os.urandom(16).hex()
     dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"),
@@ -58,7 +57,7 @@ def save_creds(path: str, user: str, password: str) -> None:
         pass
 
 
-def load_creds(path: str) -> Optional[dict]:
+def load_creds(path: str) -> dict | None:
     try:
         with open(path) as f:
             data = json.load(f)

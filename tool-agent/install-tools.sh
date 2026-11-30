@@ -9,7 +9,10 @@ set -uo pipefail
 echo "==> apt packages"
 apt-get update -y || true
 apt-get install -y nmap sqlmap whatweb wafw00f nikto gobuster ffuf dnsutils \
-    whois jq golang-go seclists 2>/dev/null || true
+    whois jq golang-go seclists gh 2>/dev/null || true
+# gh (GitHub CLI) powers the `github-dork` tool. It needs a token to search code:
+#   export GH_TOKEN=...   (or GITHUB_TOKEN) in the agent's environment
+# A fine-grained PAT with only public-repo read is enough for public code search.
 
 # ProjectDiscovery + others via Go (httpx, nuclei, katana, subfinder, dalfox)
 if command -v go >/dev/null; then

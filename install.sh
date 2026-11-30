@@ -32,6 +32,7 @@ set -euo pipefail
 SCRIPT_PATH="${BASH_SOURCE[0]:-}"
 DEFAULT_REPO="jdmoore0883/ARTEX-NX"
 INSTALLED_MARKER=".artexnx-installed"
+MIN_PYTHON="3.11"   # stdlib tomllib (harness/playbooks.py); keep in sync with docs/INSTALL.md
 
 say()  { echo "==> $*"; }
 warn() { echo "!! $*" >&2; }
@@ -71,6 +72,8 @@ Common options:
   --password PASS       WebUI password (generated if binding off-loopback and unset)
   --agent-url URL       (web mode) URL of the remote tool agent, e.g. http://10.0.0.5:8799
   --agent-token TOKEN   (web mode) bearer token printed by the agent install
+  --gh-token TOKEN      (agent/all) GitHub token for the github-dork tool
+                        (or ARTEXNX_GH_TOKEN; falls back to GH_TOKEN/GITHUB_TOKEN)
 
 Source options (where the code comes from):
   --ref REF             branch or tag to download (default main; e.g. dev, v0.24.0)
@@ -95,6 +98,9 @@ init_settings() {
   AGENT_ENV=/etc/artexnx-agent.env
   AGENT_SVC=/etc/systemd/system/artexnx-agent.service
   WEB_SVC=/etc/systemd/system/artexnx-web.service
+  UPDATER_BIN=/usr/local/sbin/artexnx-updater
+  UPDATER_CONF=/etc/artexnx-update.conf
+  UPDATER_STATE_DIR=/var/lib/artexnx-update
   AGENT_PORT="${ARTEXNX_AGENT_PORT:-}"
   WEB_BIND="${ARTEXNX_WEB_BIND:-}"
   WEB_PORT="${ARTEXNX_WEB_PORT:-}"
@@ -103,9 +109,13 @@ init_settings() {
   WEB_THEME="${ARTEXNX_WEB_THEME:-}"
   AGENT_URL="${ARTEXNX_AGENT_URL:-}"
   AGENT_TOKEN="${ARTEXNX_AGENT_TOKEN:-}"
+  # Token the agent hands to the `gh` CLI for the github-dork tool. Prefer an
+  # explicit ARTEXNX_GH_TOKEN; fall back to a GH_TOKEN/GITHUB_TOKEN already in env.
+  GH_TOKEN="${ARTEXNX_GH_TOKEN:-${GH_TOKEN:-${GITHUB_TOKEN:-}}}"
   RUN_USER="${ARTEXNX_RUN_USER:-}"
   REPO="${ARTEXNX_REPO:-${DEFAULT_REPO}}"
   REF="${ARTEXNX_REF:-main}"
+  REF_GIVEN=0; [[ -n "${ARTEXNX_REF:-}" ]] && REF_GIVEN=1
   SOURCE_DIR=""
   FORCE_FETCH=0
   MODE=""
@@ -150,8 +160,10 @@ parse_args() {
       --agent-url=*)   AGENT_URL="${1#*=}" ;;
       --agent-token)   AGENT_TOKEN="${2:?--agent-token needs a value}"; shift ;;
       --agent-token=*) AGENT_TOKEN="${1#*=}" ;;
-      --ref)           REF="${2:?--ref needs a value}"; shift ;;
-      --ref=*)         REF="${1#*=}" ;;
+      --gh-token)      GH_TOKEN="${2:?--gh-token needs a value}"; shift ;;
+      --gh-token=*)    GH_TOKEN="${1#*=}" ;;
+      --ref)           REF="${2:?--ref needs a value}"; REF_GIVEN=1; shift ;;
+      --ref=*)         REF="${1#*=}"; REF_GIVEN=1 ;;
       --repo)          REPO="${2:?--repo needs a value}"; shift ;;
       --repo=*)        REPO="${1#*=}" ;;
       --source)        SOURCE_DIR="${2:?--source needs a value}"; shift ;;
@@ -327,6 +339,17 @@ resolve_settings() {
       [[ -n "${AGENT_TOKEN}" ]] || die "web mode needs --agent-token (or ARTEXNX_AGENT_TOKEN)"
     fi
   fi
+
+  # agent/all modes: optionally capture a GitHub token for the github-dork tool.
+  # Skipped if one was given on the CLI/env or the existing agent env already has
+  # a real one; blank answer leaves github-dork disabled (it just fails per-call).
+  if [[ ( "${MODE}" == "agent" || "${MODE}" == "all" ) && -z "${GH_TOKEN}" \
+        && "${ASSUME_YES}" -eq 0 && "${DRYRUN}" -eq 0 ]]; then
+    if ! { [[ -r "${AGENT_ENV}" ]] && grep -q '^GH_TOKEN=.' "${AGENT_ENV}"; }; then
+      printf 'GitHub token for the github-dork tool (optional, Enter to skip): ' >&2
+      read -r GH_TOKEN </dev/tty 2>/dev/null || true
+    fi
+  fi
 }
 
 _loopback() { [[ "${WEB_BIND}" == "127.0.0.1" || "${WEB_BIND}" == "localhost" || "${WEB_BIND}" == "::1" ]]; }
@@ -346,6 +369,7 @@ $( [[ "${MODE}" != "agent" ]] && echo "  WebUI       : ${WEB_BIND}:${WEB_PORT}  
 $( [[ "${MODE}" == "all"   ]] && echo "  agent       : 127.0.0.1:${AGENT_PORT}  (local, loopback)" )
 $( [[ "${MODE}" == "agent" ]] && echo "  agent bind  : 0.0.0.0:${AGENT_PORT}  (reachable by a remote harness)" )
 $( [[ "${MODE}" == "web"   ]] && echo "  remote agent: ${AGENT_URL:-(kept from ${PREFIX}/config.json)}" )
+$( [[ "${MODE}" != "agent" ]] && echo "  updater     : ${UPDATER_BIN} + artexnx-update.{service,path,timer} (WebUI updates)" )
 PLAN
 }
 
@@ -356,6 +380,20 @@ install_base_pkgs() {
   say "Installing base packages (apt)"
   apt-get update -y </dev/null || true
   apt-get install -y python3 python3-pip git curl "$@" </dev/null 2>/dev/null || true
+  ensure_python
+}
+
+# The services run /usr/bin/python3 (see the ExecStart lines), so that is the
+# interpreter that must be new enough — not whatever `python3` is first on PATH.
+ensure_python() {
+  local py=/usr/bin/python3 ver
+  [[ -x "${py}" ]] || die "${py} not found — install Python ${MIN_PYTHON}+ (apt install python3) and re-run"
+  ver="$("${py}" -c 'import sys; print("%d.%d" % sys.version_info[:2])' </dev/null)" \
+    || die "could not run ${py} — check the Python install and re-run"
+  if ! "${py}" -c "import sys; sys.exit(sys.version_info < tuple(map(int, '${MIN_PYTHON}'.split('.'))))" </dev/null; then
+    die "Python ${MIN_PYTHON}+ is required, but ${py} is ${ver}. Use a distro release that ships it (current Kali, Debian 12+, Ubuntu 24.04+) and re-run."
+  fi
+  say "Python ${ver} (>= ${MIN_PYTHON}) OK"
 }
 
 ensure_flask() {
@@ -418,10 +456,21 @@ make_agent_token() {   # sets TOKEN; reuses the one in AGENT_ENV if present
   fi
 }
 
-write_agent_env() {   # $1 = bind address. Existing file is kept (only the port is synced).
+upsert_gh_token() {   # keep/replace the GH_TOKEN line in AGENT_ENV without clobbering it
+  [[ -n "${GH_TOKEN}" ]] || return 0
+  if grep -q '^#*GH_TOKEN=' "${AGENT_ENV}"; then
+    sed -i "s|^#*GH_TOKEN=.*|GH_TOKEN=${GH_TOKEN}|" "${AGENT_ENV}"
+  else
+    printf 'GH_TOKEN=%s\n' "${GH_TOKEN}" >> "${AGENT_ENV}"
+  fi
+  say "Set GH_TOKEN in ${AGENT_ENV} (github-dork enabled)"
+}
+
+write_agent_env() {   # $1 = bind address. Existing file is kept (port + gh-token synced).
   local bind="$1"
   if [[ -f "${AGENT_ENV}" ]] && grep -q ARTEXNX_AGENT_TOKEN "${AGENT_ENV}"; then
     sed -i "s/^ARTEXNX_AGENT_PORT=.*/ARTEXNX_AGENT_PORT=${AGENT_PORT}/" "${AGENT_ENV}"
+    upsert_gh_token
     return 0
   fi
   cat > "${AGENT_ENV}" <<EOF
@@ -433,6 +482,10 @@ ARTEXNX_AGENT_PORT=${AGENT_PORT}
 ARTEXNX_ALLOW_BASH=0
 ARTEXNX_TOOL_TIMEOUT=900
 ARTEXNX_WORDLIST=/usr/share/seclists/Discovery/Web-Content/common.txt
+# Token the \`gh\` CLI uses for the github-dork tool (public-repo read is enough).
+# Leave unset to disable github-dork; it then fails per-call without affecting
+# any other tool.
+$( [[ -n "${GH_TOKEN}" ]] && printf 'GH_TOKEN=%s' "${GH_TOKEN}" || printf '#GH_TOKEN=' )
 EOF
   chmod 600 "${AGENT_ENV}"
   say "Wrote ${AGENT_ENV}"
@@ -591,6 +644,76 @@ maybe_install_tools() {   # agent + all: offer the scanner toolchain
   fi
 }
 
+installed_ref() {   # the branch this install came from (recorded for the WebUI updater)
+  local r=""
+  if [[ -n "${TMP_SRC}" || "${REF_GIVEN}" -eq 1 ]]; then
+    r="${REF}"
+  elif command -v git >/dev/null && [[ -d "${SRC}/.git" ]]; then
+    r="$(git -c safe.directory='*' -C "${SRC}" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+    [[ "${r}" == "HEAD" ]] && r=""
+  fi
+  [[ -z "${r}" && -r "${UPDATER_CONF}" ]] && r="$(sed -n 's/^REF=//p' "${UPDATER_CONF}" | tail -n 1)"
+  echo "${r:-main}"
+}
+
+setup_updater() {   # $1 prefix — the root updater behind the WebUI's Settings → Updates
+  local prefix="$1" req_dir="${1}/data/update"
+  say "Installing the WebUI updater (${UPDATER_BIN})"
+  install -o root -g root -m 0755 "${SRC}/scripts/artexnx-updater.py" "${UPDATER_BIN}"
+  install -d -o root -g root -m 0755 "${UPDATER_STATE_DIR}"
+  install -d -o "${RUN_USER}" -g "${RUN_USER}" -m 0750 "${req_dir}"
+  cat > "${UPDATER_CONF}" <<EOF
+# ARTEX-NX updater configuration — written by install.sh; re-run it to change.
+# Read by the WebUI (Settings → Updates) and by ${UPDATER_BIN} (root).
+REPO=${REPO}
+REF=$(installed_ref)
+MODE=${MODE}
+PREFIX=${prefix}
+REQUEST_DIR=${req_dir}
+STATUS_FILE=${UPDATER_STATE_DIR}/status.json
+LOG_FILE=/var/log/artexnx-update.log
+EOF
+  chmod 644 "${UPDATER_CONF}"
+  cat > /etc/systemd/system/artexnx-update.service <<EOF
+[Unit]
+Description=ARTEX-NX updater (applies update requests made in the WebUI)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I ${UPDATER_BIN}
+TimeoutStartSec=45min
+EOF
+  cat > /etc/systemd/system/artexnx-update.path <<EOF
+[Unit]
+Description=ARTEX-NX updater trigger (WebUI "apply now")
+
+[Path]
+PathChanged=${req_dir}/request.json
+Unit=artexnx-update.service
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  cat > /etc/systemd/system/artexnx-update.timer <<EOF
+[Unit]
+Description=ARTEX-NX updater check for scheduled WebUI updates
+
+[Timer]
+OnCalendar=minutely
+AccuracySec=5s
+Unit=artexnx-update.service
+
+[Install]
+WantedBy=timers.target
+EOF
+  systemctl daemon-reload
+  systemctl enable artexnx-update.path artexnx-update.timer >/dev/null 2>&1 || true
+  # restart (not just start) so a changed prefix re-arms the watch. Stopping a
+  # .path/.timer never stops a running artexnx-update.service (i.e. this update).
+  systemctl restart artexnx-update.path artexnx-update.timer \
+    || warn "could not start the updater units; WebUI updates will not apply (systemctl status artexnx-update.path)"
+}
+
 # =============================================================================
 #  per-mode installs
 # =============================================================================
@@ -615,6 +738,7 @@ install_agent() {
    Service : systemctl status artexnx-agent
    Port    : ${AGENT_PORT}   (bind 0.0.0.0)
    Token   : ${TOKEN}
+   github-dork : $( [[ -n "${GH_TOKEN}" ]] && echo "enabled (GH_TOKEN set)" || echo "disabled — add GH_TOKEN to ${AGENT_ENV} and restart" )
 
  On the harness/web host, install with:
    curl -fsSL https://raw.githubusercontent.com/${REPO}/${REF}/install.sh | sudo bash -s -- \\
@@ -637,6 +761,7 @@ install_web() {   # harness + WebUI, pointing at a remote agent
   init_db "${PREFIX}"
   setup_logrotate "${PREFIX}"
   write_web_service "${PREFIX}"
+  setup_updater "${PREFIX}"
   start_services artexnx-web.service
   final_web_banner
 }
@@ -653,6 +778,7 @@ install_all() {   # agent (loopback) + harness + WebUI on one host
   setup_logrotate "${PREFIX}"
   write_agent_service "${PREFIX}/tool-agent"
   write_web_service "${PREFIX}"
+  setup_updater "${PREFIX}"
   start_services artexnx-agent.service artexnx-web.service
   maybe_install_tools "${PREFIX}/tool-agent/install-tools.sh"
   final_web_banner "all"
@@ -685,7 +811,7 @@ $( [[ "${IS_UPDATE}" -eq 1 ]] || printf '%s\n' "
  Reach the WebUI without exposing a port:
      ssh -N -L ${WEB_PORT}:127.0.0.1:${WEB_PORT} ${RUN_USER}@<this-host>" )
 
- Update later (same command as install, or):
+ Update later from the WebUI (Settings → Updates), the same command as install, or:
      sudo ${PREFIX}/install.sh --update
  Uninstall:
      sudo ${PREFIX}/uninstall.sh            # remove the app, KEEP your data

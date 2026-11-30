@@ -29,11 +29,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(ROOT, "harness"))
 
+import logkit  # noqa: E402
+import uisettings  # noqa: E402
 from config import load_config  # noqa: E402
 from graph import Graph  # noqa: E402
 from orchestrator import Engine, EngineConfig  # noqa: E402
-import logkit  # noqa: E402
-import uisettings  # noqa: E402
 
 
 def _graph(cfg) -> Graph:

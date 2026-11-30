@@ -27,7 +27,6 @@ import urllib.parse
 import urllib.request
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Optional
 
 # Per-thread warning sink, so the WebUI can show an importer's warnings for the
 # job that produced them (see capture_warnings()).
@@ -44,7 +43,7 @@ class ImporterError(RuntimeError):
     """Raise this for any expected failure (bad credentials, HTTP error, bad
     file). The CLI prints the message, so make it say what to check."""
 
-    def __init__(self, msg: str, status: Optional[int] = None):
+    def __init__(self, msg: str, status: int | None = None):
         super().__init__(msg)
         self.status = status
 
@@ -84,9 +83,9 @@ class Program:
     name: str
     platform: str
     url: str = ""
-    open: Optional[bool] = None
+    open: bool | None = None
     state: str = ""
-    scope: Optional[list] = None
+    scope: list | None = None
     aliases: list = field(default_factory=list)
     raw: dict = field(default_factory=dict)
 
@@ -158,7 +157,7 @@ def capture_warnings():
 #  HTTP helper (JSON, retries, 429 handling, polite throttle)
 # --------------------------------------------------------------------------- #
 class Http:
-    def __init__(self, headers: Optional[dict] = None, *, throttle: float = 0.0,
+    def __init__(self, headers: dict | None = None, *, throttle: float = 0.0,
                  timeout: int = 60, retries: int = 4, hint: str = ""):
         self.headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
         self.headers.update(headers or {})
@@ -175,7 +174,7 @@ class Http:
                 time.sleep(self.throttle - delta)
         self._last = time.time()
 
-    def get_bytes(self, url: str, headers: Optional[dict] = None) -> bytes:
+    def get_bytes(self, url: str, headers: dict | None = None) -> bytes:
         hdrs = dict(self.headers)
         hdrs.update(headers or {})
         for attempt in range(self.retries + 1):
@@ -209,7 +208,7 @@ class Http:
                                     "connectivity / proxy settings")
         raise ImporterError(f"giving up on {url}")
 
-    def get_json(self, url: str, headers: Optional[dict] = None):
+    def get_json(self, url: str, headers: dict | None = None):
         raw = self.get_bytes(url, headers)
         try:
             return json.loads(raw.decode("utf-8"))
@@ -238,7 +237,7 @@ NON_NETWORK_WORDS = {
 }
 
 _HOST_RE = re.compile(r"^(\*\.)?([a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\.)+"
-                      r"[a-z0-9-]{2,63}\.?(:\d{1,5})?$", re.I)
+                      r"[a-z0-9-]{2,63}\.?(:\d{1,5})?$", re.IGNORECASE)
 
 
 def type_class(asset_type: str) -> str:
@@ -252,7 +251,7 @@ def type_class(asset_type: str) -> str:
     return "untyped"
 
 
-def parse_network_identifier(raw: str) -> tuple[Optional[str], str, str]:
+def parse_network_identifier(raw: str) -> tuple[str | None, str, str]:
     """Normalise one identifier. Returns (value, kind, reason):
     value=None means "can't be expressed as an ARTEX-NX scope rule" (reason says
     why). kind is 'ip' | 'cidr' | 'wildcard' | 'host' | 'url'."""

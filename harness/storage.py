@@ -208,7 +208,7 @@ def _host(target: str) -> str:
 
 
 # ---------------- export / import (navigable folder archive) ----------------
-def _add_json(tar: "_tarfile.TarFile", arcname: str, obj) -> None:
+def _add_json(tar: _tarfile.TarFile, arcname: str, obj) -> None:
     blob = json.dumps(obj, indent=2, default=str).encode("utf-8")
     info = _tarfile.TarInfo(arcname)
     info.size = len(blob)
@@ -290,7 +290,7 @@ def export_bundle(cfg: dict, data: dict, cid: str) -> str:
     return path
 
 
-def _safe_extract(tar: "_tarfile.TarFile", dest: str) -> None:
+def _safe_extract(tar: _tarfile.TarFile, dest: str) -> None:
     dest_abs = os.path.abspath(dest)
     for m in tar.getmembers():
         if not m.isfile():

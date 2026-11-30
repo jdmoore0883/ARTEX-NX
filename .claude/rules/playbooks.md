@@ -36,6 +36,18 @@ every invariant.
   tokens; `rule_id` set when a rule WOULD have covered it = would-save). Candidates
   = uncovered `llm` rows grouped (`graph.candidate_stats`); promotion writes a rule
   to the `learned` pack and marks the rows (`mark_candidate_promoted`).
+- **Templating is boundary-aware.** `classify_llm_action` (agents/rules.py) picks
+  the most specific asset whose value/url/host appears in `target`/`url`/`cmd`
+  at a hostname boundary (`playbooks.bounded_in`: `acme.test` is NOT in
+  `www.acme.test`); `canonicalize_args` substitutes tokens the same way and
+  prefers `{host}` over a scheme-less `{url}`. No asset matched -> signature
+  `unknown` with raw args.
+- **Promotion gate: `playbooks.promotable(sig, args)`.** Refuses `unknown`, args
+  with no token (fixed target), tokens glued into a bigger name (`www.{host}`,
+  `{host}.evil`) and `://{url}`. `promote_candidate` raises, `auto_promote`
+  skips, and `learning.candidates()` (used by the UI/API list) annotates
+  `promotable`/`blocked_reason`. Don't bypass it: a learned rule fires on every
+  matching asset of every engagement. `dump_pack_toml` re-parses its own output.
 - **Packs** live in `<db dir>/playbooks/` (NOT the source tree — RULE 0, and they
   survive upgrades). Default packs (web-recon, network-services, discovery) ship in
   `harness/playbooks_default/` and are seeded there as editable user packs on first

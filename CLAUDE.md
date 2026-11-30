@@ -19,9 +19,6 @@ other personal or internal identifying detail.
 - This applies to programmers and to Claude. If you're tempted to add a real
   name "just as an example," use a placeholder instead.
 
-(There is one specific operator org name that must never appear in this project
-unless explicitly requested in the moment — see the imported project-memory file.)
-
 ## Versioning — read this first
 
 The version lives in the top-level **`VERSION`** file, read at runtime by
@@ -90,6 +87,7 @@ harness/      the engine (graph, scope, tools, orchestrator, playbooks, reports,
 tool-agent/   stdlib HTTP server that RUNS tools on the tools host
 webui/        Flask UI (app.py) + themes/
 scripts/      run_task.py CLI, reset-auth.py, init_db.py, ensure-claude.sh,
+              artexnx-backup.py (whole-instance backup/restore),
               check-api-parity.py (fails if a WebUI route lacks an API op),
               import-bounty.py + bounty_importers/ (modular bug-bounty scope
               importers -> target/scope import files; import-hackerone.py = wrapper)
@@ -140,6 +138,8 @@ because these logs are meant to be pasted to Claude to diagnose. Details:
   gracefully and the loop still exercises planner→worker→write-back.
 - `curl` against a local `python3 -m http.server` is a real end-to-end tool path that
   needs no external network and produces real `traffic` evidence.
+- Regression tests: `python3 -m unittest discover -s tests` (or `pytest tests`).
+  They use `tests/stub_llm.py` and a temp DB, so no network or `claude` is needed.
 
 ## Gotchas
 

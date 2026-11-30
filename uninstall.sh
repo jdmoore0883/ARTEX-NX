@@ -74,7 +74,8 @@ have_systemd() { command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/syste
 echo "==> Stopping and removing systemd services"
 if have_systemd; then
   for unit in artexnx-web.service artexnx-agent.service \
-              artexnx-logrotate.timer artexnx-logrotate.service; do
+              artexnx-logrotate.timer artexnx-logrotate.service \
+              artexnx-update.path artexnx-update.timer artexnx-update.service; do
     systemctl stop "$unit" 2>/dev/null || true
     systemctl disable "$unit" 2>/dev/null || true
     rm -f "/etc/systemd/system/${unit}"
@@ -86,7 +87,10 @@ else
   rm -f /etc/systemd/system/artexnx-web.service \
         /etc/systemd/system/artexnx-agent.service \
         /etc/systemd/system/artexnx-logrotate.timer \
-        /etc/systemd/system/artexnx-logrotate.service
+        /etc/systemd/system/artexnx-logrotate.service \
+        /etc/systemd/system/artexnx-update.path \
+        /etc/systemd/system/artexnx-update.timer \
+        /etc/systemd/system/artexnx-update.service
 fi
 
 # stray foreground processes (e.g. run-all.sh). Require the python3 interpreter
@@ -97,6 +101,9 @@ pkill -f "python3 .*agent_server.py" 2>/dev/null || true
 # --- 2. system-level config ----------------------------------------------------
 echo "==> Removing agent env + logrotate config"
 rm -f "${AGENT_ENV}"
+echo "==> Removing the WebUI updater"
+rm -f /usr/local/sbin/artexnx-updater /etc/artexnx-update.conf /var/log/artexnx-update.log
+rm -rf /var/lib/artexnx-update
 
 # --- 3. files ------------------------------------------------------------------
 if [[ $PURGE -eq 1 ]]; then
