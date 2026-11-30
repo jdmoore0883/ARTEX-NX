@@ -71,6 +71,58 @@ From a checkout it works the same way and uses the local tree:
 `sudo ./install.sh --all`. You can always read the script before running it:
 `curl -fsSL https://raw.githubusercontent.com/jdmoore0883/ARTEX-NX/main/install.sh -o install.sh; less install.sh; sudo bash install.sh --all`.
 
+### What the installer asks (all up front)
+
+After a few quick read-only checks (RAM, disk, GPU, an existing install), the
+installer asks **every** question first: the mode, the reasoner, the local model,
+the llama.cpp build, the scanner toolchain, and the optional GitHub token. It
+then prints the full plan and asks **one** `Proceed? [Y/n]`. After that it runs
+to the end with no more prompts. `--yes` takes every default, and `--dry-run`
+prints the plan.
+
+### Choosing the reasoner: Claude or a local model
+
+| Host RAM | Default (you can always choose the other) |
+|---|---|
+| 8 GB or less | **Claude** (the `claude` CLI on your subscription) |
+| more than 8 GB | **Local model** on this host (llama.cpp `llama-server`, Bimo-7B-CyberAgent) |
+
+With the local model, the installer adds an `artexnx-llm` service. It runs as
+its own locked-down system user, listens on `127.0.0.1:8798`, and needs a bearer
+token from `<prefix>/llm/api-key`. The installer:
+- picks the largest quantization and context that fit your RAM (or NVIDIA VRAM):
+  Q4_K_M, Q5_K_M or Q8_0, at 8k/16k/32k context;
+- downloads and SHA-256-verifies the model. The download is resumable: re-run the
+  installer if it stops;
+- installs llama.cpp. With an NVIDIA GPU and the CUDA toolkit it offers a
+  **source build with CUDA**. With an NVIDIA GPU but no toolkit it defaults to the
+  **prebuilt Vulkan** build, or can install the toolkit and build. Otherwise it
+  uses the prebuilt CPU (or Vulkan) build.
+
+The Claude CLI is then optional (`--with-claude`). It is only needed for
+**Settings → Reasoner → Fall back to Claude** or for a Claude planner.
+
+```bash
+sudo ./install.sh --all --reasoner local                    # Bimo-7B, sized for this host
+sudo ./install.sh --all --reasoner local --llm-test-model   # tiny TEST model (small boxes)
+sudo ./install.sh --all --reasoner local --llm-model-file ~/models/my.gguf
+sudo ./install.sh --update --reasoner local                 # switch an existing install
+```
+
+> **Status:** model and llama.cpp downloads are pinned (exact version + SHA-256) in
+> `scripts/llm-pins.conf`. Entries still marked `__REPLACE_ME_` are not available
+> yet, and the installer will not download them. Until they are filled in, use
+> `--llm-model-file`, and put a `llama-server` binary in `<prefix>/llm/bin/`.
+
+**Model server on another host** (`--llm`): the server listens on the network
+and is protected by its token. Prompts carry target data, so firewall the port
+to the harness host:
+
+```bash
+sudo ./install.sh --llm                       # on the GPU/model host; prints URL + token
+sudo ./install.sh --update --reasoner local --llm-url http://<model-host>:8798 --llm-token <token>
+```
+
 ### Updating
 
 Run the **same one-liner again**, or use the copy the installer leaves in the
@@ -365,7 +417,7 @@ echo 'Reply with the single word OK' | claude -p --output-format json
 ```
 
 You should get a JSON envelope whose `result` is `OK`. If this fails, the harness
-can't reason — fix the login (or set `ARTEXNX_LLM_CMD`).
+can't reason — fix the login (or switch to the local reasoner).
 
 ---
 

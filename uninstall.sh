@@ -16,6 +16,8 @@ set -uo pipefail
 
 PREFIX="${ARTEXNX_PREFIX:-/opt/artexnx}"
 AGENT_PREFIX="/opt/artexnx-agent"          # split-deployment agent install
+LLM_PREFIX="/opt/artexnx-llm"              # model-server-only install (--llm)
+LLM_USER="artexnx-llm"
 AGENT_ENV="/etc/artexnx-agent.env"
 PURGE=0
 ASSUME_YES=0
@@ -56,6 +58,22 @@ else
 fi
 echo "============================================================"
 
+# Downloaded local models (5-15 GB) are kept unless the operator says otherwise
+# (asked here, up front; --yes keeps them; --purge removes them).
+MODEL_DIRS=()
+for d in "${PREFIX}/llm/models" "${LLM_PREFIX}/models"; do
+  [[ -d "$d" ]] && MODEL_DIRS+=("$d")
+done
+KEEP_MODELS=1
+[[ $PURGE -eq 1 ]] && KEEP_MODELS=0
+if [[ ${#MODEL_DIRS[@]} -gt 0 && $PURGE -ne 1 ]]; then
+  echo "   Local models   : ${MODEL_DIRS[*]} ($(du -sch "${MODEL_DIRS[@]}" 2>/dev/null | tail -n 1 | cut -f1))"
+  if [[ $ASSUME_YES -ne 1 ]]; then
+    read -r -p "Also delete the downloaded local models? [y/N] " ans
+    [[ "$ans" =~ ^[Yy] ]] && KEEP_MODELS=0
+  fi
+fi
+
 if [[ $ASSUME_YES -ne 1 ]]; then
   if [[ $PURGE -eq 1 ]]; then
     echo "This will PERMANENTLY DELETE all ARTEX-NX data (database, targets,"
@@ -73,7 +91,7 @@ have_systemd() { command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/syste
 
 echo "==> Stopping and removing systemd services"
 if have_systemd; then
-  for unit in artexnx-web.service artexnx-agent.service \
+  for unit in artexnx-web.service artexnx-agent.service artexnx-llm.service \
               artexnx-logrotate.timer artexnx-logrotate.service \
               artexnx-update.path artexnx-update.timer artexnx-update.service; do
     systemctl stop "$unit" 2>/dev/null || true
@@ -86,6 +104,7 @@ else
   echo "   (systemd not active here; removing any unit files directly)"
   rm -f /etc/systemd/system/artexnx-web.service \
         /etc/systemd/system/artexnx-agent.service \
+        /etc/systemd/system/artexnx-llm.service \
         /etc/systemd/system/artexnx-logrotate.timer \
         /etc/systemd/system/artexnx-logrotate.service \
         /etc/systemd/system/artexnx-update.path \
@@ -106,23 +125,49 @@ rm -f /usr/local/sbin/artexnx-updater /etc/artexnx-update.conf /var/log/artexnx-
 rm -rf /var/lib/artexnx-update
 
 # --- 3. files ------------------------------------------------------------------
+# remove_except DIR KEEP... : delete DIR's contents except the KEEP paths (and
+# DIR itself when nothing is kept). Recurses one level so DIR/llm/models can be
+# kept while DIR/llm/bin goes.
+remove_except() {
+  local dir="$1"; shift
+  [[ -d "$dir" && "$dir" == /?*/?* ]] || return 0
+  local entry k keep_it inside
+  shopt -s dotglob nullglob
+  for entry in "$dir"/*; do
+    keep_it=0; inside=0
+    for k in "$@"; do
+      [[ "$entry" == "$k" ]] && keep_it=1
+      [[ "$k" == "$entry"/* ]] && inside=1
+    done
+    if [[ $keep_it -eq 1 ]]; then continue; fi
+    if [[ $inside -eq 1 ]]; then remove_except "$entry" "$@"; continue; fi
+    rm -rf -- "$entry"
+  done
+  shopt -u dotglob nullglob
+  rmdir -- "$dir" 2>/dev/null || true
+}
+
+KEEP_PATHS=()
+[[ $KEEP_MODELS -eq 1 ]] && KEEP_PATHS=("${MODEL_DIRS[@]}")
+
 if [[ $PURGE -eq 1 ]]; then
-  echo "==> Purging all ARTEX-NX files (including data)"
-  rm -rf "${PREFIX}" "${AGENT_PREFIX}"
+  echo "==> Purging all ARTEX-NX files (including data and local models)"
+  rm -rf -- "${PREFIX:?}" "${AGENT_PREFIX:?}" "${LLM_PREFIX:?}"
+  userdel "${LLM_USER}" 2>/dev/null || true
   echo
   echo "ARTEX-NX fully removed. Nothing remains."
 else
   echo "==> Removing application files (preserving ${DATA_DIR})"
   # remove the agent-only install entirely (it holds no customer data)
-  rm -rf "${AGENT_PREFIX}"
-  if [[ -d "${PREFIX}" ]]; then
-    # delete everything under the prefix EXCEPT the data directory
-    shopt -s dotglob nullglob
-    for entry in "${PREFIX}"/*; do
-      [[ "$entry" == "${DATA_DIR}" ]] && continue
-      rm -rf "$entry"
-    done
-    shopt -u dotglob nullglob
+  rm -rf -- "${AGENT_PREFIX:?}"
+  # model-server-only install: everything except (if kept) its models
+  remove_except "${LLM_PREFIX}" "${KEEP_PATHS[@]}"
+  # delete everything under the prefix EXCEPT the data directory (and kept models)
+  remove_except "${PREFIX}" "${DATA_DIR}" "${KEEP_PATHS[@]}"
+  userdel "${LLM_USER}" 2>/dev/null || true
+  if [[ $KEEP_MODELS -eq 1 && ${#MODEL_DIRS[@]} -gt 0 ]]; then
+    echo "   Local models kept (delete them yourself when no longer needed):"
+    printf '     %s\n' "${MODEL_DIRS[@]}"
   fi
   echo
   echo "ARTEX-NX application removed. Your data was kept:"

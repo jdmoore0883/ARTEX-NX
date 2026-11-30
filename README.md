@@ -50,7 +50,7 @@ it over HTTP and stores every execution as evidence.
 | `tool-agent/` | The tool-execution server that runs on the tools host (`agent_server.py`) + the scanner-toolchain installer (`install-tools.sh`). |
 | `webui/` | Flask UI: targets (client details, logos, contacts, scope), tasks (create/run any time, queued, restart/continue), findings, reports + template editor, logs, live pages, Help, Settings (login + org branding), themes, Playbooks (deterministic token-reduction rules). |
 | `scripts/` | `run_task.py` (CLI), `init_db.py`. |
-| `install.sh` | The one unified installer. `--all` (agent + web on one host), `--agent` (tools host only), `--web` (harness + WebUI pointing at a remote agent), or no flags for an interactive menu. |
+| `install.sh` | The one unified installer. `--all` (agent + web on one host), `--agent` (tools host only), `--web` (harness + WebUI pointing at a remote agent), `--llm` (local model server only), or no flags for an interactive menu. Asks every question up front, including Claude vs a local model (`--reasoner`). |
 | `systemd/` | Reference systemd unit templates (`artexnx-agent`, `artexnx-web`) for manual installs. |
 | `docs/` | INSTALL, USAGE, ARCHITECTURE. |
 | `CLAUDE.md` | Condensed handoff notes for future Claude instances / maintainers. |

@@ -12,7 +12,11 @@
 #   sudo ./install.sh --all      # all-in-one: agent + web/logic on THIS host
 #   sudo ./install.sh --agent    # tool-execution agent only (a scanner/tools host)
 #   sudo ./install.sh --web      # web + logic services only (connect to a remote agent)
+#   sudo ./install.sh --llm      # local model server only (llama.cpp; a remote harness uses it)
 #   sudo ./install.sh            # interactive menu (or update, if already installed)
+#
+# Every question is asked up front (after quick read-only checks); then one
+# "Proceed?" and everything runs with no further prompts.
 #
 # Updating: run the same one-liner again (or `sudo /opt/artexnx/install.sh --update`).
 # An existing install is detected and updated in place: code is replaced, the
@@ -51,7 +55,10 @@ From a checkout:
   sudo ./install.sh --all      # all-in-one: agent + web/logic on THIS host
   sudo ./install.sh --agent    # tool-execution agent only (a scanner/tools host)
   sudo ./install.sh --web      # web + logic services only (connect to a remote agent)
+  sudo ./install.sh --llm      # local model server only (llama.cpp llama-server)
   sudo ./install.sh            # interactive menu (or update, if already installed)
+
+All questions are asked first; then one "Proceed?" and the install runs unattended.
 
 Updating: run the same one-liner again (or `sudo /opt/artexnx/install.sh --update`).
 An existing install is detected and updated in place: code is replaced, the
@@ -74,6 +81,22 @@ Common options:
   --agent-token TOKEN   (web mode) bearer token printed by the agent install
   --gh-token TOKEN      (agent/all) GitHub token for the github-dork tool
                         (or ARTEXNX_GH_TOKEN; falls back to GH_TOKEN/GITHUB_TOKEN)
+
+Reasoner / local model options (all, web, llm):
+  --reasoner R          claude | local (default: Claude on hosts with 8 GB RAM or
+                        less, the local model above that; always asked interactively)
+  --llm-url URL         (web/all) use a model server on ANOTHER host, e.g.
+                        http://10.0.0.6:8798 (with --llm-token); nothing installed here
+  --llm-token TOKEN     bearer token printed by that host's --llm install
+  --llm-port N          local model server port (default 8798)
+  --llm-test-model      install the tiny TEST model instead of Bimo-7B (small boxes)
+  --llm-model-file F    use this GGUF file (copied into place) instead of downloading
+  --llm-quant Q         Q4_K_M | Q5_K_M | Q8_0 (default: largest that fits RAM/VRAM)
+  --llm-ctx N           context length (default: largest of 32768/16384/8192 that fits)
+  --llm-build B         prebuilt (default) | source (CUDA build; needs nvcc) |
+                        cuda-toolkit (apt-install the CUDA toolkit, then build)
+  --with-claude         also install the Claude CLI when the reasoner is local
+                        (needed for "fall back to Claude" or a Claude planner)
 
 Source options (where the code comes from):
   --ref REF             branch or tag to download (default main; e.g. dev, v0.24.0)
@@ -98,6 +121,9 @@ init_settings() {
   AGENT_ENV=/etc/artexnx-agent.env
   AGENT_SVC=/etc/systemd/system/artexnx-agent.service
   WEB_SVC=/etc/systemd/system/artexnx-web.service
+  LLM_SVC=/etc/systemd/system/artexnx-llm.service
+  LLM_USER=artexnx-llm
+  LLM_PREFIX_DEFAULT="${ARTEXNX_LLM_PREFIX:-/opt/artexnx-llm}"
   UPDATER_BIN=/usr/local/sbin/artexnx-updater
   UPDATER_CONF=/etc/artexnx-update.conf
   UPDATER_STATE_DIR=/var/lib/artexnx-update
@@ -130,6 +156,28 @@ init_settings() {
   EXIST_MODE=""
   EXIST_PREFIX=""
   OLD_VERSION=""
+  # ----- reasoner / local model server -----
+  REASONER="${ARTEXNX_REASONER:-}"      # "" (ask) | claude | local
+  LLM_URL="${ARTEXNX_LLM_URL:-}"        # remote model server (nothing installed here)
+  LLM_TOKEN="${ARTEXNX_LLM_TOKEN:-}"
+  LLM_PORT="${ARTEXNX_LLM_PORT:-}"
+  LLM_MODEL=""                          # "" (ask) | bimo | test | file | keep
+  LLM_MODEL_FILE=""
+  LLM_QUANT=""
+  LLM_CTX=""
+  LLM_BUILD=""                          # "" | prebuilt | source | cuda-toolkit
+  LLM_LOCAL=0                           # 1 = install/keep the model server on THIS host
+  LLM_DIR=""                            # where llama-server + models live
+  LLM_BIND=""
+  LLM_MODEL_PATH=""                     # resolved .gguf path the service loads
+  LLM_GPU_LAYERS=""                     # -ngl value ("" = CPU)
+  WANT_CLAUDE=""                        # "" | yes | no
+  EXIST_LLM=0
+  EXIST_LLM_DIR=""
+  RES_RAM_MB=0; RES_DISK_MB=0; RES_CPUS=1; RES_GPU=""; RES_VRAM_MB=0; RES_NVCC=0
+  LLM_CHANGED=0                         # something about the model server changed -> restart it
+  LLM_BIN_MISSING=0
+  REASONER_GIVEN=0                      # --reasoner / ARTEXNX_REASONER / --llm-url given explicitly
 }
 
 parse_args() {
@@ -137,6 +185,25 @@ parse_args() {
     case "$1" in
       --all|--allinone|--all-in-one) MODE="all" ;;
       --agent)                        MODE="agent" ;;
+      --llm|--llm-only|--model-server) MODE="llm" ;;
+      --llm-test-model)               LLM_MODEL="test" ;;
+      --with-claude)                  WANT_CLAUDE="yes" ;;
+      --reasoner)      REASONER="${2:?--reasoner needs a value}"; shift ;;
+      --reasoner=*)    REASONER="${1#*=}" ;;
+      --llm-url)       LLM_URL="${2:?--llm-url needs a value}"; shift ;;
+      --llm-url=*)     LLM_URL="${1#*=}" ;;
+      --llm-token)     LLM_TOKEN="${2:?--llm-token needs a value}"; shift ;;
+      --llm-token=*)   LLM_TOKEN="${1#*=}" ;;
+      --llm-port)      LLM_PORT="${2:?--llm-port needs a value}"; shift ;;
+      --llm-port=*)    LLM_PORT="${1#*=}" ;;
+      --llm-model-file)   LLM_MODEL_FILE="${2:?--llm-model-file needs a value}"; LLM_MODEL="file"; shift ;;
+      --llm-model-file=*) LLM_MODEL_FILE="${1#*=}"; LLM_MODEL="file" ;;
+      --llm-quant)     LLM_QUANT="${2:?--llm-quant needs a value}"; shift ;;
+      --llm-quant=*)   LLM_QUANT="${1#*=}" ;;
+      --llm-ctx)       LLM_CTX="${2:?--llm-ctx needs a value}"; shift ;;
+      --llm-ctx=*)     LLM_CTX="${1#*=}" ;;
+      --llm-build)     LLM_BUILD="${2:?--llm-build needs a value}"; shift ;;
+      --llm-build=*)   LLM_BUILD="${1#*=}" ;;
       --web|--services|--web-only)    MODE="web" ;;
       --update|--upgrade)             WANT_UPDATE=1 ;;
       --yes|-y)                       ASSUME_YES=1 ;;
@@ -173,6 +240,14 @@ parse_args() {
     esac
     shift
   done
+  case "${REASONER}" in ""|claude|local) ;; *) die "--reasoner must be claude or local" ;; esac
+  case "${LLM_QUANT}" in ""|Q4_K_M|Q5_K_M|Q8_0) ;; *) die "--llm-quant must be Q4_K_M, Q5_K_M or Q8_0" ;; esac
+  case "${LLM_BUILD}" in ""|prebuilt|source|cuda-toolkit) ;; *) die "--llm-build must be prebuilt, source or cuda-toolkit" ;; esac
+  [[ -z "${LLM_CTX}" || "${LLM_CTX}" =~ ^[0-9]+$ ]] || die "--llm-ctx must be a number"
+  [[ -z "${LLM_PORT}" || "${LLM_PORT}" =~ ^[0-9]+$ ]] || die "--llm-port must be a number"
+  [[ -n "${LLM_URL}" ]] && REASONER="local"
+  [[ -n "${REASONER}" ]] && REASONER_GIVEN=1
+  return 0
 }
 
 # =============================================================================
@@ -251,12 +326,18 @@ detect_existing() {
     exec_line="$(_svc_val "${AGENT_SVC}" ExecStart)"
     [[ -n "${exec_line}" ]] && agent_dir="$(dirname "${exec_line##* }")"
   fi
+  if [[ -r "${LLM_SVC}" ]]; then
+    EXIST_LLM=1
+    EXIST_LLM_DIR="$(_svc_val "${LLM_SVC}" WorkingDirectory)"
+  fi
   if [[ -n "${web_prefix}" && -n "${agent_dir}" && "${agent_dir}" == "${web_prefix}/tool-agent" ]]; then
     EXIST_MODE="all";   EXIST_PREFIX="${web_prefix}"
   elif [[ -n "${web_prefix}" ]]; then
     EXIST_MODE="web";   EXIST_PREFIX="${web_prefix}"
   elif [[ -n "${agent_dir}" ]]; then
     EXIST_MODE="agent"; EXIST_PREFIX="${agent_dir}"
+  elif [[ "${EXIST_LLM}" -eq 1 && -n "${EXIST_LLM_DIR}" ]]; then
+    EXIST_MODE="llm";   EXIST_PREFIX="${EXIST_LLM_DIR}"
   fi
   if [[ -n "${EXIST_PREFIX}" ]]; then
     OLD_VERSION="$(cat "${EXIST_PREFIX}/VERSION" 2>/dev/null || echo "unknown")"
@@ -278,12 +359,14 @@ select_mode() {
       echo "  1) All-in-one      — tool agent + web/logic services (single box; default)"
       echo "  2) Tool agent only — this is a scanner/tools host a remote harness reaches"
       echo "  3) Web + logic     — the harness + WebUI only; connects to a remote agent"
-      printf 'Select [1-3] (1): ' >&2
+      echo "  4) Model server    — local LLM only (llama.cpp); a remote harness reasons with it"
+      printf 'Select [1-4] (1): ' >&2
       read -r _choice </dev/tty 2>/dev/null || _choice=""
       case "${_choice:-1}" in
         1|"") MODE="all" ;;
         2)    MODE="agent" ;;
         3)    MODE="web" ;;
+        4)    MODE="llm" ;;
         *)    die "invalid selection: ${_choice}" ;;
       esac
     fi
@@ -300,6 +383,7 @@ resolve_settings() {
   if [[ -z "${PREFIX}" ]]; then
     if [[ "${IS_UPDATE}" -eq 1 ]]; then PREFIX="${EXIST_PREFIX}"
     elif [[ "${MODE}" == "agent" ]]; then PREFIX="${AGENT_PREFIX}"
+    elif [[ "${MODE}" == "llm" ]]; then PREFIX="${LLM_PREFIX_DEFAULT}"
     else PREFIX="${ALLINONE_PREFIX}"; fi
   fi
   # keep the existing WebUI settings / run user unless overridden
@@ -350,6 +434,295 @@ resolve_settings() {
       read -r GH_TOKEN </dev/tty 2>/dev/null || true
     fi
   fi
+
+  # agent/all: the scanner toolchain question is asked HERE, up front (never
+  # mid-install). Updates don't re-run the toolchain unless --tools.
+  if [[ ( "${MODE}" == "agent" || "${MODE}" == "all" ) && -z "${INSTALL_TOOLS}" ]]; then
+    if [[ "${IS_UPDATE}" -eq 1 ]] || ! _interactive; then
+      INSTALL_TOOLS="no"
+    else
+      local _a=""
+      _ask _a 'Install the scanner toolchain now (nmap, nuclei, …)? [y/N]: ' "n"
+      [[ "${_a}" =~ ^[Yy] ]] && INSTALL_TOOLS="yes" || INSTALL_TOOLS="no"
+    fi
+  fi
+}
+
+# =============================================================================
+#  up-front questions: helpers, resource checks, reasoner / local model
+# =============================================================================
+_interactive() {   # may we ask questions? (not --yes / --dry-run, and a tty exists)
+  [[ "${ASSUME_YES}" -eq 0 && "${DRYRUN}" -eq 0 ]] || return 1
+  { : </dev/tty; } 2>/dev/null
+}
+
+_ask() {   # _ask VAR "prompt" "default" — reads /dev/tty; empty answer = default
+  local __ans=""
+  printf '%s' "$2" >&2
+  read -r __ans </dev/tty 2>/dev/null || __ans=""
+  printf -v "$1" '%s' "${__ans:-$3}"
+}
+
+detect_resources() {   # quick, read-only
+  RES_RAM_MB="$(awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)"
+  RES_CPUS="$(nproc 2>/dev/null || echo 1)"
+  local d="${PREFIX:-/opt}"
+  while [[ ! -d "${d}" && "${d}" != "/" ]]; do d="$(dirname "${d}")"; done
+  RES_DISK_MB="$(df -Pm "${d}" 2>/dev/null | awk 'NR==2{print $4}')"
+  RES_DISK_MB="${RES_DISK_MB:-0}"
+  RES_GPU=""; RES_VRAM_MB=0; RES_NVCC=0
+  if command -v nvidia-smi >/dev/null 2>&1 \
+     && RES_VRAM_MB="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null </dev/null | head -n 1 | tr -dc 0-9)" \
+     && [[ -n "${RES_VRAM_MB}" ]]; then
+    RES_GPU="nvidia"
+  elif command -v lspci >/dev/null 2>&1 \
+       && lspci 2>/dev/null </dev/null | grep -Ei 'vga|3d|display' | grep -Eiq 'amd|radeon|intel.*arc'; then
+    RES_GPU="other"; RES_VRAM_MB=0
+  fi
+  RES_VRAM_MB="${RES_VRAM_MB:-0}"
+  if command -v nvcc >/dev/null 2>&1 || [[ -x /usr/local/cuda/bin/nvcc ]]; then RES_NVCC=1; fi
+}
+
+_res_summary() {
+  printf 'RAM %s MB · %s CPU(s) · %s MB free disk · GPU: %s' "${RES_RAM_MB}" "${RES_CPUS}" \
+    "${RES_DISK_MB}" "$( case "${RES_GPU}" in
+        nvidia) echo "NVIDIA ${RES_VRAM_MB} MB VRAM$( [[ "${RES_NVCC}" -eq 1 ]] && echo ", CUDA toolkit" || echo ", no CUDA toolkit")" ;;
+        other)  echo "AMD/Intel (Vulkan)" ;;
+        *)      echo "none" ;; esac )"
+}
+
+load_pins() {
+  local f="${SRC}/scripts/llm-pins.conf"
+  [[ -r "${f}" ]] || die "missing ${f} (source tree incomplete)"
+  # shellcheck source=scripts/llm-pins.conf
+  source "${f}"
+}
+
+_pinned() { [[ -n "${1:-}" && "${1}" != __REPLACE_ME_* ]]; }
+
+_bimo_file()   { local v="ARTEXNX_LLM_GGUF_FILE_$1";   echo "${!v:-}"; }
+_bimo_sha()    { local v="ARTEXNX_LLM_GGUF_SHA256_$1"; echo "${!v:-}"; }
+_bimo_mb()     { local v="ARTEXNX_LLM_GGUF_MB_$1";     echo "${!v:-0}"; }
+_bimo_available() {   # $1 quant (optional): hosted GGUF pinned for that quant (or any)
+  _pinned "${ARTEXNX_LLM_GGUF_BASE_URL}" || return 1
+  local q
+  for q in ${1:-Q4_K_M Q5_K_M Q8_0}; do
+    _pinned "$(_bimo_file "${q}")" && _pinned "$(_bimo_sha "${q}")" && return 0
+  done
+  return 1
+}
+_test_available() { _pinned "${ARTEXNX_LLM_TEST_URL}" && _pinned "${ARTEXNX_LLM_TEST_SHA256}"; }
+_llamacpp_pinned() {   # $1 = cpu | vulkan | source
+  _pinned "${ARTEXNX_LLAMACPP_TAG}" || return 1
+  [[ "$1" == "source" ]] && return 0
+  local a="ARTEXNX_LLAMACPP_ASSET_${1^^}" s="ARTEXNX_LLAMACPP_SHA256_${1^^}"
+  _pinned "${!a:-}" && _pinned "${!s:-}"
+}
+
+_mem_budget_mb() {   # memory the model may use: VRAM on an NVIDIA GPU, else RAM minus the rest of the stack
+  if [[ "${RES_GPU}" == "nvidia" && "${RES_VRAM_MB}" -gt 0 ]]; then
+    echo $(( RES_VRAM_MB - 500 ))
+  else
+    echo $(( RES_RAM_MB - 2500 ))
+  fi
+}
+
+choose_fit() {   # sets LLM_QUANT/LLM_CTX for Bimo (unless given); returns 1 if nothing fits
+  local budget kv cand q c need
+  budget="$(_mem_budget_mb)"
+  kv="${ARTEXNX_LLM_KV_KIB_PER_TOKEN:-56}"
+  for cand in Q8_0:32768 Q5_K_M:32768 Q4_K_M:32768 Q5_K_M:16384 Q4_K_M:16384 Q4_K_M:8192; do
+    q="${cand%%:*}"; c="${cand##*:}"
+    [[ -n "${LLM_QUANT}" && "${q}" != "${LLM_QUANT}" ]] && continue
+    [[ -n "${LLM_CTX}" && "${c}" != "${LLM_CTX}" ]] && continue
+    _bimo_available "${q}" || continue
+    need=$(( $(_bimo_mb "${q}") + c * kv / 1024 + 1500 ))
+    if [[ "${need}" -le "${budget}" ]]; then
+      LLM_QUANT="${q}"; LLM_CTX="${c}"; return 0
+    fi
+  done
+  : "${LLM_QUANT:=Q4_K_M}"; : "${LLM_CTX:=8192}"
+  return 1
+}
+
+_cfg_get() {   # $1 key — value from an existing ${PREFIX}/config.json ("" if none)
+  [[ -r "${PREFIX}/config.json" ]] || return 0
+  python3 -I - "${PREFIX}/config.json" "$1" <<'PYEOF' 2>/dev/null || true
+import json, sys
+try:
+    v = json.load(open(sys.argv[1])).get(sys.argv[2], "")
+except (OSError, ValueError):
+    v = ""
+print(v if v is not None else "")
+PYEOF
+}
+
+_unit_flag() {   # $1 flag (e.g. --port) — its value in the existing artexnx-llm ExecStart
+  [[ -r "${LLM_SVC}" ]] || return 0
+  _svc_val "${LLM_SVC}" ExecStart | tr ' ' '\n' | awk -v f="$1" 'p{print; exit} $0==f{p=1}'
+}
+
+resolve_llm() {   # every reasoner / model question, asked up front
+  [[ "${MODE}" == "agent" ]] && return 0
+  load_pins
+  local cfg_reasoner="" c=""
+  [[ "${MODE}" != "llm" ]] && cfg_reasoner="$(_cfg_get reasoner)"
+
+  if [[ "${MODE}" == "llm" ]]; then
+    REASONER="local"; LLM_LOCAL=1; LLM_DIR="${PREFIX}"; LLM_BIND="0.0.0.0"
+  else
+    if [[ -z "${REASONER}" && "${IS_UPDATE}" -eq 1 ]]; then REASONER="${cfg_reasoner:-claude}"; fi
+    if [[ -z "${REASONER}" ]]; then
+      local def=1
+      [[ "${RES_RAM_MB}" -gt 8704 ]] && def=2      # "more than 8 GB" (an 8 GB box reports ~7.6 GiB)
+      if _interactive; then
+        echo "" >&2
+        echo "Reasoning backend — this host: $(_res_summary)" >&2
+        echo "  1) Claude (claude CLI on your subscription; prompts incl. target data go to Anthropic)" >&2
+        echo "  2) Local model on THIS host (llama.cpp; data stays here)" >&2
+        echo "  3) Local model server on ANOTHER host (URL + token from its --llm install)" >&2
+        echo "  (recommended for this host: ${def} — $( [[ "${def}" -eq 1 ]] && echo "8 GB RAM or less" || echo "more than 8 GB RAM" ))" >&2
+        _ask c "Select [1-3] (${def}): " "${def}"
+      else
+        c="${def}"
+      fi
+      case "${c}" in
+        1) REASONER="claude" ;;
+        2) REASONER="local" ;;
+        3) REASONER="local"
+           _ask LLM_URL 'Model server URL (e.g. http://10.0.0.6:8798): ' ""
+           _ask LLM_TOKEN 'Model server bearer token: ' ""
+           [[ -n "${LLM_URL}" && -n "${LLM_TOKEN}" ]] || die "a remote model server needs both a URL and a token" ;;
+        *) die "invalid selection: ${c}" ;;
+      esac
+    fi
+    if [[ "${REASONER}" == "local" ]]; then
+      if [[ -n "${LLM_URL}" ]]; then
+        LLM_LOCAL=0                                   # remote server: nothing installed here
+      elif [[ "${IS_UPDATE}" -eq 1 && "${EXIST_LLM}" -eq 0 && "${REASONER_GIVEN}" -eq 0 ]]; then
+        LLM_LOCAL=0                                   # update: keep a remote / self-managed server as is
+      else
+        LLM_LOCAL=1; LLM_DIR="${PREFIX}/llm"; LLM_BIND="127.0.0.1"
+      fi
+    fi
+  fi
+  [[ "${LLM_LOCAL}" -eq 1 ]] && resolve_llm_local
+
+  # Claude CLI: always for reasoner=claude; with a local reasoner only on request
+  # (needed for "fall back to Claude" or a Claude planner).
+  if [[ "${MODE}" != "llm" && -z "${WANT_CLAUDE}" ]]; then
+    if [[ "${REASONER}" == "claude" ]]; then
+      WANT_CLAUDE="yes"
+    elif [[ "${IS_UPDATE}" -eq 1 ]]; then
+      WANT_CLAUDE="$( [[ -n "$(_svc_val "${WEB_SVC}" Environment=ARTEXNX_CLAUDE_BIN)" ]] && echo yes || echo no )"
+    elif _interactive; then
+      _ask c 'Also install the Claude CLI (for "fall back to Claude" or a Claude planner)? [y/N]: ' "n"
+      [[ "${c}" =~ ^[Yy] ]] && WANT_CLAUDE="yes" || WANT_CLAUDE="no"
+    else
+      WANT_CLAUDE="no"
+    fi
+  fi
+  return 0
+}
+
+resolve_llm_local() {   # model, size and llama.cpp build for a server on THIS host
+  local c=""
+  # Update: keep the running server's settings unless a flag changes them.
+  if [[ "${EXIST_LLM}" -eq 1 ]]; then
+    : "${LLM_PORT:=$(_unit_flag --port)}"
+    : "${LLM_CTX:=$(_unit_flag -c)}"
+    if [[ -z "${LLM_MODEL}" ]]; then
+      LLM_MODEL="keep"; LLM_MODEL_PATH="$(_unit_flag -m)"
+    fi
+    [[ -z "${LLM_BUILD}" && -r "${LLM_DIR}/bin/.llamacpp-build" ]] \
+      && LLM_BUILD="$(awk '{print $2}' "${LLM_DIR}/bin/.llamacpp-build")"
+    [[ "${LLM_BUILD}" == "prebuilt-"* ]] && LLM_BUILD="prebuilt"
+  fi
+  : "${LLM_PORT:=8798}"
+
+  if [[ -z "${LLM_MODEL}" ]]; then
+    local def=1
+    _bimo_available || def=2
+    if [[ "${def}" -eq 2 ]] && ! _test_available; then def=3; fi
+    if _interactive; then
+      echo "" >&2
+      echo "Local model:" >&2
+      echo "  1) ${ARTEXNX_LLM_MODEL_NAME} (hosted GGUF, size picked for this host)$( _bimo_available || echo '  [not available yet: download not configured]')" >&2
+      echo "  2) ${ARTEXNX_LLM_TEST_NAME}$( _test_available || echo '  [not available yet: download not configured]')" >&2
+      echo "  3) A GGUF file already on this host" >&2
+      while :; do
+        _ask c "Select [1-3] (${def}): " "${def}"
+        case "${c}" in
+          1) _bimo_available && { LLM_MODEL="bimo"; break; }; echo "   that download is not configured yet — pick 2 or 3" >&2 ;;
+          2) _test_available && { LLM_MODEL="test"; break; }; echo "   that download is not configured yet — pick 1 or 3" >&2 ;;
+          3) _ask LLM_MODEL_FILE 'Path to the .gguf file: ' ""
+             [[ -f "${LLM_MODEL_FILE}" ]] && { LLM_MODEL="file"; break; }
+             echo "   no such file: ${LLM_MODEL_FILE}" >&2 ;;
+          *) echo "   invalid selection" >&2 ;;
+        esac
+      done
+    else
+      case "${def}" in
+        1) LLM_MODEL="bimo" ;;
+        2) LLM_MODEL="test" ;;
+        *) die "no local model download is configured yet (scripts/llm-pins.conf); pass --llm-model-file /path/to/model.gguf, or --reasoner claude" ;;
+      esac
+    fi
+  fi
+  case "${LLM_MODEL}" in
+    bimo) _bimo_available || die "${ARTEXNX_LLM_MODEL_NAME} download is not configured yet (scripts/llm-pins.conf); use --llm-model-file or --llm-test-model" ;;
+    test) _test_available || die "the test model download is not configured yet (scripts/llm-pins.conf); use --llm-model-file" ;;
+    file) [[ -f "${LLM_MODEL_FILE}" ]] || die "--llm-model-file: no such file: ${LLM_MODEL_FILE}" ;;
+  esac
+
+  # Size: Bimo -> the largest quant/context that fits; others -> a safe context.
+  if [[ "${LLM_MODEL}" == "bimo" ]]; then
+    if ! choose_fit; then
+      warn "${ARTEXNX_LLM_MODEL_NAME} does not comfortably fit this host ($(_res_summary)); even ${LLM_QUANT} at ${LLM_CTX} context needs more memory."
+      if _interactive; then
+        echo "  1) Continue anyway (${LLM_QUANT}, ${LLM_CTX} context; expect it to be very slow or to swap)" >&2
+        _test_available && echo "  2) Use the ${ARTEXNX_LLM_TEST_NAME} instead" >&2
+        echo "  3) Use Claude instead" >&2
+        _ask c "Select [1-3] (3): " "3"
+        case "${c}" in
+          1) ;;
+          2) _test_available || die "test model not configured"; LLM_MODEL="test"; LLM_QUANT=""; LLM_CTX="" ;;
+          *) REASONER="claude"; LLM_LOCAL=0; return 0 ;;
+        esac
+      fi
+    fi
+  fi
+  [[ "${LLM_MODEL}" == "test" ]] && : "${LLM_CTX:=16384}"
+  : "${LLM_CTX:=8192}"
+
+  # llama.cpp build: NVIDIA + CUDA toolkit -> offer a CUDA source build;
+  # NVIDIA without the toolkit -> Vulkan prebuilt (default) or install the toolkit.
+  if [[ -z "${LLM_BUILD}" ]]; then
+    LLM_BUILD="prebuilt"
+    if [[ "${RES_GPU}" == "nvidia" ]] && _interactive; then
+      if [[ "${RES_NVCC}" -eq 1 ]]; then
+        _ask c 'NVIDIA GPU + CUDA toolkit found. Build llama.cpp from source with CUDA (faster; takes 10-30 min)? [Y/n]: ' "y"
+        [[ "${c}" =~ ^[Nn] ]] || LLM_BUILD="source"
+      else
+        echo "NVIDIA GPU found, but no CUDA toolkit (nvcc):" >&2
+        echo "  1) Download the prebuilt Vulkan llama.cpp (default)" >&2
+        echo "  2) Install the CUDA toolkit (apt) and build llama.cpp from source with CUDA" >&2
+        _ask c "Select [1-2] (1): " "1"
+        [[ "${c}" == "2" ]] && LLM_BUILD="cuda-toolkit"
+      fi
+    fi
+  fi
+  if [[ "${LLM_BUILD}" == "source" || "${LLM_BUILD}" == "cuda-toolkit" || -n "${RES_GPU}" ]]; then
+    LLM_GPU_LAYERS="99"
+  fi
+}
+
+confirm_plan() {   # the ONE confirmation, after every question and the full plan
+  _interactive || return 0
+  local c=""
+  _ask c 'Proceed? [Y/n]: ' "y"
+  [[ "${c}" =~ ^[Nn] ]] && { echo "Aborted; nothing was changed."; exit 0; }
+  return 0
 }
 
 _loopback() { [[ "${WEB_BIND}" == "127.0.0.1" || "${WEB_BIND}" == "localhost" || "${WEB_BIND}" == "::1" ]]; }
@@ -365,12 +738,40 @@ ARTEX-NX ${ARTEXNX_VERSION} — install plan
   mode        : ${MODE}
   run user    : ${RUN_USER}
   prefix      : ${PREFIX}
-$( [[ "${MODE}" != "agent" ]] && echo "  WebUI       : ${WEB_BIND}:${WEB_PORT}  (user ${WEB_USER})" )
+$( [[ "${MODE}" != "agent" && "${MODE}" != "llm" ]] && echo "  WebUI       : ${WEB_BIND}:${WEB_PORT}  (user ${WEB_USER})" )
 $( [[ "${MODE}" == "all"   ]] && echo "  agent       : 127.0.0.1:${AGENT_PORT}  (local, loopback)" )
 $( [[ "${MODE}" == "agent" ]] && echo "  agent bind  : 0.0.0.0:${AGENT_PORT}  (reachable by a remote harness)" )
 $( [[ "${MODE}" == "web"   ]] && echo "  remote agent: ${AGENT_URL:-(kept from ${PREFIX}/config.json)}" )
-$( [[ "${MODE}" != "agent" ]] && echo "  updater     : ${UPDATER_BIN} + artexnx-update.{service,path,timer} (WebUI updates)" )
+$( [[ "${MODE}" != "agent" && "${MODE}" != "llm" ]] && echo "  updater     : ${UPDATER_BIN} + artexnx-update.{service,path,timer} (WebUI updates)" )
+$( [[ "${MODE}" == "agent" || "${MODE}" == "all" ]] && echo "  scanner tools: ${INSTALL_TOOLS:-no}" )
 PLAN
+  print_llm_plan
+}
+
+print_llm_plan() {
+  [[ "${MODE}" == "agent" ]] && return 0
+  echo "  this host   : $(_res_summary)"
+  if [[ "${MODE}" != "llm" ]]; then
+    echo "  reasoner    : ${REASONER}$( [[ "${REASONER}" == "local" && "${LLM_LOCAL}" -eq 0 ]] && echo "  (remote model server ${LLM_URL:-$(_cfg_get llm_url)})" )"
+    echo "  Claude CLI  : $( [[ "${WANT_CLAUDE}" == "yes" ]] && echo "install / keep" || echo "not installed" )"
+  fi
+  [[ "${LLM_LOCAL}" -eq 1 ]] || return 0
+  local model="" build=""
+  case "${LLM_MODEL}" in
+    bimo) model="${ARTEXNX_LLM_MODEL_NAME} ${LLM_QUANT} (~$(_bimo_mb "${LLM_QUANT}") MB download)" ;;
+    test) model="${ARTEXNX_LLM_TEST_NAME} (~${ARTEXNX_LLM_TEST_MB} MB download)" ;;
+    file) model="${LLM_MODEL_FILE} (copied in)" ;;
+    keep) model="keep ${LLM_MODEL_PATH:-current model}" ;;
+  esac
+  case "${LLM_BUILD}" in
+    source)       build="build ${ARTEXNX_LLAMACPP_TAG} from source with CUDA" ;;
+    cuda-toolkit) build="apt-install the CUDA toolkit, then build ${ARTEXNX_LLAMACPP_TAG} with CUDA" ;;
+    *)            build="prebuilt ${ARTEXNX_LLAMACPP_TAG} ($( [[ -n "${RES_GPU}" ]] && echo vulkan || echo cpu ))" ;;
+  esac
+  _pinned "${ARTEXNX_LLAMACPP_TAG}" || build="NOT PINNED YET: install skipped; provide ${LLM_DIR}/bin/llama-server yourself"
+  echo "  model server: ${LLM_BIND}:${LLM_PORT}  (artexnx-llm service, user ${LLM_USER}, dir ${LLM_DIR})"
+  echo "  model       : ${model}, context ${LLM_CTX}$( [[ -n "${LLM_GPU_LAYERS}" ]] && echo ", GPU offload" )"
+  echo "  llama.cpp   : ${build}"
 }
 
 # =============================================================================
@@ -403,6 +804,10 @@ ensure_flask() {
 }
 
 ensure_cli() {
+  if [[ "${WANT_CLAUDE}" != "yes" ]]; then
+    say "Reasoner is the local model: skipping the Claude Code CLI (re-run with --with-claude to add it)"
+    CLAUDE_BIN=""; CLAUDE_DIR=""; return 0
+  fi
   if [[ -n "${ARTEXNX_LLM_CMD:-}" ]]; then
     say "ARTEXNX_LLM_CMD is set — skipping Claude Code CLI install (custom model command)"
     CLAUDE_BIN=""; CLAUDE_DIR=""; return 0
@@ -514,9 +919,15 @@ EOF
 }
 
 write_config() {   # $1 prefix  $2 agent_url  $3 agent_token — merges into an existing config.json
+  local llm_url="${LLM_URL}"
+  [[ "${LLM_LOCAL}" -eq 1 ]] && llm_url="http://127.0.0.1:${LLM_PORT}"
+  CFG_REASONER="${REASONER}" CFG_LLM_URL="${llm_url}" CFG_LLM_TOKEN="${LLM_TOKEN}" \
   python3 - "${1}/config.json" "${1}" "${2}" "${3}" <<'PYEOF'
 import json, os, sys
 path, prefix, url, token = sys.argv[1:5]
+reasoner = os.environ.get("CFG_REASONER", "")
+llm_url = os.environ.get("CFG_LLM_URL", "")
+llm_token = os.environ.get("CFG_LLM_TOKEN", "")
 cfg = {}
 if os.path.exists(path):
     try:
@@ -534,6 +945,16 @@ if url:
     cfg["agent_url"] = url
 if token:
     cfg["agent_token"] = token
+if reasoner:
+    cfg["reasoner"] = reasoner
+if reasoner == "local":
+    # a small-context local model sees less tool output per turn (full output is
+    # always kept); set once so an operator's own value survives updates
+    cfg.setdefault("tool_output_chars", 6000)
+if llm_url:
+    cfg["llm_url"] = llm_url
+if llm_token:
+    cfg["llm_token"] = llm_token
 with open(path, "w") as f:
     json.dump(cfg, f, indent=2)
     f.write("\n")
@@ -589,8 +1010,9 @@ write_web_service() {   # $1 prefix
   cat > "${WEB_SVC}" <<EOF
 [Unit]
 Description=ARTEX-NX harness + WebUI
-After=network-online.target${MODE:+ }$( [[ "${MODE}" == "all" ]] && echo "artexnx-agent.service" )
+After=network-online.target$( [[ "${MODE}" == "all" ]] && echo " artexnx-agent.service" )$( [[ "${LLM_LOCAL}" -eq 1 ]] && echo " artexnx-llm.service" )
 $( [[ "${MODE}" == "all" ]] && echo "Wants=artexnx-agent.service" )
+$( [[ "${LLM_LOCAL}" -eq 1 ]] && echo "Wants=artexnx-llm.service" )
 
 [Service]
 Type=simple
@@ -627,16 +1049,9 @@ start_services() {   # names… — enable on boot and (re)start so updated code
   fi
 }
 
-maybe_install_tools() {   # agent + all: offer the scanner toolchain
-  local script="$1" want="${INSTALL_TOOLS}"
-  if [[ -z "${want}" && "${IS_UPDATE}" -eq 1 ]]; then
-    want="no"            # updates don't re-run the toolchain unless --tools
-  elif [[ -z "${want}" && "${ASSUME_YES}" -eq 0 ]]; then
-    printf 'Install the scanner toolchain now (nmap, nuclei, …)? [y/N]: ' >&2
-    read -r _a </dev/tty 2>/dev/null || _a=""
-    [[ "${_a}" =~ ^[Yy] ]] && want="yes" || want="no"
-  fi
-  if [[ "${want}" == "yes" ]]; then
+maybe_install_tools() {   # agent + all: the answer was collected up front (resolve_settings)
+  local script="$1"
+  if [[ "${INSTALL_TOOLS}" == "yes" ]]; then
     say "Installing the scanner toolchain"
     bash "${script}" </dev/null || warn "tool install reported errors; re-run ${script} later"
   else
@@ -715,6 +1130,182 @@ EOF
 }
 
 # =============================================================================
+#  local model server (llama.cpp llama-server) — artexnx-llm.service
+# =============================================================================
+_sha_ok() { [[ -f "$1" && "$(sha256sum "$1" | awk '{print $1}')" == "${2,,}" ]]; }
+
+_llamacpp_kind() {   # source | prebuilt-cpu | prebuilt-vulkan
+  case "${LLM_BUILD}" in
+    source|cuda-toolkit) echo "source" ;;
+    *) [[ -n "${RES_GPU}" ]] && echo "prebuilt-vulkan" || echo "prebuilt-cpu" ;;
+  esac
+}
+
+install_llama_cpp() {   # $1 bin dir — skipped when the pinned build is already installed
+  local bin="$1" kind want have="" tmp
+  kind="$(_llamacpp_kind)"
+  want="${ARTEXNX_LLAMACPP_TAG} ${kind}"
+  [[ -r "${bin}/.llamacpp-build" ]] && have="$(cat "${bin}/.llamacpp-build")"
+  if [[ -x "${bin}/llama-server" && "${have}" == "${want}" ]]; then
+    say "llama.cpp ${ARTEXNX_LLAMACPP_TAG} (${kind}) already installed"; return 0
+  fi
+  if ! _llamacpp_pinned "$( [[ "${kind}" == "source" ]] && echo source || echo "${kind#prebuilt-}" )"; then
+    if [[ -x "${bin}/llama-server" ]]; then
+      warn "llama.cpp is not pinned in scripts/llm-pins.conf; keeping the installed llama-server"
+    else
+      warn "llama.cpp is not pinned in scripts/llm-pins.conf yet, so it was NOT installed."
+      warn "Put a llama-server binary (and its libraries) in ${bin}/, then: sudo systemctl restart artexnx-llm"
+      LLM_BIN_MISSING=1
+    fi
+    return 0
+  fi
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/artexnx-llama.XXXXXX")" || die "mktemp failed"
+  install -d -m 0755 "${bin}"   # files are replaced in place; the directory is never deleted
+  if [[ "${kind}" == "source" ]]; then
+    say "Building llama.cpp ${ARTEXNX_LLAMACPP_TAG} from source with CUDA (this takes a while)"
+    apt-get install -y build-essential cmake git </dev/null || die "could not install the build tools (build-essential cmake git)"
+    if [[ "${LLM_BUILD}" == "cuda-toolkit" ]]; then
+      apt-get install -y nvidia-cuda-toolkit </dev/null \
+        || die "could not install nvidia-cuda-toolkit; re-run with --llm-build prebuilt for the Vulkan build"
+    fi
+    git clone -q --depth 1 --branch "${ARTEXNX_LLAMACPP_TAG}" https://github.com/ggml-org/llama.cpp.git "${tmp}/src" </dev/null \
+      || die "git clone of llama.cpp ${ARTEXNX_LLAMACPP_TAG} failed"
+    PATH="/usr/local/cuda/bin:${PATH}" cmake -S "${tmp}/src" -B "${tmp}/src/build" -DGGML_CUDA=ON \
+      -DBUILD_SHARED_LIBS=OFF -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DCMAKE_BUILD_TYPE=Release </dev/null \
+      || die "llama.cpp cmake configure failed (is the CUDA toolkit installed? nvcc --version)"
+    PATH="/usr/local/cuda/bin:${PATH}" cmake --build "${tmp}/src/build" --config Release \
+      -j "${RES_CPUS}" --target llama-server </dev/null || die "llama.cpp build failed"
+    install -m 0755 "${tmp}/src/build/bin/llama-server" "${bin}/llama-server"
+  else
+    local v="${kind#prebuilt-}" asset sha url server
+    asset="ARTEXNX_LLAMACPP_ASSET_${v^^}"; asset="${!asset}"
+    sha="ARTEXNX_LLAMACPP_SHA256_${v^^}"; sha="${!sha}"
+    url="${ARTEXNX_LLAMACPP_BASE_URL%/}/${ARTEXNX_LLAMACPP_TAG}/${asset}"
+    say "Downloading prebuilt llama.cpp ${ARTEXNX_LLAMACPP_TAG} (${v})"
+    curl -fL --retry 3 -o "${tmp}/${asset}" "${url}" </dev/null || die "download failed: ${url}"
+    _sha_ok "${tmp}/${asset}" "${sha}" || die "SHA-256 mismatch for ${asset}; refusing to install it"
+    mkdir -p "${tmp}/x"
+    case "${asset}" in
+      *.zip)          unzip -q "${tmp}/${asset}" -d "${tmp}/x" </dev/null || die "could not unpack ${asset} (is unzip installed?)" ;;
+      *.tar.gz|*.tgz) tar -xzf "${tmp}/${asset}" -C "${tmp}/x" || die "could not unpack ${asset}" ;;
+      *)              die "unknown archive type: ${asset}" ;;
+    esac
+    server="$(find "${tmp}/x" -type f -name llama-server | head -n 1)"
+    [[ -n "${server}" ]] || die "${asset} has no llama-server binary"
+    cp -a "$(dirname "${server}")/." "${bin}/"
+    chmod 0755 "${bin}/llama-server"
+    [[ "${v}" == "vulkan" ]] && { apt-get install -y libvulkan1 </dev/null || warn "could not install libvulkan1"; }
+  fi
+  echo "${want}" > "${bin}/.llamacpp-build"
+  rm -rf -- "${tmp:?}"
+  LLM_CHANGED=1
+}
+
+fetch_model() {   # $1 models dir — sets LLM_MODEL_PATH; downloads (resumable) + verifies, or copies a given file
+  local mdir="$1" url="" sha="" name="" mb=0 avail part
+  case "${LLM_MODEL}" in
+    keep)
+      [[ -f "${LLM_MODEL_PATH}" ]] || die "the installed model ${LLM_MODEL_PATH:-?} is missing; re-run with --llm-test-model, --llm-model-file or --reasoner claude"
+      return 0 ;;
+    file)
+      name="$(basename "${LLM_MODEL_FILE}")"; LLM_MODEL_PATH="${mdir}/${name}"
+      if [[ "$(readlink -f "${LLM_MODEL_FILE}")" != "$(readlink -f "${LLM_MODEL_PATH}" 2>/dev/null)" ]]; then
+        say "Copying ${LLM_MODEL_FILE} into ${mdir}/"
+        install -m 0644 "${LLM_MODEL_FILE}" "${LLM_MODEL_PATH}" || die "could not copy the model file"
+        LLM_CHANGED=1
+      fi
+      return 0 ;;
+    test) url="${ARTEXNX_LLM_TEST_URL}"; sha="${ARTEXNX_LLM_TEST_SHA256}"
+          name="${ARTEXNX_LLM_TEST_FILE}"; mb="${ARTEXNX_LLM_TEST_MB}" ;;
+    bimo) name="$(_bimo_file "${LLM_QUANT}")"; sha="$(_bimo_sha "${LLM_QUANT}")"
+          url="${ARTEXNX_LLM_GGUF_BASE_URL%/}/${name}"; mb="$(_bimo_mb "${LLM_QUANT}")" ;;
+    *) die "no model selected" ;;
+  esac
+  LLM_MODEL_PATH="${mdir}/${name}"; part="${LLM_MODEL_PATH}.part"
+  if _sha_ok "${LLM_MODEL_PATH}" "${sha}"; then
+    say "Model ${name} already present (checksum OK)"; return 0
+  fi
+  if ! _sha_ok "${part}" "${sha}"; then
+    avail="$(df -Pm "${mdir}" | awk 'NR==2{print $4}')"
+    [[ "${avail:-0}" -gt $(( mb + 200 )) ]] || die "not enough disk in ${mdir} (${avail} MB free, ~${mb} MB needed)"
+    say "Downloading the model ${name} (~${mb} MB, resumable: re-run the installer if it stops)"
+    curl -fL --retry 5 -C - -o "${part}" "${url}" </dev/null \
+      || die "model download failed (re-run the same command to resume): ${url}"
+    _sha_ok "${part}" "${sha}" || { rm -f -- "${part}"; die "SHA-256 mismatch for ${name}; deleted the download"; }
+  fi
+  mv -f "${part}" "${LLM_MODEL_PATH}"; chmod 0644 "${LLM_MODEL_PATH}"
+  LLM_CHANGED=1
+}
+
+write_llm_service() {   # writes artexnx-llm.service; sets LLM_CHANGED when it differs
+  local dir="${LLM_DIR}" extra="" unit kind=""
+  [[ -r "${dir}/models/.active" ]] && kind="$(cat "${dir}/models/.active")"
+  [[ "${LLM_MODEL}" != "keep" ]] && kind="${LLM_MODEL}"
+  [[ "${kind}" == "bimo" ]] && extra="${ARTEXNX_LLM_EXTRA_FLAGS}"
+  echo "${kind}" > "${dir}/models/.active"
+  unit="[Unit]
+Description=ARTEX-NX local model server (llama.cpp llama-server)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${LLM_USER}
+Group=${LLM_USER}
+WorkingDirectory=${dir}
+Environment=LD_LIBRARY_PATH=${dir}/bin
+ExecStart=${dir}/bin/llama-server -m ${LLM_MODEL_PATH} --host ${LLM_BIND} --port ${LLM_PORT} -c ${LLM_CTX} --jinja --api-key-file ${dir}/api-key --alias artexnx-local${LLM_GPU_LAYERS:+ -ngl ${LLM_GPU_LAYERS}}${extra:+ ${extra}}
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target"
+  if [[ ! -f "${LLM_SVC}" || "$(cat "${LLM_SVC}")" != "${unit}" ]]; then
+    printf '%s\n' "${unit}" > "${LLM_SVC}"
+    LLM_CHANGED=1
+  fi
+}
+
+setup_llm_server() {   # llama.cpp + model + key + hardened service, in ${LLM_DIR}
+  local dir="${LLM_DIR}"
+  [[ "${dir}" == /?*/?* ]] || die "refusing an unsafe model server directory: '${dir}' (need an absolute path at least two levels deep)"
+  say "Setting up the local model server in ${dir}"
+  id -u "${LLM_USER}" >/dev/null 2>&1 \
+    || useradd --system --home-dir "${dir}" --no-create-home --shell /usr/sbin/nologin "${LLM_USER}" \
+    || die "could not create the ${LLM_USER} system user"
+  install -d -m 0755 "${dir}" "${dir}/bin" "${dir}/models"
+  install_llama_cpp "${dir}/bin"
+  fetch_model "${dir}/models"
+  if [[ -s "${dir}/api-key" ]]; then
+    LLM_TOKEN="$(head -n 1 "${dir}/api-key")"
+  else
+    LLM_TOKEN="$(python3 -c 'import secrets;print(secrets.token_urlsafe(32))')"
+    printf '%s\n' "${LLM_TOKEN}" > "${dir}/api-key"
+    LLM_CHANGED=1
+  fi
+  # (re)applied every run: copy_project's chown -R of an all-in-one prefix covers llm/ too
+  chown root:"${LLM_USER}" "${dir}/api-key"; chmod 0640 "${dir}/api-key"
+  write_llm_service
+  systemctl daemon-reload
+  systemctl enable artexnx-llm.service >/dev/null 2>&1 || true
+  if [[ "${LLM_BIN_MISSING}" -eq 1 ]]; then
+    warn "artexnx-llm not started (no llama-server binary yet)"
+  elif [[ "${LLM_CHANGED}" -eq 1 ]] || ! systemctl is-active --quiet artexnx-llm.service; then
+    systemctl restart artexnx-llm.service \
+      || warn "artexnx-llm failed to start: journalctl -u artexnx-llm -n 50"
+  else
+    say "artexnx-llm unchanged and running (not restarted)"
+  fi
+}
+
+# =============================================================================
 #  per-mode installs
 # =============================================================================
 install_agent() {
@@ -753,10 +1344,11 @@ EOF
 }
 
 install_web() {   # harness + WebUI, pointing at a remote agent
-  install_base_pkgs python3-flask logrotate wkhtmltopdf
+  install_base_pkgs python3-flask logrotate wkhtmltopdf unzip
   ensure_flask
   ensure_cli
   copy_project "${PREFIX}"
+  [[ "${LLM_LOCAL}" -eq 1 ]] && setup_llm_server
   write_config "${PREFIX}" "${AGENT_URL}" "${AGENT_TOKEN}"
   init_db "${PREFIX}"
   setup_logrotate "${PREFIX}"
@@ -767,10 +1359,11 @@ install_web() {   # harness + WebUI, pointing at a remote agent
 }
 
 install_all() {   # agent (loopback) + harness + WebUI on one host
-  install_base_pkgs python3-flask logrotate wkhtmltopdf
+  install_base_pkgs python3-flask logrotate wkhtmltopdf unzip
   ensure_flask
   ensure_cli
   copy_project "${PREFIX}"
+  [[ "${LLM_LOCAL}" -eq 1 ]] && setup_llm_server
   make_agent_token
   write_agent_env "127.0.0.1"
   write_config "${PREFIX}" "http://127.0.0.1:${AGENT_PORT}" "${TOKEN}"
@@ -782,6 +1375,40 @@ install_all() {   # agent (loopback) + harness + WebUI on one host
   start_services artexnx-agent.service artexnx-web.service
   maybe_install_tools "${PREFIX}/tool-agent/install-tools.sh"
   final_web_banner "all"
+}
+
+install_llm() {   # model server only: llama-server on the network, token-protected
+  install_base_pkgs unzip
+  say "$( [[ "${IS_UPDATE}" -eq 1 ]] && echo "Updating" || echo "Installing" ) the local model server in ${PREFIX}"
+  install -d -m 0755 "${PREFIX}" "${PREFIX}/scripts"
+  install -m 0755 "${SRC}/install.sh" "${PREFIX}/install.sh"
+  install -m 0755 "${SRC}/uninstall.sh" "${PREFIX}/uninstall.sh"
+  install -m 0644 "${SRC}/VERSION" "${PREFIX}/VERSION"
+  install -m 0644 "${SRC}/scripts/llm-pins.conf" "${PREFIX}/scripts/llm-pins.conf"
+  mark_installed "${PREFIX}"
+  setup_llm_server
+  local ip
+  ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+  cat <<EOF
+
+============================================================
+ ARTEX-NX ${ARTEXNX_VERSION} local model server is $( [[ "${IS_UPDATE}" -eq 1 ]] && echo "updated" || echo "installed" ).
+   Service : systemctl status artexnx-llm   (journalctl -u artexnx-llm)
+   Listen  : ${LLM_BIND}:${LLM_PORT}   model: $(basename "${LLM_MODEL_PATH}")   context: ${LLM_CTX}
+   Token   : ${LLM_TOKEN}
+$( [[ "${LLM_BIN_MISSING}" -eq 1 ]] && echo "   !! llama-server is not installed yet (llama.cpp not pinned): put it in ${PREFIX}/bin/" )
+
+ Prompts sent to this server contain target data: keep the port firewalled to
+ the harness host (e.g. ufw allow from <harness-ip> to any port ${LLM_PORT}).
+
+ On the harness/web host:
+   sudo ${ALLINONE_PREFIX}/install.sh --update --reasoner local \\
+     --llm-url http://${ip:-<THIS_HOST_IP>}:${LLM_PORT} --llm-token ${LLM_TOKEN}
+
+ Health check:  curl http://${ip:-<THIS_HOST_IP>}:${LLM_PORT}/health
+ Update later:  sudo ${PREFIX}/install.sh --update
+============================================================
+EOF
 }
 
 final_web_banner() {   # $1 = "all" to mention the local agent
@@ -800,8 +1427,10 @@ $( [[ "${is_all}" == "all" ]] && echo "   Agent  : systemctl status artexnx-agen
    WebUI auth    : $( [[ -n "${WEB_PASSWORD}" ]] && echo "ON  — user: ${WEB_USER}  password: ${WEB_PASSWORD}${GEN_PASS:+  (generated)}" || echo "off (loopback only; set a password to enable)" )
    Change login  : python3 ${PREFIX}/scripts/reset-auth.py --config ${PREFIX}/config.json --user NAME --password PASS
                    (or the WebUI Settings page — no restart needed)
-   Reasoning CLI : $( [[ -n "${CLAUDE_BIN:-}" ]] && echo "${CLAUDE_BIN}" || echo "not installed — install it, then restart artexnx-web" )
-$( [[ "${IS_UPDATE}" -eq 1 ]] || printf '%s\n' "
+   Reasoner      : ${REASONER:-claude}$( [[ "${LLM_LOCAL}" -eq 1 ]] && echo "  (local model server: systemctl status artexnx-llm, 127.0.0.1:${LLM_PORT})" )$( [[ "${REASONER}" == "local" && "${LLM_LOCAL}" -eq 0 ]] && echo "  (remote model server)" )
+$( [[ "${LLM_BIN_MISSING}" -eq 1 ]] && echo "   !! llama-server is not installed yet (llama.cpp not pinned): put it in ${LLM_DIR}/bin/ and restart artexnx-llm" )
+   Reasoning CLI : $( [[ -n "${CLAUDE_BIN:-}" ]] && echo "${CLAUDE_BIN}" || echo "not installed$( [[ "${REASONER}" == "local" ]] && echo " (local reasoner; add it with --with-claude)" || echo ": install it, then restart artexnx-web" )" )
+$( [[ "${IS_UPDATE}" -eq 1 || "${WANT_CLAUDE}" != "yes" ]] || printf '%s\n' "
  ONE interactive step remains — sign the reasoning backend in ONCE as ${RUN_USER}:
      sudo -iu ${RUN_USER}
      claude            # complete the login, then type /exit
@@ -830,24 +1459,30 @@ main() {
   init_settings
   parse_args "$@"
   resolve_source
+  # Root check BEFORE any question, so nobody answers everything and then fails.
+  if [[ "${DRYRUN}" -eq 0 && $EUID -ne 0 ]]; then
+    if [[ -n "${TMP_SRC}" ]]; then
+      die "run as root:  curl -fsSL https://raw.githubusercontent.com/${REPO}/${REF}/install.sh | sudo bash -s -- ${MODE:+--${MODE}}"
+    fi
+    die "run as root:  sudo ./install.sh ${MODE:+--${MODE}}"
+  fi
+  # 1) quick read-only checks  2) ALL questions  3) the plan + one "Proceed?"  4) run
   detect_existing
+  detect_resources
   select_mode
   resolve_settings
+  resolve_llm
   print_plan | cat -s
   if [[ "${DRYRUN}" -eq 1 ]]; then
     echo "(dry run — nothing was changed)"
     return 0
   fi
-  if [[ $EUID -ne 0 ]]; then
-    if [[ -n "${TMP_SRC}" ]]; then
-      die "run as root:  curl -fsSL https://raw.githubusercontent.com/${REPO}/${REF}/install.sh | sudo bash -s -- --${MODE}"
-    fi
-    die "run as root:  sudo ./install.sh --${MODE}"
-  fi
+  confirm_plan
   case "${MODE}" in
     all)   install_all ;;
     agent) install_agent ;;
     web)   install_web ;;
+    llm)   install_llm ;;
     *)     die "no mode selected" ;;
   esac
 }

@@ -4499,7 +4499,7 @@ def _backup_card() -> str:
             <form method="post" action="{url_for('backup_restore', name=b['name'])}" class="inline"
                   onsubmit="return confirm('Replace ALL data on this instance with {n}?')">
               <label style="display:inline" title="Restore replaces every target, task, finding, setting, playbook and login with the backup's. A pre-restore backup is taken first."><input type="checkbox" name="confirm" value="1" style="width:auto" required> replace all data</label>
-              <label style="display:inline" title="Also restore the tool-agent URL and token from the backup. Leave off when moving to a new host (its own agent link is kept)."><input type="checkbox" name="restore_connection" value="1" style="width:auto"> agent link</label>
+              <label style="display:inline" title="Also restore the tool-agent and local-model-server URL/token and the reasoner choice from the backup. Leave off when moving to a new host (its own links are kept)."><input type="checkbox" name="restore_connection" value="1" style="width:auto"> agent link</label>
               <button class="btn sm">Restore</button></form>
             <form method="post" action="{url_for('backup_delete', name=b['name'])}" class="inline"
                   onsubmit="return confirm('Delete {n}?')"><button class="btn ghost sm">Delete</button></form>

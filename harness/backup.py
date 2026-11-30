@@ -117,7 +117,8 @@ def components(cfg: dict) -> list[Component]:
     data = storage.data_root(cfg)
     comps = [
         Component("config", config_path(), "file",
-                  desc="config.json (tool-agent URL/token kept from this host unless asked)"),
+                  desc="config.json (tool-agent + model-server connection and reasoner kept "
+                       "from this host unless asked)"),
         Component("ui_settings", os.path.abspath(uisettings.settings_path(cfg)), "file",
                   desc="Settings: org name/logo, logging, auto-resume, playbook defaults"),
         Component("web_auth", os.path.abspath(webauth.auth_file_path(cfg)), "file",
@@ -473,14 +474,21 @@ def _merge_config(restored: str, current: str, keep_connection: bool) -> dict:
                 cur = json.load(f)
         except (OSError, ValueError):
             cur = {}
-    keep = ["db_path", "web_auth_file"] + (["agent_url", "agent_token", "kali_url", "kali_token"]
-                                           if keep_connection else [])
+    keep = ["db_path", "web_auth_file"] + (list(CONNECTION_KEYS) if keep_connection else [])
     for k in keep:
         if k in cur:
             new[k] = cur[k]
         elif k == "db_path":
             new.pop(k, None)     # never carry the old host's path; defaults apply
     return new
+
+
+# Host-specific connection settings: kept from THIS host on restore unless the
+# operator asks for the backup's (restore_connection). The reasoner + model server
+# belong here too: they describe what is installed on this host (a backup from a
+# Claude host must not point a local-model host at Claude, or vice versa).
+CONNECTION_KEYS = ("agent_url", "agent_token", "kali_url", "kali_token",
+                   "reasoner", "llm_url", "llm_token", "llm_model")
 
 
 def restore_backup(cfg: dict, path: str, *, restore_connection: bool = False,

@@ -48,7 +48,9 @@ class Instance:
         self.cfg = {"db_path": os.path.join(self.data, "artexnx.db")}
         with open(os.path.join(self.root, "config.json"), "w") as f:
             json.dump({"db_path": self.cfg["db_path"], "agent_url": f"http://{name}.example:8799",
-                       "agent_token": f"token-{name}", "model": f"model-{name}"}, f)
+                       "agent_token": f"token-{name}", "model": f"model-{name}",
+                       "reasoner": "claude" if name == "a" else "local",
+                       "llm_url": f"http://{name}.example:8798", "llm_token": f"llm-{name}"}, f)
 
     @contextmanager
     def active(self):
@@ -157,6 +159,9 @@ class BackupRestoreTest(unittest.TestCase):
                 conf = json.load(f)
             self.assertEqual(conf["model"], "model-a")
             self.assertEqual(conf["agent_token"], "token-b")
+            # the reasoner + model-server link describe THIS host: kept too
+            self.assertEqual(conf["reasoner"], "local")
+            self.assertEqual(conf["llm_token"], "llm-b")
             self.assertEqual(conf["db_path"], self.b.cfg["db_path"])
             # safety backup of B taken first
             self.assertTrue(rep["safety_backup"])
@@ -170,7 +175,10 @@ class BackupRestoreTest(unittest.TestCase):
         with self.b.active() as cfg:
             backup.restore_backup(cfg, src, restore_connection=True, safety_backup=False)
             with open(os.path.join(self.b.root, "config.json")) as f:
-                self.assertEqual(json.load(f)["agent_token"], "token-a")
+                conf = json.load(f)
+                self.assertEqual(conf["agent_token"], "token-a")
+                self.assertEqual(conf["llm_token"], "llm-a")
+                self.assertEqual(conf["reasoner"], "claude")
 
     def test_refuses_while_task_running(self):
         self._populate_a()

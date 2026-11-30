@@ -1302,7 +1302,8 @@ def upload_backup():
     "Backup", ui=["backup_restore"],
     json_body=obj({"confirm": {**BOOL, "description": "Must be true"},
                    "restore_connection": {**BOOL, "description":
-                                          "Also restore the tool-agent URL/token"}},
+                                          "Also restore the tool-agent and model-server "
+                                          "connection (URL/token) and the reasoner"}},
                   ["confirm"]))
 def restore_backup(name):
     """Refused (409) while tasks are queued or running. A `pre-restore` backup is taken

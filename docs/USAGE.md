@@ -385,9 +385,10 @@ retried on Claude and logged, so its prompt goes to Anthropic). Each LLM call
 records which backend served it (`llm_calls.backend`); the task page shows the
 per-backend call counts.
 
-Until the installer sets it up, run the server yourself, e.g.
-`llama-server -m model.gguf -c 16384 --jinja --host 127.0.0.1 --port 8798`, then set
-`"reasoner": "local"` in `config.json` and restart `artexnx-web`.
+The installer sets all of this up (`--reasoner local`, see
+[INSTALL.md](INSTALL.md#choosing-the-reasoner-claude-or-a-local-model)): the
+`artexnx-llm` service, the model, `llm_url` / `llm_token` and a lower
+`tool_output_chars` (6000).
 
 ## Tuning
 

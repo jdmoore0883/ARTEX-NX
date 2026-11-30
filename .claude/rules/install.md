@@ -11,7 +11,23 @@ paths:
 - `install.sh` is THE unified installer. Modes: `--all` (agent+web on one box,
   loopback agent, two systemd services), `--agent` (tools host only, bind
   0.0.0.0), `--web` (harness+WebUI pointing at a remote `--agent-url` /
-  `--agent-token`). No flags -> interactive menu. `--dry-run` prints the plan.
+  `--agent-token`), `--llm` (model server only: llama-server on 0.0.0.0 +
+  token). No flags -> interactive menu. `--dry-run` prints the plan.
+- **UX RULE: ALL questions first, then ALL work.** `main`: quick read-only checks
+  (`detect_existing`, `detect_resources`) -> every question (`select_mode`,
+  `resolve_settings`, `resolve_llm`) -> `print_plan` -> ONE `confirm_plan` ->
+  install with NO further prompts. Conflicts (e.g. a model that does not fit)
+  are asked in `resolve_llm*`, never mid-run. Use `_interactive` / `_ask`.
+  Updates and the WebUI updater (no tty) never prompt.
+- **Local model server** (`setup_llm_server`, all/web with reasoner=local, and
+  `--llm`): `artexnx-llm.service` (system user `artexnx-llm`, hardened unit,
+  `--api-key-file <dir>/api-key`), llama.cpp in `<dir>/bin` (prebuilt CPU/Vulkan
+  or CUDA source build), models in `<dir>/models`. `<dir>` = `<prefix>/llm`
+  (all/web) or `/opt/artexnx-llm` (`--llm`). Every download is pinned (tag/URL +
+  SHA-256) in `scripts/llm-pins.conf`; values starting `__REPLACE_ME_` are refused.
+  Re-runs skip llama.cpp/model work unless pins or choices changed, and restart
+  `artexnx-llm` only when something changed. Never `rm -rf` a variable path that
+  could be empty; replace files in place (`install`, `cp -a`).
 - **curl | bash safe** (0.24): the script is ONLY function definitions plus
   `main "$@"; exit $?` on the last line. Keep it that way: no top-level commands
   except simple assignments, or a pipe can run half a script. Children get

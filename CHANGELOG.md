@@ -4,6 +4,57 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.37.0 — 2026-11-29
+
+- **Installer: every question first, then one "Proceed?".** `install.sh` now
+  runs quick read-only checks (existing install, RAM / disk / CPU / GPU), asks
+  every question up front (mode, reasoner, local model, llama.cpp build, scanner
+  toolchain, GitHub token), prints the full plan, asks ONE `Proceed? [Y/n]`, and
+  then runs to the end with no further prompts. The scanner-toolchain question
+  no longer interrupts the install. The root check now happens before any
+  question. Updates and the WebUI updater never prompt.
+- **Reasoner choice at install time** (`--reasoner claude|local`, or asked):
+  default **Claude on hosts with 8 GB RAM or less**, the **local model above
+  that**; the operator always decides. With a local reasoner the Claude CLI is
+  optional (`--with-claude`, for "fall back to Claude" or a Claude planner).
+- **Local model server** (`artexnx-llm.service`): llama.cpp `llama-server` under a
+  dedicated, locked-down system user (`ProtectSystem=strict`, `NoNewPrivileges`,
+  …), bearer token in `<dir>/api-key` (never on the command line), `--jinja`
+  for tool calls. The installer picks the largest Bimo-7B quantization (Q4_K_M /
+  Q5_K_M / Q8_0) and context (8k/16k/32k) that fit RAM or NVIDIA VRAM, and
+  warns and asks when nothing fits. llama.cpp: an NVIDIA GPU with the CUDA
+  toolkit gets an offered **CUDA source build**; an NVIDIA GPU without it
+  defaults to the **prebuilt Vulkan** build (or installs the toolkit and
+  builds); everything else uses the prebuilt CPU/Vulkan build. config.json gets
+  `reasoner`, `llm_url`, `llm_token` and `tool_output_chars = 6000`.
+- **New `--llm` mode**: a model-server-only host (listens on the network, token
+  protected; the banner prints the URL/token and the harness-side command).
+  `--web`/`--all` accept `--llm-url` / `--llm-token` for a model server on another
+  host. Hardening of that remote link (TLS) is planned separately.
+- **Pinned, verified downloads**: `scripts/llm-pins.conf` pins the llama.cpp tag,
+  the asset names and SHA-256s, plus the model and test-model URLs and SHA-256s.
+  Values still marked `__REPLACE_ME_` are refused with a clear message: the
+  hosted Bimo GGUF and the test model are not published yet, and the llama.cpp
+  pins are not filled in yet. Until then use `--llm-model-file /path/model.gguf`
+  and put `llama-server` in `<dir>/bin/`. Model downloads resume
+  (`curl -C -`). Re-runs skip llama.cpp and model work unless the pins or
+  choices changed, and restart `artexnx-llm` only when something changed.
+- New flags: `--llm`, `--reasoner`, `--llm-url`, `--llm-token`, `--llm-port`,
+  `--llm-test-model`, `--llm-model-file`, `--llm-quant`, `--llm-ctx`,
+  `--llm-build prebuilt|source|cuda-toolkit`, `--with-claude`.
+- **Uninstall** removes `artexnx-llm` and its system user, and asks up front
+  whether to delete the downloaded models (kept by default and with `--yes`;
+  removed with `--purge`).
+- **Backup/restore**: the reasoner and the model-server URL/token are now
+  host-specific connection settings, kept from this host on restore unless
+  "restore connection" is chosen (like the tool-agent link). Models are never
+  in backups.
+- Docs: INSTALL (questions, reasoner/local model, `--llm`), USAGE, README,
+  `.claude/rules/install.md`. Tests: `tests/test_install_llm.py` (installer
+  functions with stubbed systemctl/useradd against `file://` fixtures: fresh
+  install, idempotent re-run, checksum refusals; dry-run plans per mode; quant
+  fitting), backup tests extended.
+
 ## 0.36.0 — 2026-11-29
 
 - **Settings → Reasoner** (WebUI) and `GET`/`PATCH /api/v1/settings/reasoner`
