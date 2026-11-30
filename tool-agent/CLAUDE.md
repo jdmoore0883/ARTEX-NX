@@ -21,5 +21,9 @@ is OFF unless `ARTEXNX_ALLOW_BASH=1` and is allowlist+denylist gated even then.
 2. Add an argv template in `agent_server.py build_argv()`.
 3. Mention it in `harness/prompts/worker.md` so the model knows it exists.
 4. If it's HTTP and you want evidence, return a `traffic` dict like the `curl` branch.
-5. If it has an exclude flag, add it to `TOOL_EXCLUDE_TYPES` in `harness/scope.py`
+5. If it accepts `flags` and has options that ADD targets (a second `-u`, a
+   `-l`/`-list` file, `-iL`, a command-input option), list them in
+   `FLAG_TARGET_OPTS` in BOTH `harness/scope.py` and `agent_server.py`
+   (tests/test_flags_scope.py asserts the two tables match).
+6. If it has an exclude flag, add it to `TOOL_EXCLUDE_TYPES` in `harness/scope.py`
    AND map `args['exclude']` in `build_argv` (nmap `--exclude`, nuclei `-exclude-hosts`).

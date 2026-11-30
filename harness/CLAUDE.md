@@ -60,6 +60,15 @@ them to `--exclude` (nmap) / `-exclude-hosts` (nuclei). URL exclusions are never
 passed to host/IP tools. When adding a tool with an exclude flag, add it to both
 `TOOL_EXCLUDE_TYPES` (scope) and `build_argv` (agent).
 
+## Flags + inserted assets are scope-gated too (0.34.1)
+
+`ToolDispatcher.dispatch` also runs `ScopeGate.check_flags(tool, flags)` (bash:
+the `cmd`): target-adding options (`FLAG_TARGET_OPTS`) are refused and every
+destination-looking token (`looks_like_target`: URL/IP/CIDR/dotted host, incl.
+`--opt=value`) must pass `check()`. The heuristic errs toward "is a target"
+(a false positive only denies a call). `run_worker`'s `insert_assets` drops
+out-of-scope network values and records them as one fact instead.
+
 ## Task statuses, health & restart
 
 **Final statuses** (`orchestrator.run_task` must end in one, never leave

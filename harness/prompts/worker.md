@@ -35,6 +35,10 @@ batch of actions. The harness runs your tools and calls you again with results.
 ## Rules
 - Stay within scope; the harness rejects out-of-scope targets. Do not try to
   evade the scope gate.
+- ONE target per call, in `target`. `flags` are for options only: options that
+  add targets (`-u`, `-l`/`-list`, `-iL`, ...) are refused, and every host/IP/URL
+  inside `flags` must be in scope too. Out-of-scope `insert_assets` values are
+  not added (they are kept as a fact).
 - Record every durable observation with `record_fact`. Register newly discovered
   hosts/services/endpoints with `insert_assets` so the asset graph grows.
 - Only `record_finding` for a real issue. Attach a verbatim `evidence` quote

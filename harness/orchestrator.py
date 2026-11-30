@@ -32,7 +32,7 @@ import uisettings
 from agents.llm import ClaudeDriver, LLMError, LLMRateLimitError
 from agents.rules import RuleDriver, classify_llm_action
 from graph import Graph
-from scope import ScopeGate
+from scope import ScopeGate, looks_like_target
 from tools import ToolAgentClient, ToolDispatcher
 
 log = logkit.get_logger()
@@ -305,10 +305,25 @@ class Engine:
                                 rule_id=cls["covering_rule"], est_tokens=turn_tokens,
                                 scope_block=scope_block)
                     elif tp == "insert_assets":
+                        # Model-proposed assets become future targets, so a
+                        # network-looking value must be in scope. Out-of-scope
+                        # ones are kept as ONE fact (still visible, never targeted).
+                        oos = []
                         for a in act.get("assets", []):
-                            aid = self.g.upsert_asset(cid, a.get("kind", "endpoint"),
-                                                      a.get("value", ""))
+                            val = str(a.get("value", ""))
+                            if looks_like_target(val):
+                                d = dispatcher.scope.check(val)
+                                if not d.allowed:
+                                    oos.append(f"{a.get('kind', 'endpoint')}: {val} ({d.reason})")
+                                    continue
+                            aid = self.g.upsert_asset(cid, a.get("kind", "endpoint"), val)
                             self.g.anchor("intent", intent["id"], aid)
+                        if oos:
+                            log.warning("out-of-scope assets not inserted — %s", logkit.kv(
+                                task=task_id[:8], count=len(oos), first=oos[0][:200]))
+                            self.g.add_fact(
+                                task_id, f"{len(oos)} out-of-scope asset(s) observed (not added)",
+                                "\n".join(oos[:50]), intent_id=intent["id"])
                     elif tp == "record_fact":
                         self.g.add_fact(task_id, act.get("summary", "fact"),
                                         act.get("detail", ""), intent_id=intent["id"],

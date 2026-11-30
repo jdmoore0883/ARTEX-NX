@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import re
+import shlex
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
@@ -130,6 +132,30 @@ class ScopeGate:
                 return ScopeDecision(True, f"{host} matches include rule {rule!r}")
         return ScopeDecision(False, f"{host} matches no include rule")
 
+    def check_flags(self, tool: str, flags) -> ScopeDecision:
+        """Scope-check model-supplied free-form `flags` (or a bash `cmd`).
+
+        `flags` reach the tool's argv verbatim, so (a) options that ADD targets
+        (a second `-u`, `-l list.txt`, nmap `-iL`) are refused outright, and (b)
+        every token that looks like a network destination (URL, IP, CIDR,
+        dotted hostname, incl. `--opt=value` values) must pass `check()`.
+        A bare in-scope extra host is allowed; anything else is denied."""
+        denied = FLAG_TARGET_OPTS.get(tool, set())
+        for tok in flag_tokens(flags):
+            if tool == "dig" and tok.startswith("@"):
+                continue        # `@resolver` picks the DNS server to ask, not a target
+            name, _, value = tok.partition("=") if tok.startswith("-") else ("", "", tok)
+            if name and name in denied:
+                return ScopeDecision(
+                    False, f"flag {name!r} adds targets to {tool} and is not allowed; "
+                           f"use the target arg (one target per call)")
+            cand = value if name else tok
+            if cand and looks_like_target(cand):
+                d = self.check(cand)
+                if not d.allowed:
+                    return ScopeDecision(False, f"flags token {cand!r}: {d.reason}")
+        return ScopeDecision(True, "ok")
+
     def tool_exclude_values(self, tool: str) -> list[str]:
         """Exclusion values suitable to hand to a given tool as a flag. Only the
         exclusion TYPES a tool can act on are returned; e.g. a URL exclusion is
@@ -155,6 +181,75 @@ TOOL_EXCLUDE_TYPES = {
     "nmap":   {"ip", "cidr", "host"},
     "nuclei": {"ip", "host"},
 }
+
+
+# ---------- free-form `flags` gate ----------
+#
+# Options that ADD scan targets (or read them from a file / run a command), per
+# tool. Refused in model `flags` because the harness only scope-checks the
+# `target` arg. MUST stay identical to FLAG_TARGET_OPTS in
+# tool-agent/agent_server.py (defence in depth; the agent is stdlib-standalone,
+# so it carries its own copy). tests/test_flags_scope.py asserts they match.
+FLAG_TARGET_OPTS = {
+    "nmap":      {"-iL", "-iR", "--resume"},
+    "httpx":     {"-u", "-target", "-l", "-list", "-rr", "-request"},
+    "nuclei":    {"-u", "-target", "-l", "-list", "-resume"},
+    "katana":    {"-u", "-list", "-l"},
+    "subfinder": {"-d", "-domain", "-dL", "-list"},
+    "whatweb":   {"-i", "--input-file", "--url-prefix", "--url-suffix"},
+    "dig":       {"-f"},
+    "dalfox":    {"-b", "--blind"},
+    "sqlmap":    {"-u", "--url", "-m", "-r", "-l", "-g", "-d"},
+    "ffuf":      {"-u", "-request", "-input-cmd"},
+}
+
+# File extensions that are NOT real TLDs: a dotted token ending in one of these
+# is a file name (`-o out.txt`, `-t x.yaml`), not a host.
+_FILE_EXTS = {"txt", "json", "yaml", "yml", "xml", "csv", "html", "htm", "log",
+              "lst", "nse", "gnmap", "nmap", "conf", "cfg", "ini", "toml", "out",
+              "jsonl", "har", "pem", "key", "crt"}
+_HOST_RE = re.compile(r"(?i)^\*?\.?[a-z0-9_-]+(\.[a-z0-9_-]+)*\.[a-z][a-z0-9-]{1,62}\.?$")
+
+
+def flag_tokens(flags) -> list[str]:
+    if not flags:
+        return []
+    if isinstance(flags, list):
+        return [str(x) for x in flags]
+    try:
+        return shlex.split(str(flags))
+    except ValueError:
+        return str(flags).split()
+
+
+def looks_like_target(token: str) -> bool:
+    """Heuristic: is this token a network destination (and so must be in scope)?
+    URLs, IPs, CIDRs, `host:port`, `host/path` and dotted hostnames are; ports,
+    numbers, file paths and `file.ext` names are not. Errs toward True: a false
+    positive only denies a call (safe), a false negative would leak scope."""
+    t = token.strip().strip("'\"").lstrip("@")
+    if not t or t.startswith(("-", "/", "./", "../", "~")):
+        return False
+    if "://" in t:
+        return True
+    head = t.split("/", 1)[0]
+    if "/" in t:
+        try:
+            ipaddress.ip_network(t, strict=False)
+            return True
+        except ValueError:
+            pass
+    host = head
+    if host.count(":") == 1:                      # host:port
+        host = host.split(":", 1)[0]
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+        return True
+    except ValueError:
+        pass
+    if "=" in host or not _HOST_RE.match(host):
+        return False
+    return host.rstrip(".").rsplit(".", 1)[-1].lower() not in _FILE_EXTS
 
 
 # ---------- argv-prefix interception (ARTEX-style) ----------

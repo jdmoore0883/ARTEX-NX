@@ -4,6 +4,28 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.34.1 — 2026-11-29
+
+- **Security: free-form `flags` can no longer widen scope.** Only `args.target`
+  was scope-checked, so a bare host in nmap `flags`, or a second `-u`/`-l` for
+  httpx/nuclei, reached argv unchecked. `ToolDispatcher` now runs
+  `ScopeGate.check_flags()`: options that add targets, read them from a file or
+  run a command (`FLAG_TARGET_OPTS`: nmap `-iL`/`-iR`, httpx/nuclei `-u`/`-l`,
+  ffuf `-input-cmd`, sqlmap `-m`/`-r`, ...) are refused, and every token that
+  looks like a destination (URL, IP, CIDR, dotted hostname, `--opt=value` values)
+  must be in scope. The bash tool's `cmd` gets the same token check. dig's
+  `@resolver` is exempt (it picks the DNS server, not a target).
+- **Defence in depth:** the tool agent refuses the same target-adding options in
+  `build_argv` (its own copy of the table; a test asserts both match).
+- **Security: `insert_assets` is scope-checked.** Model-proposed assets with an
+  out-of-scope network value are no longer added to the asset graph (where they
+  could become targets of later intents); they are kept as one fact
+  ("N out-of-scope asset(s) observed") and logged. Non-network values
+  (e.g. `app: nginx/1.18`) are unaffected. Operator-added assets are unchanged.
+- `worker.md` tells the model: one target per call, options only in `flags`.
+- Tests: `tests/test_flags_scope.py`; `tests/stub_llm.py` gained
+  `STUB_WORKER_ACTIONS`.
+
 ## 0.34.0 — 2026-11-29
 
 - **New `api-probe` tool + `api-recon` playbook pack.** Discovers API

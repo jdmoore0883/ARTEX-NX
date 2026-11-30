@@ -78,11 +78,35 @@ GITHUB_DORK_MAX_LIMIT = 100
 GITHUB_DORK_TOKEN_RE = re.compile(r"[\w.:/@*+#=,\"' -]{1,120}")
 
 
-def flags_list(args: dict) -> list[str]:
+# Options that ADD targets (or read them from a file / run a command), refused
+# in model `flags`. Defence in depth behind the harness ScopeGate.check_flags().
+# MUST match FLAG_TARGET_OPTS in harness/scope.py (tests/test_flags_scope.py).
+FLAG_TARGET_OPTS = {
+    "nmap":      {"-iL", "-iR", "--resume"},
+    "httpx":     {"-u", "-target", "-l", "-list", "-rr", "-request"},
+    "nuclei":    {"-u", "-target", "-l", "-list", "-resume"},
+    "katana":    {"-u", "-list", "-l"},
+    "subfinder": {"-d", "-domain", "-dL", "-list"},
+    "whatweb":   {"-i", "--input-file", "--url-prefix", "--url-suffix"},
+    "dig":       {"-f"},
+    "dalfox":    {"-b", "--blind"},
+    "sqlmap":    {"-u", "--url", "-m", "-r", "-l", "-g", "-d"},
+    "ffuf":      {"-u", "-request", "-input-cmd"},
+}
+
+
+def flags_list(args: dict, tool: str = "") -> list[str]:
     raw = args.get("flags", "")
     if isinstance(raw, list):
-        return [str(x) for x in raw]
-    return shlex.split(str(raw)) if raw else []
+        toks = [str(x) for x in raw]
+    else:
+        toks = shlex.split(str(raw)) if raw else []
+    denied = FLAG_TARGET_OPTS.get(tool, set())
+    for tok in toks:
+        if tok.startswith("-") and tok.split("=", 1)[0] in denied:
+            raise PermissionError(
+                f"flag {tok.split('=', 1)[0]!r} adds targets to {tool} and is not allowed")
+    return toks
 
 
 def _norm_headers(h) -> dict:
@@ -104,7 +128,7 @@ def _norm_headers(h) -> dict:
 def build_argv(tool: str, args: dict) -> tuple[list[str], dict | None]:
     """Return (argv, traffic_spec). traffic_spec is set for HTTP tools."""
     target = str(args.get("target", "")).strip()
-    f = flags_list(args)
+    f = flags_list(args, tool)
 
     # Exclusions the harness deemed suitable for this tool (host/IP based).
     excl = args.get("exclude") or []
