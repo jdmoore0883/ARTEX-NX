@@ -123,6 +123,13 @@ rm -f "${AGENT_ENV}"
 echo "==> Removing the WebUI updater"
 rm -f /usr/local/sbin/artexnx-updater /etc/artexnx-update.conf /var/log/artexnx-update.log
 rm -rf /var/lib/artexnx-update
+if [[ -f /etc/apt/sources.list.d/artexnx-kali.sources ]]; then
+  echo "==> Removing the pinned Kali repo added by install-tools.sh --kali-repo"
+  rm -f /etc/apt/sources.list.d/artexnx-kali.sources /etc/apt/preferences.d/artexnx-kali.pref \
+        /usr/share/keyrings/artexnx-kali-archive-keyring.gpg
+  apt-get update -y </dev/null >/dev/null 2>&1 || true
+  echo "   (tools already installed from it stay installed; remove them with apt if wanted)"
+fi
 
 # --- 3. files ------------------------------------------------------------------
 # remove_except DIR KEEP... : delete DIR's contents except the KEEP paths (and

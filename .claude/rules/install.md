@@ -61,4 +61,14 @@ paths:
   checks `/usr/bin/python3` (what the units' `ExecStart` runs) against `MIN_PYTHON`
   and dies otherwise. Keep `MIN_PYTHON`, `ruff.toml` `target-version` and
   docs/INSTALL.md in sync.
+- **Debian-safe apt**: never one `apt-get install` for a list of names that may
+  not all exist (it installs NOTHING if one is missing). Use `apt_install_avail`
+  (install.sh) / `apt_install_each` (install-tools.sh). PDF engine: `pdf_pkg`
+  (weasyprint, else wkhtmltopdf). Run-as-user steps use `_as_run_user` (sudo, else
+  runuser). Kali repo: added ONLY when needed — `resolve_settings` runs
+  `install-tools.sh --check-kali` (read-only) when tools are installed on a
+  non-Kali host; needed -> offered (interactive, default yes) / added (unattended);
+  `--kali-repo` / `--no-kali-repo` override. `gpu_notice` states the 4 NVIDIA/CUDA
+  cases in the plan, and at model-server setup also to the journal
+  (`logger -t artexnx-install`). Unattended + NVIDIA + nvcc -> CUDA source build.
 - Run `shellcheck` on changed `.sh` files.

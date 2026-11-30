@@ -15,15 +15,54 @@ recommended deployment and the one documented first below. A split deployment
 
 | Requirement | Why | Install |
 |-------------|-----|---------|
-| **Kali Linux** (or any Debian-based host with the tools) | runs the scanners | — |
+| **A Debian-based Linux** (Debian 12/13, Ubuntu 24.04+, Kali) | runs everything | see [Debian notes](#debian-and-other-non-kali-hosts) |
 | **Python 3.11+** | harness, agent, WebUI (uses stdlib `tomllib`; the installer checks `/usr/bin/python3` and stops if it is older) | `apt install python3 python3-pip` — current Kali, Debian 12+ and Ubuntu 24.04+ ship 3.11+ |
-| **Flask** | WebUI | `apt install python3-flask` (installer handles it) |
+| **Flask 2.2+** | WebUI | `apt install python3-flask` (installer handles it; Debian 12's 2.2 is fine) |
 | **Node.js + npm** | to install the Claude Code CLI | `apt install nodejs npm` |
 | **Claude Code CLI** | the **reasoning backend** — drives the agents with no API key, using your Claude subscription | **the installer installs this for you** (official native installer, with npm fallback); or manually `curl -fsSL https://claude.ai/install.sh \| bash` |
-| **systemd** | runs the services (standard on Kali) | — |
+| **systemd** | runs the services (standard on Debian, Ubuntu, Kali) | — |
 | **logrotate** | daily rotation + compression of the app log | installer runs `apt install logrotate` |
-| **wkhtmltopdf** (optional) | PDF report export | installer runs `apt install wkhtmltopdf`; weasyprint or chromium also work |
-| scanner toolchain (nmap, httpx, nuclei, ffuf, sqlmap, …) | the worker's tools | `tool-agent/install-tools.sh` |
+| **WeasyPrint** (optional) | PDF report export | installer runs `apt install weasyprint` (wkhtmltopdf only where WeasyPrint is not packaged; headless Chromium also works) |
+| scanner toolchain (nmap, httpx, nuclei, ffuf, sqlmap, …) | the worker's tools | `tool-agent/install-tools.sh` (sources: `tool-agent/tool-packages.conf`) |
+
+### Debian and other non-Kali hosts
+
+Everything installs on plain Debian/Ubuntu. Differences from Kali:
+
+- **sudo**: a Debian install with a root password has no `sudo`. Either add it
+  (`su -`, `apt install sudo`, `usermod -aG sudo <you>`, log in again) or run the
+  installer from a root shell (`su -`); it falls back to `runuser` for the
+  steps it runs as your user.
+- **Missing packages are skipped, not fatal.** The installers check each apt
+  package and list what this distro does not have.
+- **Kali repo, only when needed.** When the toolchain is installed on a non-Kali
+  host, the installer checks whether any tool can ONLY come from Kali (e.g. nikto,
+  which Debian keeps in `non-free`; or nuclei/katana/subfinder/dalfox when Go is
+  too old to build them). Nothing needed: no Kali repo. Needed: an interactive
+  install lists the tools and offers it (default yes); an unattended install
+  (`--yes`) adds it. It is **pinned**: every Kali package is blocked except the
+  `kali` / `kali-fallback` entries in `tool-agent/tool-packages.conf`, so nothing
+  else on the host is upgraded from Kali, and the Kali signing key is checked by
+  fingerprint. See what it would need: `bash tool-agent/install-tools.sh --check-kali`.
+  Overrides: `--no-kali-repo` (never) / `--kali-repo` (always). Add a tool later
+  with one line in that file and re-run `install-tools.sh`. Remove the repo:
+  `sudo bash install-tools.sh --remove-kali-repo` (uninstall.sh also removes it).
+- **seclists on non-Kali hosts**: Kali's package depends on `kali-defaults` (Kali's
+  system-wide settings), so it is installed on Kali hosts only (`kali-host`). `install-tools.sh` then
+  downloads just the default ffuf wordlist (SecLists `common.txt`, pinned by
+  SHA-256) to `/usr/local/share/artexnx/wordlists/`, which the agent uses
+  automatically. Point `ARTEXNX_WORDLIST` at any other list if you want one.
+- **Go tools** (httpx, nuclei, katana, subfinder, dalfox) need Go 1.21+. Debian 12
+  ships 1.19, so there they come from the Kali packages (the repo is then needed)
+  or from a newer Go you install yourself. httpx has no Kali fallback.
+- **GPU / CUDA** (local model only): the plan says which case applies — no NVIDIA
+  GPU (CUDA not needed); NVIDIA GPU without a driver; NVIDIA GPU + driver without
+  the CUDA toolkit; or CUDA available. Unattended installs use CUDA (source build)
+  when GPU, driver and toolkit are all present; otherwise they carry on without it
+  (Vulkan/CPU build) and log why to the system journal
+  (`journalctl -t artexnx-install`). NVIDIA drivers and the CUDA toolkit are in
+  Debian's `non-free` component, which is off by default; installing them is up
+  to you.
 
 ### Choosing / signing into the reasoning backend
 
@@ -105,7 +144,8 @@ token from `<prefix>/llm/api-key`. The installer:
 - installs llama.cpp. With an NVIDIA GPU and the CUDA toolkit it offers a
   **source build with CUDA**. With an NVIDIA GPU but no toolkit it defaults to the
   **prebuilt Vulkan** build, or can install the toolkit and build. Otherwise it
-  uses the prebuilt CPU (or Vulkan) build.
+  uses the prebuilt CPU (or Vulkan) build. The plan says plainly when no NVIDIA
+  GPU, driver or CUDA toolkit was found (none is needed for the CPU/Vulkan builds).
 
 The Claude CLI is then optional (`--with-claude`). It is only needed for
 **Settings → Reasoner → Fall back to Claude** or for a Claude planner.
@@ -228,7 +268,7 @@ sudo systemctl restart artexnx-web
 Install the scanner toolchain:
 
 ```bash
-sudo /opt/artexnx/tool-agent/install-tools.sh
+sudo /opt/artexnx/tool-agent/install-tools.sh   # adds the pinned Kali repo only if a tool needs it
 sudo systemctl restart artexnx-agent
 ```
 

@@ -4,6 +4,45 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.41.0 — 2026-11-30
+
+Plain Debian (12/13) and other non-Kali hosts are now supported end to end.
+
+- **Installers no longer install nothing when one package is missing.** apt
+  packages are checked one by one; what the distro lacks is skipped and listed.
+  Before, Debian 13 (no `wkhtmltopdf`) silently got no Flask, logrotate, git or
+  curl, and `install-tools.sh` installed no scanners on Debian (no `seclists`).
+- **PDF export uses WeasyPrint** (`apt install weasyprint`, packaged by Debian
+  12/13, Ubuntu and Kali) — the engine reports already tried first; wkhtmltopdf
+  only where WeasyPrint is not packaged.
+- **Pinned Kali repo for the toolchain, added only when needed.** On a non-Kali
+  host the installer checks (up front, read-only: `install-tools.sh --check-kali`)
+  whether any tool is neither installed nor in the host's own repos, or needs Go
+  that the host can't provide. If so, an interactive install offers the Kali repo
+  (default yes) and an unattended one adds it; if not, no repo is added.
+  `--no-kali-repo` / `--kali-repo` override. Every Kali package is blocked except
+  the tools listed in the new `tool-agent/tool-packages.conf` (`apt` / `kali` /
+  `kali-fallback` / `kali-host` entries; add Kali tools there later). The signing
+  key is checked by fingerprint. Kali's `seclists` needs `kali-defaults`, so it is
+  installed on Kali hosts only; elsewhere the default ffuf wordlist is downloaded
+  (SecLists `common.txt`, SHA-256 pinned) and the agent falls back to it
+  automatically. `install-tools.sh --remove-kali-repo` and `uninstall.sh` remove
+  the repo.
+- **Go tools** are skipped with a clear note when Go is older than 1.21 (Debian
+  12), and fall back to the Kali packages when the repo is on.
+- **GPU / CUDA notice** for the local model: the plan (and the model-server setup)
+  states which case applies — no NVIDIA GPU (CUDA not needed), NVIDIA GPU without
+  a driver, NVIDIA GPU + driver without the CUDA toolkit, or CUDA available.
+  NVIDIA cards are found via sysfs even without a driver. Unattended installs now
+  build with CUDA when GPU, driver and toolkit are all present; otherwise they
+  carry on without CUDA and log why to the journal (`journalctl -t artexnx-install`). `--llm-build cuda-toolkit` is refused up front when
+  `nvidia-cuda-toolkit` is not installable (Debian: non-free component).
+- **No sudo needed**: when sudo is absent (Debian installed with a root
+  password, installer run from `su -`), user-level steps use `runuser`.
+- **Flask 2.2+** (`webui/requirements.txt`): Debian 12's Flask works; tested
+  with Python 3.11 + Flask/Werkzeug 2.2.2.
+- docs/INSTALL.md: distro-neutral prerequisites and a Debian section.
+
 ## 0.40.0 — 2026-11-30
 
 Found by the first live run with a local model (Qwen2.5-0.5B test model): the

@@ -23,7 +23,8 @@ Config via environment (see install.sh / artexnx-agent.env):
   ARTEXNX_AGENT_PORT    default 8799
   ARTEXNX_ALLOW_BASH    "1" to enable the guarded bash tool (default off)
   ARTEXNX_TOOL_TIMEOUT  per-tool timeout seconds (default 900)
-  ARTEXNX_WORDLIST      default wordlist for ffuf (default seclists common.txt)
+  ARTEXNX_WORDLIST      default wordlist for ffuf (default: seclists common.txt if
+                        installed, else the copy install-tools.sh downloads)
 """
 
 from __future__ import annotations
@@ -57,8 +58,22 @@ BIND = os.environ.get("ARTEXNX_AGENT_BIND", "0.0.0.0")
 PORT = int(os.environ.get("ARTEXNX_AGENT_PORT", "8799"))
 ALLOW_BASH = os.environ.get("ARTEXNX_ALLOW_BASH", "0") == "1"
 TIMEOUT = int(os.environ.get("ARTEXNX_TOOL_TIMEOUT", "900"))
-DEFAULT_WORDLIST = os.environ.get(
-    "ARTEXNX_WORDLIST", "/usr/share/seclists/Discovery/Web-Content/common.txt")
+# ffuf's default wordlist: ARTEXNX_WORDLIST if that file exists, else the first
+# existing candidate. Hosts without the seclists package (it is Kali-only) get the
+# pinned copy tool-agent/install-tools.sh downloads. Resolved per call, because
+# the toolchain is often installed after the agent has started.
+WORDLIST_CANDIDATES = (
+    "/usr/share/seclists/Discovery/Web-Content/common.txt",
+    "/usr/local/share/artexnx/wordlists/common.txt",
+)
+
+
+def default_wordlist() -> str:
+    configured = os.environ.get("ARTEXNX_WORDLIST", "")
+    for path in (configured, *WORDLIST_CANDIDATES):
+        if path and os.path.isfile(path):
+            return path
+    return configured or WORDLIST_CANDIDATES[0]
 
 # Binaries the guarded bash tool may invoke (defense in depth; scope is enforced
 # harness-side, this is the on-box allowlist).
@@ -198,7 +213,7 @@ def build_argv(tool: str, args: dict) -> tuple[list[str], dict | None]:
     if tool == "sqlmap":
         return (["sqlmap", "-u", target, "--batch", *f], None)
     if tool == "ffuf":
-        wl = args.get("wordlist") or DEFAULT_WORDLIST
+        wl = args.get("wordlist") or default_wordlist()
         url = target if "FUZZ" in target else target.rstrip("/") + "/FUZZ"
         return (["ffuf", "-s", "-w", wl, "-u", url, *f], None)
     if tool == "curl":

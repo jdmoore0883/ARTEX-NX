@@ -36,6 +36,9 @@ _ec_as_user() {
         bash -lc "$*"
     elif command -v sudo >/dev/null 2>&1; then
         sudo -u "$user" -H bash -lc "$*"
+    elif [ "$(id -u)" -eq 0 ] && command -v runuser >/dev/null 2>&1; then
+        # root without sudo (e.g. `su -` on a Debian box installed with a root password)
+        runuser -l "$user" -s /bin/bash -c "$*"
     else
         # last resort: try su
         su - "$user" -c "$*"

@@ -71,6 +71,12 @@ Common options:
   --yes                 non-interactive; accept defaults, don't prompt
   --dry-run             print the plan and exit without changing anything
   --tools / --no-tools  (agent/all) install the scanner toolchain, or skip it
+                        On a non-Kali host the Kali repo is added ONLY if some tool
+                        needs it (asked interactively; added automatically with
+                        --yes), pinned so only tool-agent/tool-packages.conf tools
+                        can come from it
+  --no-kali-repo        never add the Kali repo (an existing one is kept)
+  --kali-repo           add it even if no tool needs it
   --prefix DIR          install location (default /opt/artexnx; agent: /opt/artexnx-agent)
   --bind ADDR           WebUI bind address (default 127.0.0.1; off-loopback needs a password)
   --port N              WebUI port (default 8787)
@@ -151,6 +157,8 @@ init_settings() {
   ASSUME_YES=0
   DRYRUN=0
   INSTALL_TOOLS=""          # "", "yes", "no"
+  KALI_REPO=""              # "" (decide), "yes", "no" — Kali repo for the toolchain
+  KALI_NEED=""              # what only the Kali repo provides on this host ("" = nothing)
   GEN_PASS=""
   SRC=""
   TMP_SRC=""
@@ -175,7 +183,7 @@ init_settings() {
   WANT_CLAUDE=""                        # "" | yes | no
   EXIST_LLM=0
   EXIST_LLM_DIR=""
-  RES_RAM_MB=0; RES_DISK_MB=0; RES_CPUS=1; RES_GPU=""; RES_VRAM_MB=0; RES_NVCC=0
+  RES_RAM_MB=0; RES_DISK_MB=0; RES_CPUS=1; RES_GPU=""; RES_VRAM_MB=0; RES_NVCC=0; RES_NVIDIA_PCI=0
   LLM_CHANGED=0                         # something about the model server changed -> restart it
   LLM_BIN_MISSING=0
   REASONER_GIVEN=0                      # --reasoner / ARTEXNX_REASONER / --llm-url given explicitly
@@ -213,6 +221,8 @@ parse_args() {
       --dry-run)                      DRYRUN=1 ;;
       --tools)                        INSTALL_TOOLS="yes" ;;
       --no-tools)                     INSTALL_TOOLS="no" ;;
+      --kali-repo)                    KALI_REPO="yes" ;;
+      --no-kali-repo)                 KALI_REPO="no" ;;
       --fetch)                        FORCE_FETCH=1 ;;
       --prefix)        PREFIX="${2:?--prefix needs a value}"; shift ;;
       --prefix=*)      PREFIX="${1#*=}" ;;
@@ -450,6 +460,40 @@ resolve_settings() {
       [[ "${_a}" =~ ^[Yy] ]] && INSTALL_TOOLS="yes" || INSTALL_TOOLS="no"
     fi
   fi
+
+  # Kali repo for the toolchain: decided HERE, up front, and only if NEEDED (a tool
+  # that is neither installed nor in this host's own repos; read-only check by
+  # install-tools.sh --check-kali). Interactive: offered. Unattended: added.
+  if [[ "${INSTALL_TOOLS}" == "yes" ]] && ! _is_kali_host && ! _kali_repo_on; then
+    KALI_NEED="$(bash "${SRC}/tool-agent/install-tools.sh" --check-kali </dev/null 2>/dev/null || true)"
+    if [[ -z "${KALI_REPO}" ]]; then
+      if [[ -z "${KALI_NEED}" ]]; then
+        KALI_REPO="no"
+      elif _interactive; then
+        local _k=""
+        echo "" >&2
+        echo "These tools are only available from the Kali repo on this host:" >&2
+        sed 's/^/  - /' <<<"${KALI_NEED}" >&2
+        echo "The Kali repo can be added with an apt pin that allows ONLY the tools in" >&2
+        echo "tool-agent/tool-packages.conf; nothing else on this host is upgraded from Kali." >&2
+        _ask _k 'Add the pinned Kali repo? [Y/n]: ' "y"
+        [[ "${_k}" =~ ^[Nn] ]] && KALI_REPO="no" || KALI_REPO="yes"
+      else
+        KALI_REPO="yes"
+      fi
+    fi
+  fi
+}
+
+_is_kali_host() { grep -qsE '^ID=("?)kali\1$' "${ARTEXNX_OS_RELEASE:-/etc/os-release}"; }
+_kali_repo_on() { [[ -f /etc/apt/sources.list.d/artexnx-kali.sources ]]; }
+_kali_plan() {
+  local need="${KALI_NEED//$'\n'/; }"
+  if _is_kali_host; then echo "not needed (this host is Kali)"
+  elif _kali_repo_on; then echo "already added (pin refreshed from tool-packages.conf)"
+  elif [[ "${KALI_REPO}" == "yes" ]]; then echo "add, pinned to the listed tools — needed for: ${need:-(forced by --kali-repo)}"
+  elif [[ -n "${KALI_NEED}" ]]; then echo "no — these are skipped: ${need}"
+  else echo "not needed (every tool is installed or in this host's repos)"; fi
 }
 
 # =============================================================================
@@ -474,7 +518,7 @@ detect_resources() {   # quick, read-only
   while [[ ! -d "${d}" && "${d}" != "/" ]]; do d="$(dirname "${d}")"; done
   RES_DISK_MB="$(df -Pm "${d}" 2>/dev/null | awk 'NR==2{print $4}')"
   RES_DISK_MB="${RES_DISK_MB:-0}"
-  RES_GPU=""; RES_VRAM_MB=0; RES_NVCC=0
+  RES_GPU=""; RES_VRAM_MB=0; RES_NVCC=0; RES_NVIDIA_PCI=0
   if command -v nvidia-smi >/dev/null 2>&1 \
      && RES_VRAM_MB="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null </dev/null | head -n 1 | tr -dc 0-9)" \
      && [[ -n "${RES_VRAM_MB}" ]]; then
@@ -485,6 +529,45 @@ detect_resources() {   # quick, read-only
   fi
   RES_VRAM_MB="${RES_VRAM_MB:-0}"
   if command -v nvcc >/dev/null 2>&1 || [[ -x /usr/local/cuda/bin/nvcc ]]; then RES_NVCC=1; fi
+  # An NVIDIA card is visible in sysfs even without its driver (or lspci).
+  local dev
+  for dev in "${ARTEXNX_SYSFS_PCI:-/sys/bus/pci/devices}"/*; do
+    [[ "$(cat "${dev}/vendor" 2>/dev/null)" == "0x10de" && "$(cat "${dev}/class" 2>/dev/null)" == 0x03* ]] \
+      && { RES_NVIDIA_PCI=1; break; }
+  done
+  return 0
+}
+
+gpu_notice() {   # $1 = "log" to also write it to the system journal (artexnx-install)
+  # The GPU / CUDA situation for a model server on THIS host, in plain words. On
+  # stdout, not warn(): it is part of the plan, which is piped through `cat -s`.
+  local n='  !! ' msg=() l
+  if [[ "${RES_GPU}" == "nvidia" && "${RES_NVCC}" -eq 1 ]]; then
+    n='  ** '
+    msg=("NVIDIA GPU, driver and CUDA toolkit found: CUDA is available."
+         "$( case "${LLM_BUILD}" in source|cuda-toolkit) echo "  llama.cpp is built from source with CUDA." ;;
+             *) echo "  This install uses the prebuilt Vulkan build (--llm-build source for CUDA)." ;; esac )")
+  elif [[ "${RES_GPU}" == "nvidia" ]]; then
+    msg=("NVIDIA GPU and driver found, but the CUDA toolkit (nvcc) was NOT found."
+         "  Carrying on without CUDA: llama.cpp uses the prebuilt Vulkan build. For CUDA,"
+         "  install the toolkit (Debian: nvidia-cuda-toolkit, in the non-free component;"
+         "  or NVIDIA's repo), then: sudo ${PREFIX:-/opt/artexnx}/install.sh --update --llm-build source")
+  elif [[ "${RES_NVIDIA_PCI}" -eq 1 ]]; then
+    msg=("NVIDIA GPU found, but NO NVIDIA driver (nvidia-smi) and NO CUDA were found."
+         "  Carrying on without CUDA: the model runs on the CPU. Install the driver"
+         "  (Debian: nvidia-driver, in the non-free component), then re-run with --update.")
+  else
+    msg=("No NVIDIA GPU found: CUDA is not needed here. llama.cpp uses the"
+         "  $( [[ "${RES_GPU}" == "other" ]] && echo "prebuilt Vulkan build (AMD/Intel GPU)" || echo "prebuilt CPU build" ).")
+  fi
+  for l in "${msg[@]}"; do
+    echo "${n}${l}"
+    [[ "${1:-}" == "log" ]] && command -v logger >/dev/null 2>&1 \
+      && logger -t artexnx-install -- "${l# }" 2>/dev/null
+  done
+  [[ "${1:-}" == "log" ]] && command -v logger >/dev/null 2>&1 \
+    && echo "${n}(also logged: journalctl -t artexnx-install)"
+  return 0
 }
 
 _res_summary() {
@@ -700,22 +783,29 @@ resolve_llm_local() {   # model, size and llama.cpp build for a server on THIS h
   [[ "${LLM_MODEL}" == "test" ]] && : "${LLM_CTX:=16384}"
   : "${LLM_CTX:=8192}"
 
-  # llama.cpp build: NVIDIA + CUDA toolkit -> offer a CUDA source build;
-  # NVIDIA without the toolkit -> Vulkan prebuilt (default) or install the toolkit.
+  # llama.cpp build: NVIDIA + CUDA toolkit -> CUDA source build (offered when
+  # interactive, the default when unattended); NVIDIA without the toolkit ->
+  # Vulkan prebuilt (default) or install the toolkit. No NVIDIA -> CPU/Vulkan.
   if [[ -z "${LLM_BUILD}" ]]; then
     LLM_BUILD="prebuilt"
-    if [[ "${RES_GPU}" == "nvidia" ]] && _interactive; then
+    if [[ "${RES_GPU}" == "nvidia" && "${RES_NVCC}" -eq 1 ]] && ! _interactive; then
+      LLM_BUILD="source"
+    elif [[ "${RES_GPU}" == "nvidia" ]] && _interactive; then
       if [[ "${RES_NVCC}" -eq 1 ]]; then
         _ask c 'NVIDIA GPU + CUDA toolkit found. Build llama.cpp from source with CUDA (faster; takes 10-30 min)? [Y/n]: ' "y"
         [[ "${c}" =~ ^[Nn] ]] || LLM_BUILD="source"
       else
         echo "NVIDIA GPU found, but no CUDA toolkit (nvcc):" >&2
         echo "  1) Download the prebuilt Vulkan llama.cpp (default)" >&2
-        echo "  2) Install the CUDA toolkit (apt) and build llama.cpp from source with CUDA" >&2
+        echo "  2) Install the CUDA toolkit (apt; Debian: needs the non-free component) and build with CUDA" >&2
         _ask c "Select [1-2] (1): " "1"
         [[ "${c}" == "2" ]] && LLM_BUILD="cuda-toolkit"
       fi
     fi
+  fi
+  # Checked HERE, up front: never die on a missing package half-way through the install.
+  if [[ "${LLM_BUILD}" == "cuda-toolkit" ]] && ! _apt_has nvidia-cuda-toolkit; then
+    die "nvidia-cuda-toolkit is not available from this host's apt sources (Debian: enable the non-free component, then apt-get update), or install CUDA yourself and use --llm-build source; --llm-build prebuilt needs neither"
   fi
   if [[ "${LLM_BUILD}" == "source" || "${LLM_BUILD}" == "cuda-toolkit" || -n "${RES_GPU}" ]]; then
     LLM_GPU_LAYERS="99"
@@ -749,6 +839,7 @@ $( [[ "${MODE}" == "agent" ]] && echo "  agent bind  : 0.0.0.0:${AGENT_PORT}  (r
 $( [[ "${MODE}" == "web"   ]] && echo "  remote agent: ${AGENT_URL:-(kept from ${PREFIX}/config.json)}" )
 $( [[ "${MODE}" != "agent" && "${MODE}" != "llm" ]] && echo "  updater     : ${UPDATER_BIN} + artexnx-update.{service,path,timer} (WebUI updates)" )
 $( [[ "${MODE}" == "agent" || "${MODE}" == "all" ]] && echo "  scanner tools: ${INSTALL_TOOLS:-no}" )
+$( [[ "${INSTALL_TOOLS}" == "yes" ]] && echo "  Kali repo   : $(_kali_plan)" )
 PLAN
   print_llm_plan
 }
@@ -777,16 +868,61 @@ print_llm_plan() {
   echo "  model server: ${LLM_BIND}:${LLM_PORT}  (artexnx-llm service, user ${LLM_USER}, dir ${LLM_DIR})"
   echo "  model       : ${model}, context ${LLM_CTX}$( [[ -n "${LLM_GPU_LAYERS}" ]] && echo ", GPU offload" )"
   echo "  llama.cpp   : ${build}"
+  gpu_notice
 }
 
 # =============================================================================
 #  shared building blocks
 # =============================================================================
+_apt_has() {   # $1 package — does apt have an installable candidate for it?
+  local c
+  c="$(apt-cache policy "$1" 2>/dev/null </dev/null | awk '/Candidate:/{print $2; exit}')"
+  [[ -n "${c}" && "${c}" != "(none)" ]]
+}
+
+apt_install_avail() {   # packages… — install what this distro has; skip (and say) the rest.
+  # One apt-get call for everything is all-or-nothing: a single name the distro
+  # lacks (e.g. wkhtmltopdf on Debian 13) would silently install NOTHING.
+  local p ok=() miss=()
+  for p in "$@"; do
+    if _apt_has "${p}"; then ok+=("${p}"); else miss+=("${p}"); fi
+  done
+  [[ ${#miss[@]} -gt 0 ]] && warn "not available from this host's apt sources, skipped: ${miss[*]}"
+  [[ ${#ok[@]} -gt 0 ]] || return 0
+  DEBIAN_FRONTEND=noninteractive apt-get install -y "${ok[@]}" </dev/null && return 0
+  warn "apt-get could not install the set together; retrying one by one"
+  for p in "${ok[@]}"; do
+    DEBIAN_FRONTEND=noninteractive apt-get install -y "${p}" </dev/null || warn "could not install ${p}"
+  done
+}
+
 install_base_pkgs() {
   say "Installing base packages (apt)"
   apt-get update -y </dev/null || true
-  apt-get install -y python3 python3-pip git curl "$@" </dev/null 2>/dev/null || true
+  apt_install_avail python3 python3-pip git curl "$@"
   ensure_python
+}
+
+# PDF report export: WeasyPrint is what harness/reports.py tries first and is
+# packaged by Debian 12/13, Ubuntu and Kali; wkhtmltopdf (gone from Debian 13)
+# only where WeasyPrint is not available.
+pdf_pkg() {
+  if _apt_has weasyprint; then echo weasyprint
+  elif _apt_has wkhtmltopdf; then echo wkhtmltopdf
+  fi
+}
+
+_as_run_user() {   # command… — run as RUN_USER. sudo when present (resets the env, as
+  # before); otherwise util-linux runuser with a clean env, e.g. a Debian host
+  # installed without sudo where the installer runs from `su -`.
+  if command -v sudo >/dev/null 2>&1; then
+    sudo -u "${RUN_USER}" "$@"
+  else
+    local home
+    home="$(getent passwd "${RUN_USER}" | cut -d: -f6)"
+    runuser -u "${RUN_USER}" -- env -i PATH=/usr/local/bin:/usr/bin:/bin \
+      HOME="${home:-/}" USER="${RUN_USER}" LANG="${LANG:-C.UTF-8}" "$@"
+  fi
 }
 
 # The services run /usr/bin/python3 (see the ExecStart lines), so that is the
@@ -891,7 +1027,9 @@ ARTEXNX_AGENT_PORT=${AGENT_PORT}
 # Set to 1 to enable the guarded (allowlisted) bash tool:
 ARTEXNX_ALLOW_BASH=0
 ARTEXNX_TOOL_TIMEOUT=900
-ARTEXNX_WORDLIST=/usr/share/seclists/Discovery/Web-Content/common.txt
+# Default ffuf wordlist. Unset = seclists' common.txt if installed, else the
+# copy tool-agent/install-tools.sh downloads to /usr/local/share/artexnx/wordlists/.
+#ARTEXNX_WORDLIST=
 # Token the \`gh\` CLI uses for the github-dork tool (public-repo read is enough).
 # Leave unset to disable github-dork; it then fails per-call without affecting
 # any other tool.
@@ -969,13 +1107,13 @@ PYEOF
 }
 
 init_db() {   # $1 prefix (idempotent; also applies schema additions on update)
-  sudo -u "${RUN_USER}" ARTEXNX_CONFIG="${1}/config.json" \
+  _as_run_user ARTEXNX_CONFIG="${1}/config.json" \
     python3 "${1}/scripts/init_db.py" </dev/null
 }
 
 setup_logrotate() {   # $1 prefix
   local prefix="$1" conf="${1}/logrotate.conf"
-  sudo -u "${RUN_USER}" python3 - "$conf" "${RUN_USER}" "$prefix" <<'PYEOF'
+  _as_run_user python3 - "$conf" "${RUN_USER}" "$prefix" <<'PYEOF'
 import sys
 sys.path.insert(0, sys.argv[3] + "/harness")
 import logkit
@@ -1058,7 +1196,9 @@ maybe_install_tools() {   # agent + all: the answer was collected up front (reso
   local script="$1"
   if [[ "${INSTALL_TOOLS}" == "yes" ]]; then
     say "Installing the scanner toolchain"
-    bash "${script}" </dev/null || warn "tool install reported errors; re-run ${script} later"
+    local args=()
+    case "${KALI_REPO}" in yes) args+=(--kali-repo) ;; no) args+=(--no-kali-repo) ;; esac
+    bash "${script}" "${args[@]}" </dev/null || warn "tool install reported errors; re-run ${script} later"
   else
     echo "   (scanner toolchain skipped — install later with: sudo bash ${script})"
   fi
@@ -1171,7 +1311,7 @@ install_llama_cpp() {   # $1 bin dir — skipped when the pinned build is alread
     apt-get install -y build-essential cmake git </dev/null || die "could not install the build tools (build-essential cmake git)"
     if [[ "${LLM_BUILD}" == "cuda-toolkit" ]]; then
       apt-get install -y nvidia-cuda-toolkit </dev/null \
-        || die "could not install nvidia-cuda-toolkit; re-run with --llm-build prebuilt for the Vulkan build"
+        || die "could not install nvidia-cuda-toolkit (Debian: it is in the non-free component); re-run with --llm-build prebuilt for the Vulkan build"
     fi
     git clone -q --depth 1 --branch "${ARTEXNX_LLAMACPP_TAG}" https://github.com/ggml-org/llama.cpp.git "${tmp}/src" </dev/null \
       || die "git clone of llama.cpp ${ARTEXNX_LLAMACPP_TAG} failed"
@@ -1279,6 +1419,7 @@ WantedBy=multi-user.target"
 }
 
 setup_llm_server() {   # llama.cpp + model + key + hardened service, in ${LLM_DIR}
+  gpu_notice log
   local dir="${LLM_DIR}"
   [[ "${dir}" == /?*/?* ]] || die "refusing an unsafe model server directory: '${dir}' (need an absolute path at least two levels deep)"
   say "Setting up the local model server in ${dir}"
@@ -1319,6 +1460,7 @@ install_agent() {
   mkdir -p "${PREFIX}"
   install -m 0644 "${SRC}/tool-agent/agent_server.py" "${PREFIX}/agent_server.py"
   install -m 0755 "${SRC}/tool-agent/install-tools.sh" "${PREFIX}/install-tools.sh"
+  install -m 0644 "${SRC}/tool-agent/tool-packages.conf" "${PREFIX}/tool-packages.conf"
   install -m 0755 "${SRC}/install.sh" "${PREFIX}/install.sh"
   install -m 0644 "${SRC}/VERSION" "${PREFIX}/VERSION"
   mark_installed "${PREFIX}"
@@ -1349,7 +1491,9 @@ EOF
 }
 
 install_web() {   # harness + WebUI, pointing at a remote agent
-  install_base_pkgs python3-flask logrotate wkhtmltopdf unzip
+  # shellcheck disable=SC2046  # pdf_pkg prints one word or nothing
+  install_base_pkgs python3-flask logrotate unzip $(pdf_pkg)
+  [[ -n "$(pdf_pkg)" ]] || warn "no PDF engine package found (weasyprint / wkhtmltopdf); reports export as HTML/Markdown only"
   ensure_flask
   ensure_cli
   copy_project "${PREFIX}"
@@ -1364,7 +1508,9 @@ install_web() {   # harness + WebUI, pointing at a remote agent
 }
 
 install_all() {   # agent (loopback) + harness + WebUI on one host
-  install_base_pkgs python3-flask logrotate wkhtmltopdf unzip
+  # shellcheck disable=SC2046  # pdf_pkg prints one word or nothing
+  install_base_pkgs python3-flask logrotate unzip $(pdf_pkg)
+  [[ -n "$(pdf_pkg)" ]] || warn "no PDF engine package found (weasyprint / wkhtmltopdf); reports export as HTML/Markdown only"
   ensure_flask
   ensure_cli
   copy_project "${PREFIX}"
@@ -1437,7 +1583,7 @@ $( [[ "${LLM_BIN_MISSING}" -eq 1 ]] && echo "   !! llama-server is not installed
    Reasoning CLI : $( [[ -n "${CLAUDE_BIN:-}" ]] && echo "${CLAUDE_BIN}" || echo "not installed$( [[ "${REASONER}" == "local" ]] && echo " (local reasoner; add it with --with-claude)" || echo ": install it, then restart artexnx-web" )" )
 $( [[ "${IS_UPDATE}" -eq 1 || "${WANT_CLAUDE}" != "yes" ]] || printf '%s\n' "
  ONE interactive step remains — sign the reasoning backend in ONCE as ${RUN_USER}:
-     sudo -iu ${RUN_USER}
+     sudo -iu ${RUN_USER}      (no sudo? as root: su - ${RUN_USER})
      claude            # complete the login, then type /exit
      exit
      sudo systemctl restart artexnx-web

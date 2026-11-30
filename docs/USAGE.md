@@ -184,8 +184,8 @@ tab), **PDF** (download), and **Markdown** (download). Reports include the clien
 name and logo, the client contacts, and your organization's name and logo (set
 under **Settings → Your organization**).
 
-> PDF rendering uses `wkhtmltopdf` (installed by the all-in-one installer), or
-> `weasyprint`, or a headless Chromium — whichever is present. If none is
+> PDF rendering uses WeasyPrint (installed by the installer), or `wkhtmltopdf`,
+> or a headless Chromium — whichever is present, in that order. If none is
 > installed, the UI tells you and you can still use HTML/Markdown.
 
 The Reports tab has a **Template editor** sub-tab: list every template, create a
