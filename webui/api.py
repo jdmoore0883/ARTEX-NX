@@ -620,6 +620,7 @@ def get_task(tid):
                "intents": db.list_intents(tid),
                "facts": db.list_facts(tid),
                "findings": db.list_findings(tid),
+               "llm_backends": db.llm_backend_summary(tid),
                "report_templates": M.reports.list_templates()})
 
 
@@ -1153,6 +1154,31 @@ def update_task_settings():
         raise ApiError("auto_resume_tasks must be true or false.")
     return ok({"auto_resume_tasks": M.svc_set_auto_resume(val),
                "effective": M._auto_resume_enabled()})
+
+
+_REASONER_ENUM = {"type": "string", "enum": ["", "claude", "local"],
+                  "description": "\"\" = use config.json"}
+
+
+@op("GET", "/settings/reasoner", "Reasoner per role, local model server and health",
+    "Settings")
+def get_reasoner():
+    """Effective reasoner per role (planner/worker/retester), where it comes from
+    (config.json vs runtime override), the local server URL/model and a live
+    health check when a role uses it. The token is never returned."""
+    return ok(M.svc_reasoner_state())
+
+
+@op("PATCH", "/settings/reasoner", "Change the reasoner per role / unavailable action",
+    "Settings", ui=["settings_reasoner"], json_body=obj({
+        "reasoner": _REASONER_ENUM, "reasoner_planner": _REASONER_ENUM,
+        "reasoner_worker": _REASONER_ENUM, "reasoner_retester": _REASONER_ENUM,
+        "llm_unavailable_action": {"type": "string", "enum": ["pause", "fallback_claude"],
+                                   "description": "pause (default) or retry the call "
+                                   "on Claude (its prompt then goes to Anthropic)"}}))
+def update_reasoner():
+    """Applies from the next task run."""
+    return ok(M.svc_set_reasoner(body()))
 
 
 @op("GET", "/settings/org/logo", "Get the organization logo", "Settings",

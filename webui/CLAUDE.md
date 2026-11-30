@@ -66,6 +66,12 @@ Flask UI: targets CRUD + tasks + findings + reports + playbooks + logs + Setting
   `backup_create|download|upload|restore|delete`, API `/api/v1/backups*`): logic in
   `harness/backup.py`. Restore holds `_QLOCK` and is refused while `RUN_STATE` has
   queued/running tasks. Root-only system files are CLI-only (`--system`).
+- **Settings → Reasoner** (`_reasoner_card`, `svc_reasoner_state` /
+  `svc_set_reasoner`, route `settings_reasoner`, API `/api/v1/settings/reasoner`):
+  runtime overrides of the per-role reasoner + `llm_unavailable_action` in
+  uisettings; server URL/token/model stay install-time config.json keys (the
+  token is never rendered or returned). Health is probed only when a role uses
+  `local`.
 - **Logs** page is static by default (no `POLL`); a Refresh button + Live checkbox
   drive a page-local poller that skips updates while text is selected. Force
   rotation calls `logkit.force_rotate()`.

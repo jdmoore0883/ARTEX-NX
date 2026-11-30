@@ -376,11 +376,14 @@ Config keys (`config.json`; env override in brackets):
 | [`ARTEXNX_CLAUDE_BIN`] | path to the `claude` binary |
 | [`ARTEXNX_LLM_CMD`] | replace the Claude CLI with any command that reads the prompt on stdin and prints the model's text (tests, other CLIs). Does not affect `local`. |
 
-Runtime Settings (`webui_settings.json`) can override `reasoner` and the
-per-role keys, and set `llm_unavailable_action`: `pause` (default: the task is
+**Settings → Reasoner** in the WebUI (or `PATCH /api/v1/settings/reasoner`)
+overrides `reasoner` and the per-role keys at runtime (stored in
+`webui_settings.json`; blank = use config.json), shows whether the local server is
+reachable, and sets `llm_unavailable_action`: `pause` (default: the task is
 paused as `interrupted` and can be resumed) or `fallback_claude` (that call is
 retried on Claude and logged, so its prompt goes to Anthropic). Each LLM call
-records which backend served it (`llm_calls.backend`).
+records which backend served it (`llm_calls.backend`); the task page shows the
+per-backend call counts.
 
 Until the installer sets it up, run the server yourself, e.g.
 `llama-server -m model.gguf -c 16384 --jinja --host 127.0.0.1 --port 8798`, then set

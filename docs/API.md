@@ -136,6 +136,21 @@ curl -s $AUTH -H 'Content-Type: application/json' -d '{"label":"nightly"}' $API/
 curl -s $AUTH -OJ $API/backups/artexnx-backup-20261129-020000-nightly.tar.gz
 ```
 
+### Reasoner endpoints
+
+| Endpoint | Does |
+|---|---|
+| `GET /settings/reasoner` | effective reasoner per role (`planner`/`worker`/`retester`: `claude` or `local`), config.json values vs runtime overrides, `llm_unavailable_action`, local server URL/model/format, and a live `health` check when a role uses the local model. The token is never returned. |
+| `PATCH /settings/reasoner` | any of `reasoner`, `reasoner_planner`, `reasoner_worker`, `reasoner_retester` (`""` = use config.json, `claude`, `local`) and `llm_unavailable_action` (`pause` \| `fallback_claude`). Applies from the next task run. |
+
+`GET /tasks/{tid}` also returns `llm_backends`: calls and tokens per backend
+(e.g. `local:default`, `claude:default (fallback)`).
+
+```bash
+curl -s $AUTH -X PATCH -H 'Content-Type: application/json' \
+  -d '{"reasoner_planner":"claude","reasoner_worker":"local"}' $API/settings/reasoner
+```
+
 ## Keeping parity
 
 The WebUI form routes and the API call the same shared functions in

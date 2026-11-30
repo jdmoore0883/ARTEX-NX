@@ -722,6 +722,14 @@ class Graph:
                       (_id(), task_id, role, input_tokens, output_tokens, cost_usd, now(),
                        backend))
 
+    def llm_backend_summary(self, task_id: str) -> list[dict]:
+        """Calls/tokens per reasoning backend for a task (e.g. claude vs local)."""
+        rows = self._conn.execute(
+            "SELECT COALESCE(NULLIF(backend,''),'(unrecorded)') AS backend, COUNT(*) AS calls,"
+            " SUM(input_tokens+output_tokens) AS tokens FROM llm_calls WHERE task_id=?"
+            " GROUP BY 1 ORDER BY calls DESC", (task_id,)).fetchall()
+        return [{"backend": r[0], "calls": r[1], "tokens": r[2] or 0} for r in rows]
+
     # ------- overview for the planner -------
     def graph_overview(self, task_id: str) -> dict:
         task = self.get_task(task_id)

@@ -4,6 +4,23 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.36.0 — 2026-11-29
+
+- **Settings → Reasoner** (WebUI) and `GET`/`PATCH /api/v1/settings/reasoner`
+  (API parity): choose Claude or the local model as the default reasoner and per
+  role (planner / worker / retester), and what happens when the local model is
+  unavailable: **Pause the task** (default) or **Fall back to Claude** (that
+  call's prompt then goes to Anthropic; logged). Blank = use config.json.
+  Changes apply from the next task run. The card shows the local server URL,
+  whether it is reachable (only probed when a role uses it), the call format,
+  whether a token is set (never the token itself) and the tool-output cap.
+- **Task page** shows which reasoner served the task's calls
+  (e.g. `local:default ×12, claude:default (fallback) ×1`); `GET /api/v1/tasks/{tid}`
+  returns the same as `llm_backends`.
+- Docs: API.md reasoner endpoints, USAGE reasoning backend. Tests:
+  `tests/test_reasoner_settings.py` (API defaults + validation, form route,
+  settings page, health probe only when used, per-backend summary).
+
 ## 0.35.0 — 2026-11-29
 
 - **Local reasoner (harness side).** New `reasoner = "local"` drives a local model

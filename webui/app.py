@@ -52,6 +52,7 @@ sys.path.insert(0, os.path.join(ROOT, "harness"))
 
 import backup  # noqa: E402
 import branding  # noqa: E402
+import config  # noqa: E402
 import learning  # noqa: E402
 import logkit  # noqa: E402
 import playbooks  # noqa: E402
@@ -555,6 +556,59 @@ def svc_set_auto_resume(enabled) -> bool:
     return enabled
 
 
+_REASONER_CHOICES = ("", "claude", "local")
+
+
+def svc_reasoner_state(check_health: bool = True) -> dict:
+    """Effective reasoner per role, where each value comes from, the local
+    server's address and (optionally) health. The token is never returned."""
+    from agents.local_llm import LocalLLMDriver
+    from agents.routing import ROLES, reasoner_for
+    s = uisettings.load_settings(CFG)
+    base = {k: CFG.get(k) for k in config.LLM_KEYS}
+    eff = uisettings.effective_llm_cfg(base, s)
+    roles = {r: reasoner_for(r, eff) for r in ROLES}
+    out = {
+        "config": {k: base.get(k) or "" for k in uisettings.REASONER_KEYS},
+        "overrides": {k: s.get(k, "") for k in uisettings.REASONER_KEYS},
+        "effective": roles,
+        "llm_unavailable_action": s["llm_unavailable_action"],
+        "llm_url": eff.get("llm_url") or "",
+        "llm_model": eff.get("llm_model") or "",
+        "llm_format": eff.get("llm_format") or "hermes",
+        "llm_token_set": bool(CFG.get("llm_token")),
+        "tool_output_chars": int(CFG.get("tool_output_chars", 16000)),
+        "health": None,
+    }
+    if check_health and "local" in roles.values():
+        out["health"] = LocalLLMDriver(out["llm_url"], CFG.get("llm_token", "")).health()
+    return out
+
+
+def svc_set_reasoner(updates: dict) -> dict:
+    """Save runtime reasoner overrides. Keys: reasoner, reasoner_planner,
+    reasoner_worker, reasoner_retester ("" = use config.json, else claude|local)
+    and llm_unavailable_action (pause|fallback_claude). Applies to the next run."""
+    clean = {}
+    for k, v in (updates or {}).items():
+        v = "" if v is None else str(v).strip().lower()
+        if k in uisettings.REASONER_KEYS:
+            if v not in _REASONER_CHOICES:
+                raise ServiceError(f"{k} must be one of: (blank), claude, local")
+            clean[k] = v
+        elif k == "llm_unavailable_action":
+            if v not in ("pause", "fallback_claude"):
+                raise ServiceError("llm_unavailable_action must be pause or fallback_claude")
+            clean[k] = v
+        else:
+            raise ServiceError(f"unknown reasoner setting {k!r}")
+    if not clean:
+        raise ServiceError("nothing to change")
+    uisettings.save_settings(CFG, clean)
+    LOG.info("reasoner settings changed — %s", logkit.kv(**clean))
+    return svc_reasoner_state(check_health=False)
+
+
 def svc_set_log_level(level: str) -> None:
     level = (level or "").strip()
     if level not in logkit.VALID_LEVELS:
@@ -1009,6 +1063,14 @@ def _ensure_watchdog():
 
 # ---- Tooltip help (summaries; full detail on /help) -------------------------
 TIP = {
+    "reasoner": ("Claude = the claude CLI on your subscription (prompts, including "
+                 "tool output from targets, go to Anthropic). Local = a model behind "
+                 "llama.cpp llama-server at llm_url (data stays on your network). "
+                 "Mix per role, e.g. Claude as planner with local workers."),
+    "llm_unavailable": ("If the local model server is down or busy: Pause keeps the "
+                        "task resumable and sends nothing elsewhere. Fall back retries "
+                        "that call on Claude and logs it, so its prompt leaves your "
+                        "network."),
     "turns": ("A 'turn' is one reasoning step — a planner decision or a worker "
               "tool-and-think cycle. 'Budget turns' caps the total for the whole "
               "task so it can't run forever. Default 40 covers a few "
@@ -2493,6 +2555,10 @@ def task_view(tid):
         <code>harness/report_templates/</code>.</div>
     </div>"""
 
+    backends = db.llm_backend_summary(tid)
+    backends_html = ("<div class='muted' style='font-size:11px'>reasoner: " + ", ".join(
+        f"{_html_escape(b['backend'])} ×{b['calls']}" for b in backends) + "</div>"
+        if backends else "")
     # runBtnHTML is used by the live poller to restore the Run button when idle.
     run_btn_js = json.dumps(run_form)
 
@@ -2508,6 +2574,7 @@ def task_view(tid):
         turns <span id="task-turns" title="{TIP['turns']}">{t['spent_turns']}/{t['budget_turns']}</span>
         <span class="hint" title="{TIP['turns']}">?</span>
         <span id="live-dot" class="live" style="margin-left:8px"></span></div>
+        {backends_html}
         <div class="muted" id="task-activity" style="font-size:11px">{(_finished_info(t, state)[1] if _finished_info(t, state)[0] else f"last activity {health['last_activity_age']}s ago")}</div></div>
     </div>
     <div class="card"><h2>Intents <span class="muted" style="font-weight:400">(exploration frontier)</span>
@@ -4112,7 +4179,7 @@ def settings():
       {ar_note}
     </div>"""
 
-    body = org_card + tasks_card + _update_card() + _backup_card() + f"""
+    body = org_card + tasks_card + _reasoner_card() + _update_card() + _backup_card() + f"""
     <div class="card"><h2>Authentication
       <span class="hint" title="{TIP['auth']}">?</span></h2>
       <div class="muted">Current username: <b>{_display_user()}</b> ·
@@ -4163,6 +4230,65 @@ _CMP_BADGE = {"newer": "<span class='st st-done'>newer</span>",
               "same": "<span class='st'>current</span>",
               "older": "<span class='st st-queued'>older</span>",
               "unknown": "<span class='st'>?</span>"}
+
+
+def _reasoner_card() -> str:
+    st = svc_reasoner_state()
+    esc = _html_escape
+
+    def sel(name: str, cur: str, inherit_label: str) -> str:
+        opts = [("", inherit_label), ("claude", "Claude (claude CLI)"),
+                ("local", "Local model (llama-server)")]
+        return (f"<select name='{name}'>" + "".join(
+            f"<option value='{v}' {'selected' if v == cur else ''}>{esc(lbl)}</option>"
+            for v, lbl in opts) + "</select>")
+
+    cfg_r = st["config"]["reasoner"] or "claude"
+    ov = st["overrides"]
+    eff = st["effective"]
+    roles = "".join(
+        f"<div><label>{r.capitalize()} <span class='muted'>(now: <b>{eff[r]}</b>)</span></label>"
+        f"{sel('reasoner_' + r, ov['reasoner_' + r], 'Same as default')}</div>"
+        for r in ("planner", "worker", "retester"))
+    h = st["health"]
+    if h is None:
+        health = "<span class='muted'>not in use</span>"
+    elif h.get("ok"):
+        health = "<span class='st st-done'>reachable</span>"
+    else:
+        health = (f"<span class='st st-failed'>unreachable</span> "
+                  f"<span class='muted'>{esc(str(h.get('error', ''))[:160])}</span>")
+    ua = st["llm_unavailable_action"]
+    return f"""
+    <div class="card"><h2>Reasoner
+      <span class="hint" title="{TIP['reasoner']}">?</span></h2>
+      <div class="muted">Which model makes the planner / worker / retester decisions.
+        Either way the model only proposes JSON actions; the harness checks scope
+        and runs the tools. Changes apply from the next task run.</div>
+      <form method="post" action="{url_for('settings_reasoner')}" style="margin-top:8px">
+        <div class="row">
+          <div><label>Default reasoner</label>
+            {sel('reasoner', ov['reasoner'], f'From config.json ({cfg_r})')}</div>
+          {roles}
+        </div>
+        <div class="row" style="margin-top:8px">
+          <div><label>When the local model is unavailable
+            <span class="hint" title="{TIP['llm_unavailable']}">?</span></label>
+            <select name="llm_unavailable_action">
+              <option value="pause" {'selected' if ua == 'pause' else ''}>Pause the task (keep data local)</option>
+              <option value="fallback_claude" {'selected' if ua == 'fallback_claude' else ''}>Fall back to Claude (sends that prompt to Anthropic)</option>
+            </select></div>
+        </div>
+        <div style="margin-top:10px"><button class="btn ghost sm">Save</button></div>
+      </form>
+      <div class="muted" style="margin-top:10px">Local model server:
+        <code>{esc(st['llm_url'])}</code> · {health} · format <code>{esc(st['llm_format'])}</code>
+        · token {'set' if st['llm_token_set'] else 'not set'}
+        · tool output shown to the model: {st['tool_output_chars']} chars
+        <br>Server address, token and model are install-time settings
+        (<code>config.json</code> keys <code>llm_url</code>, <code>llm_token</code>,
+        <code>llm_model</code>).</div>
+    </div>"""
 
 
 def _update_card() -> str:
@@ -4467,6 +4593,17 @@ def backup_delete(name):
 def settings_org():
     uisettings.save_settings(CFG, {"org_name": (request.form.get("org_name") or "").strip()})
     flash("Organization name saved.")
+    return redirect(url_for("settings"))
+
+
+@app.route("/settings/reasoner", methods=["POST"])
+def settings_reasoner():
+    keys = (*uisettings.REASONER_KEYS, "llm_unavailable_action")
+    try:
+        svc_set_reasoner({k: request.form.get(k, "") for k in keys if k in request.form})
+    except ServiceError as e:
+        flash(str(e)); return redirect(url_for("settings"))
+    flash("Reasoner settings saved. They apply from the next task run.")
     return redirect(url_for("settings"))
 
 
