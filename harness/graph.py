@@ -271,6 +271,11 @@ def now() -> float:
     return time.time()
 
 
+def canonical_args(args) -> str:
+    """Stable text form of tool args for equality checks (key order ignored)."""
+    return json.dumps(args or {}, sort_keys=True, default=str)
+
+
 class Graph:
     """Thin SQLite wrapper exposing the dual-graph operations the harness and
     WebUI need. One Graph per process; sqlite3 handles concurrency with WAL."""
@@ -721,6 +726,29 @@ class Graph:
                        json.dumps(args or {}, default=str)[:50_000],
                        stdout[:200_000], stderr[:50_000], exit_code, duration_ms, now()))
         return tid
+
+    def recent_identical_trace(self, task_id: str, tool: str, args: dict,
+                               since: float) -> dict | None:
+        """Most recent SUCCESSFUL trace in this task, created at/after `since`
+        (epoch seconds), of the same tool with the same args (key order ignored).
+        Repeat guard; failed runs never count, so a failed call can be retried."""
+        want = canonical_args(args)
+        for r in self.q("SELECT id,argv,args,stdout,exit_code,duration_ms,created_at"
+                        " FROM traces WHERE task_id=? AND tool=? AND exit_code=0"
+                        " AND created_at>=? ORDER BY created_at DESC LIMIT 200",
+                        (task_id, tool, since)):
+            try:
+                got = canonical_args(json.loads(r["args"] or "{}"))
+            except (TypeError, ValueError):
+                continue
+            if got == want:
+                return dict(r)
+        return None
+
+    def recent_intents(self, task_id: str, limit: int = 15) -> list[dict]:
+        return [dict(r) for r in self.q(
+            "SELECT id,summary,status,created_at FROM intents WHERE task_id=?"
+            " ORDER BY created_at DESC LIMIT ?", (task_id, limit))]
 
     def search_traces(self, task_id: str, needle: str, limit: int = 20) -> list[dict]:
         like = f"%{needle}%"

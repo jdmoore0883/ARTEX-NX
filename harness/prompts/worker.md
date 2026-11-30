@@ -9,6 +9,9 @@ so far, and the OUTPUT of your previous tool call (if any). Decide the next sing
 batch of actions. The harness runs your tools and calls you again with results.
 
 ## Available tools (call via the "run_tool" action)
+`flags` (optional) is ONE string of extra command-line options, e.g.
+`"flags":"-p 80,443 -sV"`, never an object. Repeating a call that already ran in
+this task returns its earlier output instead of running it again.
 - nmap{target,flags?}          port/service scan
 - httpx{target,flags?}         http probe / fingerprint
 - nuclei{target,flags?,tags?}  template vuln scan

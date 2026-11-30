@@ -4,6 +4,28 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.40.0 — 2026-11-30
+
+Found by the first live run with a local model (Qwen2.5-0.5B test model): the
+worker re-ran the same `httpx` call over and over, the planner re-dispatched the
+goal verbatim every round, and the model sometimes sent `flags` as an object.
+
+- **Repeat guard** (Settings → Tasks, `PATCH /api/v1/settings/repeat-guard`):
+  within ONE task, a model-proposed tool call identical to one that already ran
+  successfully less than `repeat_window_minutes` ago (default 30; 0 = off) is not
+  run again; the model gets that run's output with a note to try something
+  different. The planner can't re-dispatch an identical intent (case and spacing
+  ignored) inside the window, gets a note when one is skipped, and now sees its
+  recent intents with their status. Re-scans are unaffected: older calls, a new
+  task, failed runs, playbook-rule calls and retests always run.
+- **Malformed tool args refused**: `flags` must be a string or a flat list of
+  plain values, bash `cmd` a string. Anything else is refused before approval
+  or dispatch ("INVALID ARGS: …", fed back to the model) and, independently, by
+  the tool agent. Before, a dict became junk argv words like `{silent:` `True}`
+  (both layers saw the same words, so scope checking was never bypassed).
+- Prompts: the worker is told `flags` is one string; the planner is told not to
+  repeat dispatched intents.
+
 ## 0.39.2 — 2026-11-30
 
 - **Pins filled in** (`scripts/llm-pins.conf`): llama.cpp `b12374` (2026-11-14,

@@ -117,6 +117,19 @@ run blocks polling `tool_approvals` (touching `tasks.updated_at` so it isn't a
 stall) until approved / denied / `approval_timeout_minutes`; a refusal is fed
 back as the (framed) tool result. `run_task` expires stale pending rows.
 
+## Repeat guard + args shape (0.40.0)
+
+`_exec_tool` (source `llm` only) calls `_repeat_tool_result` BEFORE approval:
+`Graph.recent_identical_trace` finds a successful (`exit_code=0`) trace in the
+same task, same tool, `canonical_args` equal, within uisettings
+`repeat_window_minutes`; the call is not run and that output is returned.
+`apply_planner` skips an intent whose normalized summary was dispatched in the
+window and queues a note (`_planner_notes`) for the next planner prompt, which
+also lists recent intents (`_intents_block`). Rules and retests are exempt on
+purpose (re-runs are their job). `tools.args_shape_error` (in `precheck`) and the
+agent's `flags_list` both refuse non-string `flags` / bash `cmd`; keep them in
+sync. Tests: tests/test_repeat_guard.py.
+
 ## Gotchas
 
 - `claude -p --output-format json` wraps the reply in an envelope; `llm.py` reads

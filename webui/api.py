@@ -1130,6 +1130,7 @@ def get_settings():
                "auto_resume_tasks": M._auto_resume_enabled(),
                "approve_tool_calls": s["approve_tool_calls"],
                "approval_timeout_minutes": s["approval_timeout_minutes"],
+               "repeat_window_minutes": s["repeat_window_minutes"],
                "org_logo_url": f"{API_PREFIX}/settings/org/logo" if has_logo else None,
                "auth": {"required": M._auth_required(), "user": M._display_user(),
                         "source": src, "credentials_file": M.AUTH_FILE}})
@@ -1220,6 +1221,19 @@ def update_approval_settings():
     d = body()
     return ok(M.svc_set_approval_settings(d.get("approve_tool_calls"),
                                           d.get("approval_timeout_minutes")))
+
+
+@op("PATCH", "/settings/repeat-guard", "Repeat guard: window for identical tool calls",
+    "Settings", ui=["settings_repeat"], json_body=obj({
+        "repeat_window_minutes": {"type": "integer", "minimum": 0, "maximum": 10080,
+                                  "description": "within one task, an identical "
+                                  "model-proposed tool call (or planner intent) inside "
+                                  "this many minutes is not repeated; 0 = off"}},
+        ["repeat_window_minutes"]))
+def update_repeat_guard():
+    """Applies to the next call, including in a running task. Older calls, other
+    tasks, playbook-rule calls and retests always run."""
+    return ok(M.svc_set_repeat_window(body().get("repeat_window_minutes")))
 
 
 @op("GET", "/approvals", "Tool calls waiting for approval (all tasks)", "Tasks",

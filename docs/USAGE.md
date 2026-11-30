@@ -221,6 +221,15 @@ there if a new template needs more.
   call, or one unanswered for `approval_timeout_minutes` (0 = never), is reported
   back to the model as not run. Calls the scope gate refuses are never put to
   you. It applies from the next tool call, even in a running task.
+- **Repeat guard** (Settings → Tasks, or `PATCH /api/v1/settings/repeat-guard`):
+  within ONE task, a tool call the model repeats with exactly the same tool and
+  args inside `repeat_window_minutes` (default 30; 0 = off) is not run again; the
+  model gets the earlier output instead. The planner likewise can't re-dispatch
+  the same intent in the window, and now sees its recent intents. Older calls (a
+  re-scan), a new task, failed runs, playbook-rule calls and retests always run.
+- **Tool args shape**: `flags` must be one string (or a flat list of strings).
+  A dict or nested list is refused by the harness and the tool agent with
+  "INVALID ARGS", instead of being turned into junk command-line words.
 - **On-box allowlist** (`tool-agent/agent_server.py`): the agent only runs known
   tools; the optional `bash` tool is off by default and, when on, restricted to an
   allowlisted set of binaries with deny rules.

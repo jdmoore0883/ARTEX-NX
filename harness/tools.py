@@ -101,6 +101,31 @@ class ToolAgentClient:
         )
 
 
+def args_shape_error(tool: str, args) -> str:
+    """"" if the args are well-formed, else an INVALID ARGS message for the model.
+    `flags` must be ONE string of extra CLI options or a flat list of plain
+    values; a dict / nested list used to be stringified into junk argv words
+    (e.g. "{silent:" "True}"). bash `cmd` must be a string. The tool agent
+    enforces the same rule (agent_server.flags_list)."""
+    if not isinstance(args, dict):
+        return f"INVALID ARGS: args must be an object, got {type(args).__name__}"
+    if tool == "bash":
+        cmd = args.get("cmd")
+        if cmd is not None and not isinstance(cmd, str):
+            return f"INVALID ARGS: 'cmd' must be a string, got {type(cmd).__name__}"
+        return ""
+    flags = args.get("flags")
+    if flags is None or isinstance(flags, str):
+        return ""
+    if isinstance(flags, list) and all(
+            isinstance(x, (str, int, float)) and not isinstance(x, bool) for x in flags):
+        return ""
+    return ("INVALID ARGS: 'flags' must be a string of extra command-line options "
+            "(e.g. \"-p 80,443\") or a list of strings, not "
+            f"{'a list containing objects/lists/booleans' if isinstance(flags, list) else 'a ' + type(flags).__name__}. "
+            "Not run; resend with flags as a string.")
+
+
 class ToolDispatcher:
     """Scope-aware front door the worker loop uses."""
 
@@ -123,6 +148,9 @@ class ToolDispatcher:
             decision: ScopeDecision = self.scope.check(target)
             if not decision.allowed:
                 return f"SCOPE DENIED: {decision.reason}"
+        bad = args_shape_error(tool, args)
+        if bad:
+            return bad
         # Free-form flags (and a bash cmd) reach argv verbatim: refuse
         # target-adding options and scope-check every destination-like token.
         extra = args.get("cmd") if tool == "bash" else args.get("flags")

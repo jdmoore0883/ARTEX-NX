@@ -154,6 +154,7 @@ curl -s $AUTH -OJ $API/backups/artexnx-backup-20261129-020000-nightly.tar.gz
 | `GET /approvals` | every pending tool call across tasks (`task_id`, `tool`, `args`, `source`) |
 | `GET /tasks/{tid}/approvals` | a task's approvals, newest first (`?status=pending` …) |
 | `POST /tasks/{tid}/approvals/{aid}` | `{"decision": "approve"\|"deny", "note": "…"}`; 409 if already decided/expired |
+| `PATCH /settings/repeat-guard` | `{"repeat_window_minutes": 30}`: within one task, identical model-proposed tool calls / planner intents inside the window are not repeated (0 = off, max 10080). Also in `GET /settings` |
 
 `GET /tasks/{tid}` also returns `llm_backends`: calls and tokens per backend
 (e.g. `local:default`, `claude:default (fallback)`).

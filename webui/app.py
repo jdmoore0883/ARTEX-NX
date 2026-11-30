@@ -632,6 +632,22 @@ def svc_set_approval_settings(mode, timeout_minutes=None) -> dict:
     return {k: s[k] for k in ("approve_tool_calls", "approval_timeout_minutes")}
 
 
+def svc_set_repeat_window(minutes) -> dict:
+    """repeat_window_minutes: within ONE task, an identical model-proposed tool
+    call (or planner intent) inside this window is not repeated; 0 = off.
+    Applies to the next call, including in a running task."""
+    try:
+        m = int(str(minutes).strip())
+    except (TypeError, ValueError):
+        raise ServiceError("repeat_window_minutes must be a whole number")
+    if not 0 <= m <= uisettings.REPEAT_WINDOW_MAX:
+        raise ServiceError(f"repeat_window_minutes must be 0..{uisettings.REPEAT_WINDOW_MAX} (0 = off)")
+    s = uisettings.save_settings(CFG, {"repeat_window_minutes": m})
+    LOG.info("repeat window changed — %s", logkit.kv(
+        minutes=s["repeat_window_minutes"], user=_display_user()))
+    return {"repeat_window_minutes": s["repeat_window_minutes"]}
+
+
 def _ser_approval(a: dict) -> dict:
     try:
         args = json.loads(a.get("args") or "{}")
@@ -1250,6 +1266,12 @@ TIP = {
                            "pending calls). Denied or timed-out calls are reported back "
                            "to the model as not run. Scope checks still apply first: "
                            "an out-of-scope call is refused without asking you."),
+    "repeat_window": ("Within one task, a tool call the model repeats with exactly the "
+                      "same tool and arguments inside this window is not run again: the "
+                      "model gets the earlier output instead. The planner likewise can't "
+                      "re-dispatch the same intent. Anything older than the window, a new "
+                      "task, playbook rules and retests always run, so re-scans still "
+                      "work. 0 = off."),
     "llm_model": ("Installs or switches the local model on this host through the "
                   "updater (the WebUI cannot do it itself): it re-runs the installer "
                   "for the installed branch, downloads and verifies the model, sets "
@@ -4402,6 +4424,15 @@ def settings():
             value="{s['approval_timeout_minutes']}" style="max-width:120px"></div>
         <button class="btn ghost sm">Save</button>
       </form>
+      <form method="post" action="{url_for('settings_repeat')}" class="inline"
+            style="margin-top:10px">
+        <div><label>Don't repeat identical tool calls within (minutes, 0 = off)
+          <span class="hint" title="{TIP['repeat_window']}">?</span></label>
+          <input name="repeat_window_minutes" type="number" min="0"
+            max="{uisettings.REPEAT_WINDOW_MAX}" value="{s['repeat_window_minutes']}"
+            style="max-width:120px"></div>
+        <button class="btn ghost sm">Save</button>
+      </form>
     </div>"""
 
     body = org_card + tasks_card + _reasoner_card() + _update_card() + _backup_card() + f"""
@@ -4931,6 +4962,18 @@ def settings_tasks():
     on = svc_set_auto_resume(request.form.get("auto_resume_tasks") == "1")
     flash("Tasks will be resumed after a restart." if on else
           "Tasks will NOT be resumed after a restart; restart them manually.")
+    return redirect(url_for("settings"))
+
+
+@app.route("/settings/repeat", methods=["POST"])
+def settings_repeat():
+    try:
+        s = svc_set_repeat_window(request.form.get("repeat_window_minutes"))
+    except ServiceError as e:
+        flash(str(e)); return redirect(url_for("settings"))
+    m = s["repeat_window_minutes"]
+    flash(f"Identical tool calls within {m} min in the same task are not repeated."
+          if m else "Repeat guard off: identical tool calls always run.")
     return redirect(url_for("settings"))
 
 

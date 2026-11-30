@@ -119,6 +119,8 @@ class Engine:
         self.cfg_dict = {"db_path": cfg.db_path}   # for uisettings/playbooks/learning
         self.g = Graph(cfg.db_path)
         self._drivers: dict = {}
+        # task_id -> notes for that task's NEXT planner prompt (e.g. a skipped repeat)
+        self._planner_notes: dict[str, list[str]] = {}
 
     def _llm(self, role: str):
         """The reasoning driver for a role (claude | local, per Settings), built
@@ -162,6 +164,20 @@ class Engine:
             return "(no findings yet)"
         return "\n".join(f"- [{f['severity']}/{f['status']}] {f['title']}" for f in fs)
 
+    def _intents_block(self, task_id: str) -> str:
+        rows = self.g.recent_intents(task_id)
+        if not rows:
+            return "(none yet)"
+        t = time.time()
+        return "\n".join(f"- [{r['status']}] {r['summary'][:200]} "
+                         f"({max(0, int((t - r['created_at']) // 60))} min ago)" for r in rows)
+
+    def _planner_notes_block(self, task_id: str) -> str:
+        notes = self._planner_notes.pop(task_id, [])
+        if not notes:
+            return ""
+        return "HARNESS NOTES:\n" + "\n".join(f"- {n}" for n in notes) + "\n"
+
     def _scope_block(self, company_id: str) -> str:
         rows = self.g.list_scope(company_id)
         inc = [r["value"] for r in rows if r["kind"] == "include"]
@@ -195,6 +211,9 @@ class Engine:
 
             OPEN INTENTS (frontier): {self.g.frontier_count(task_id)}
 
+            INTENTS ALREADY DISPATCHED (newest first; do not repeat these):
+            {self._intents_block(task_id)}
+            {self._planner_notes_block(task_id)}
             Decide the next directions. Dispatch 0..N intents, or prove_goal, or done.
         """)
         decision, res = self._llm("planner").decide(system, user)
@@ -202,6 +221,21 @@ class Engine:
                           backend=res.backend)
         self.g.add_spend(task_id, turns=1, tokens=res.input_tokens + res.output_tokens)
         return decision
+
+    def _repeat_intent(self, task_id: str, summary) -> int | None:
+        """Minutes since an identical intent (case/whitespace-insensitive) was
+        dispatched in this task inside the repeat window, else None."""
+        window = self._repeat_window_s()
+        if not window:
+            return None
+        want = " ".join(str(summary).casefold().split())
+        t = time.time()
+        for r in self.g.recent_intents(task_id, limit=200):
+            if t - r["created_at"] > window:
+                break
+            if " ".join(str(r["summary"]).casefold().split()) == want:
+                return max(0, int((t - r["created_at"]) // 60))
+        return None
 
     def apply_planner(self, task_id: str, decision: dict) -> str:
         """Returns 'proved' | 'done' | 'dispatched' | 'idle'. A single bad action
@@ -211,7 +245,17 @@ class Engine:
             t = act.get("type")
             try:
                 if t == "dispatch_intent":
-                    self.g.add_intent(task_id, act.get("summary", "intent"),
+                    summary = act.get("summary", "intent")
+                    dup = self._repeat_intent(task_id, summary)
+                    if dup is not None:            # 0 = less than a minute ago
+                        self._planner_notes.setdefault(task_id, []).append(
+                            f"NOT dispatched (repeat): {str(summary)[:160]!r} was already "
+                            f"dispatched {dup} min ago. Dispatch a different direction, "
+                            "or done if nothing new is worth testing.")
+                        log.info("repeat intent skipped — %s", logkit.kv(
+                            task=task_id[:8], summary=str(summary)[:160], minutes_ago=dup))
+                        continue
+                    self.g.add_intent(task_id, summary,
                                       act.get("detail", ""), act.get("asset_ids"))
                     outcome = "dispatched"
                 elif t == "prove_goal":
@@ -407,6 +451,36 @@ class Engine:
                 log.error("auto-promotion failed — %s", logkit.kv(error=str(e)),
                           exc_info=True)
 
+    def _repeat_window_s(self) -> float:
+        return uisettings.load_settings(self.cfg_dict)["repeat_window_minutes"] * 60
+
+    def _repeat_tool_result(self, task_id: str, intent: dict, tool: str,
+                            args: dict) -> str | None:
+        """Repeat guard (Settings -> repeat window). None = run it. Otherwise the
+        identical call already ran OK in THIS task inside the window: don't run it
+        again, hand the model that run's output. A re-scan later (window passed)
+        or in another task always runs."""
+        window = self._repeat_window_s()
+        if not window or not isinstance(args, dict):
+            return None
+        prev = self.g.recent_identical_trace(task_id, tool, args, time.time() - window)
+        if not prev:
+            return None
+        ago = max(0, int((time.time() - prev["created_at"]) // 60))
+        log.info("repeat tool call skipped — %s", logkit.kv(
+            task=task_id[:8], intent=(intent.get("id") or "")[:8], tool=tool,
+            previous=prev["id"][:8], minutes_ago=ago, args=_args_json(args, 500)))
+        try:
+            argv = " ".join(json.loads(prev["argv"] or "[]"))
+        except (TypeError, ValueError):
+            argv = tool
+        body = (f"TOOL {tool} NOT RUN: this exact call already ran in this task {ago} min "
+                f"ago (repeat window {int(window // 60)} min). Its output is below; "
+                f"use it, or try a DIFFERENT tool or different args.\n"
+                f"$ {argv}\n(exit {prev['exit_code']}, {prev['duration_ms']}ms)\n"
+                f"{(prev['stdout'] or '')[:max(500, self.cfg.tool_output_chars)]}")
+        return frame_untrusted(body) if self.cfg.untrusted_boundary else body
+
     def _await_approval(self, task_id: str, intent: dict, tool: str, args: dict,
                         source: str, dispatcher: ToolDispatcher) -> str | None:
         """Operator approval gate (Settings -> approve tool calls). None = run it;
@@ -451,6 +525,10 @@ class Engine:
                    dispatcher: ToolDispatcher, source: str = "llm") -> str:
         tool = act.get("tool", "")
         args = act.get("args", {}) or {}
+        if source == "llm":
+            repeat = self._repeat_tool_result(task_id, intent, tool, args)
+            if repeat is not None:
+                return repeat
         refused = self._await_approval(task_id, intent, tool, args, source, dispatcher)
         if refused is not None:
             return refused
@@ -477,7 +555,7 @@ class Engine:
         ctx = logkit.kv(task=task_id[:8], tool=tool, exit=result.exit_code,
                         ms=result.duration_ms, argv=" ".join(result.argv))
         if not result.ok:
-            if str(result.error).startswith("SCOPE DENIED"):
+            if str(result.error).startswith(("SCOPE DENIED", "INVALID ARGS")):
                 log.warning("tool blocked — %s", logkit.kv(
                     task=task_id[:8], tool=tool, reason=result.error,
                     args=args_json))

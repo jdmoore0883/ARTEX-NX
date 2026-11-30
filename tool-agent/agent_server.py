@@ -97,10 +97,16 @@ FLAG_TARGET_OPTS = {
 
 def flags_list(args: dict, tool: str = "") -> list[str]:
     raw = args.get("flags", "")
+    # Same rule as the harness (tools.args_shape_error): one string, or a flat
+    # list of plain values. Never stringify a dict / nested list into argv.
     if isinstance(raw, list):
+        if not all(isinstance(x, (str, int, float)) and not isinstance(x, bool) for x in raw):
+            raise ValueError("flags must be a string or a list of strings")
         toks = [str(x) for x in raw]
+    elif raw is None or isinstance(raw, str):
+        toks = shlex.split(raw) if raw else []
     else:
-        toks = shlex.split(str(raw)) if raw else []
+        raise ValueError(f"flags must be a string or a list of strings, not {type(raw).__name__}")
     denied = FLAG_TARGET_OPTS.get(tool, set())
     for tok in toks:
         if tok.startswith("-") and tok.split("=", 1)[0] in denied:
@@ -210,7 +216,10 @@ def build_argv(tool: str, args: dict) -> tuple[list[str], dict | None]:
     if tool == "bash":
         if not ALLOW_BASH:
             raise PermissionError("bash tool disabled (set ARTEXNX_ALLOW_BASH=1)")
-        cmd = str(args.get("cmd", "")).strip()
+        cmd = args.get("cmd", "")
+        if not isinstance(cmd, str):
+            raise ValueError("cmd must be a string")
+        cmd = cmd.strip()
         low = cmd.lower()
         for bad in BASH_DENY_SUBSTR:
             if bad in low:

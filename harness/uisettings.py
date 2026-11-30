@@ -41,7 +41,15 @@ DEFAULTS = {
     # off | llm (calls the MODEL proposed) | all (also playbook-rule calls)
     "approve_tool_calls": "off",
     "approval_timeout_minutes": 60,       # unanswered -> denied; 0 = wait forever
+    # ----- Repeat guard (within ONE task) -----
+    # An identical model-proposed tool call (same tool + args) that already ran
+    # OK in this task less than this many minutes ago is not re-run (the earlier
+    # output is returned), and an identical planner intent is not re-dispatched.
+    # Older calls, other tasks, playbook rules and retests always run. 0 = off.
+    "repeat_window_minutes": 30,
 }
+
+REPEAT_WINDOW_MAX = 10_080   # one week
 
 APPROVAL_MODES = ("off", "llm", "all")
 
@@ -91,6 +99,10 @@ def load_settings(cfg: dict) -> dict:
         s["approval_timeout_minutes"] = max(0, min(10_080, int(s["approval_timeout_minutes"])))
     except (TypeError, ValueError):
         s["approval_timeout_minutes"] = 60
+    try:
+        s["repeat_window_minutes"] = max(0, min(REPEAT_WINDOW_MAX, int(s["repeat_window_minutes"])))
+    except (TypeError, ValueError):
+        s["repeat_window_minutes"] = 30
     s = sanitize_pb(s)
     return s
 
