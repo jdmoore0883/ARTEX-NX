@@ -87,6 +87,14 @@ prints the plan.
 | 8 GB or less | **Claude** (the `claude` CLI on your subscription) |
 | more than 8 GB | **Local model** on this host (llama.cpp `llama-server`, Bimo-7B-CyberAgent) |
 
+The default local model is **Bimo-7B-CyberAgent**
+([upstream model card](https://huggingface.co/iBimo-o/Bimo-7B-CyberAgent),
+Apache-2.0), a 7B security-tuned model trained for tool calling. It is much smaller
+than Claude, and its own card warns that it can invent CVEs, versions and flags.
+ARTEX-NX's scope gate, tool allowlist, flag checks and retester apply to it as to
+any reasoner. You may also want **Settings → Tasks → Approve each tool call**,
+or Claude as the planner with local workers (Settings → Reasoner).
+
 With the local model, the installer adds an `artexnx-llm` service. It runs as
 its own locked-down system user, listens on `127.0.0.1:8798`, and needs a bearer
 token from `<prefix>/llm/api-key`. The installer:

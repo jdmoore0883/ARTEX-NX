@@ -4,6 +4,12 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.39.1 — 2026-11-29
+
+- Docs: INSTALL links the upstream Bimo-7B-CyberAgent model card and summarizes
+  its limits (a small model that can invent CVEs and flags), with pointers to
+  tool-call approval and a Claude planner + local workers setup.
+
 ## 0.39.0 — 2026-11-29
 
 - **Approve each tool call** (operator's choice; Settings → Tasks and
