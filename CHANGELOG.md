@@ -4,6 +4,33 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.34.0 — 2026-11-29
+
+- **New `api-probe` tool + `api-recon` playbook pack.** Discovers API
+  documentation an app has left reachable and parses the endpoint list out of it.
+  Reimplements (from scratch, stdlib-only) the fingerprint ideas from
+  [APIKit](https://github.com/API-Security/APIKit): Swagger/OpenAPI, Spring Boot
+  Actuator, GraphQL introspection, SOAP/WSDL and REST/WADL, each matched on a
+  *content signature* (not just a 200). Args: `{target}` (an in-scope URL/host).
+  Output lists each exposed doc, the endpoints/operations parsed from it, and any
+  sensitive Actuator endpoints (`env`, `heapdump`, `jolokia`, …); the most
+  significant hit's request/response is returned as `traffic` so a finding can
+  bind to evidence. Framed untrusted like every tool result.
+- **Scope stays enforced (invariant 2).** `api-probe` is a `TARGETED_TOOLS` entry,
+  so its `target` passes the same `ScopeGate.check()` as any host. The probe only
+  requests paths on that one in-scope origin, never follows redirects (a 3xx to
+  another host is not fetched), and never fetches a URL named *inside* a spec
+  (those often point off-host). It also does **not** auto-send requests to the
+  endpoints it finds — exercising one (including unauthenticated-access checks) is
+  a separate, scope-gated worker decision, so it can't silently hit a write
+  endpoint. Request volume is bounded (one origin, fixed candidate-path list).
+- The `api-recon` default pack fans `api-probe` out over every in-scope
+  `http`/`https` service. `worker.md` gained guidance: turn a hit into `endpoint`
+  assets and into findings (exposed Actuator severity-by-leak; GraphQL
+  introspection), and test endpoints for missing auth only with read-only methods.
+- Implemented stdlib-only in `tool-agent/agent_server.py` (like `tls-cert`), so it
+  needs no new binary on the tools host. Tests: `tests/test_api_probe.py`.
+
 ## 0.33.0 — 2026-11-29
 
 - **New `github-dork` tool + `secrets-recon` playbook pack.** Searches public

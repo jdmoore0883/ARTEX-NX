@@ -35,7 +35,10 @@ import shlex
 import shutil
 import subprocess
 import time
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 
 
 def _version() -> str:
@@ -221,6 +224,318 @@ def parse_curl_evidence(stdout: str, spec: dict) -> dict:
     return out
 
 
+# ===================== api-probe: exposed-API-doc discovery =====================
+# Finds API documentation an app has left reachable and parses the endpoint list
+# out of it. Reimplemented from scratch (stdlib only) from the fingerprint ideas
+# in APIKit (github.com/API-Security/APIKit): Swagger/OpenAPI, Spring Boot
+# Actuator, GraphQL introspection, SOAP/WSDL, REST/WADL.
+#
+# Safety (invariant 2 — scope stays enforced):
+#   * Probes ONLY the in-scope host:port the harness already scope-gated. Every
+#     candidate URL is built from that origin; a request whose host drifts is
+#     dropped.
+#   * Never follows redirects (a 3xx to another host must not be fetched) and
+#     never fetches a URL named *inside* a spec (those often point at other
+#     hosts / servers). Discovered endpoints are REPORTED as text only.
+#   * Does NOT auto-send requests to the endpoints it finds. Exercising them
+#     (incl. unauthenticated-access checks) is a separate, scope-gated worker
+#     decision, so it cannot silently hit a write endpoint.
+API_PROBE_UA = "artexnx-api-probe"
+API_PROBE_TIMEOUT = 15             # seconds per request
+API_PROBE_MAX_ENDPOINTS = 300      # cap on endpoints reported per match
+API_PROBE_MAX_BODY = 2_000_000     # bytes read per document
+
+# Sensitive Spring Boot Actuator endpoints worth calling out in the summary so
+# the model can set an appropriate finding severity.
+ACTUATOR_SENSITIVE = {
+    "env", "heapdump", "threaddump", "jolokia", "configprops", "beans",
+    "mappings", "trace", "httptrace", "loggers", "shutdown", "sessions",
+    "liquibase", "flyway", "metrics", "scheduledtasks", "caches", "conditions",
+    "startup", "quartz", "integrationgraph",
+}
+
+# Candidate documentation locations by technology. Kept bounded on purpose.
+_SWAGGER_PATHS = ["/v3/api-docs", "/v2/api-docs", "/openapi.json", "/swagger.json",
+                  "/swagger/v1/swagger.json", "/api-docs", "/swagger-resources",
+                  "/api/swagger.json", "/openapi.yaml", "/openapi.yml"]
+_ACTUATOR_PATHS = ["/actuator", "/actuator/mappings", "/mappings", "/actuator/health"]
+_GRAPHQL_PATHS = ["/graphql", "/api/graphql", "/v1/graphql", "/query", "/graphiql"]
+_WSDL_PATHS = ["/?wsdl", "/?singleWsdl"]
+_WADL_PATHS = ["/application.wadl"]
+
+# Minimal introspection query (presence of data.__schema confirms GraphQL); the
+# richer one pulls operation names.
+_GQL_PING = '{"query":"{__schema{queryType{name}}}"}'
+_GQL_INTROSPECT = ('{"query":"{__schema{queryType{fields{name}} '
+                   'mutationType{fields{name}}}}"}')
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Return 3xx responses as-is instead of following them (an off-host redirect
+    must never be fetched)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_API_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def _api_get(url: str, method: str = "GET", body: str | None = None) -> dict:
+    """One bounded HTTP request to an in-scope URL. Never follows redirects."""
+    data = body.encode() if body is not None else None
+    headers = {"User-Agent": API_PROBE_UA, "Accept": "*/*"}
+    if method == "POST":
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        resp = _API_OPENER.open(req, timeout=API_PROBE_TIMEOUT)
+    except urllib.error.HTTPError as e:   # 4xx/5xx still carry a body we can read
+        resp = e
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        return {"ok": False, "status": 0, "headers": {}, "body": "",
+                "error": str(getattr(e, "reason", e))}
+    try:
+        raw = resp.read(API_PROBE_MAX_BODY)
+    except OSError as e:
+        return {"ok": False, "status": 0, "headers": {}, "body": "", "error": str(e)}
+    finally:
+        resp.close()
+    hdrs = {k.lower(): v for k, v in dict(getattr(resp, "headers", {}) or {}).items()}
+    return {"ok": True, "status": int(getattr(resp, "status", 0) or 0),
+            "headers": hdrs, "body": raw.decode("utf-8", "replace"), "error": ""}
+
+
+def _api_base(target: str) -> str:
+    """Normalise a target to a single scheme://host[:port] origin. If no scheme is
+    given, default to https (probing one origin keeps request volume bounded and
+    every request on the one scope-checked host)."""
+    t = (target or "").strip()
+    sp = urlsplit(t if "://" in t else "https://" + t)
+    scheme = sp.scheme or "https"
+    netloc = sp.netloc or sp.path.split("/", 1)[0]
+    return f"{scheme}://{netloc}" if netloc else ""
+
+
+def _json_or_none(body: str):
+    try:
+        return json.loads(body)
+    except (ValueError, TypeError):
+        return None
+
+
+def extract_openapi_paths(body: str) -> list[str]:
+    """Endpoint paths from an OpenAPI/Swagger document (JSON fully parsed; YAML by
+    a conservative key regex, since the agent is stdlib-only)."""
+    doc = _json_or_none(body)
+    if isinstance(doc, dict) and isinstance(doc.get("paths"), dict):
+        return [p for p in doc["paths"] if isinstance(p, str)]
+    # YAML fallback: top-level-ish "  /path:" keys under a paths: block.
+    out, in_paths = [], False
+    for line in body.splitlines():
+        if re.match(r"^\s*paths\s*:\s*$", line):
+            in_paths = True
+            continue
+        if in_paths:
+            if re.match(r"^\S", line):      # dedented back to another top key
+                in_paths = False
+                continue
+            m = re.match(r"^\s+(/[^\s:'\"]*)\s*:", line)
+            if m:
+                out.append(m.group(1))
+    return out
+
+
+def extract_actuator_paths(body: str) -> list[str]:
+    """Endpoint paths from an Actuator /actuator or /mappings body."""
+    doc = _json_or_none(body)
+    out: list[str] = []
+    if isinstance(doc, dict):
+        links = doc.get("_links")
+        if isinstance(links, dict):            # Spring Boot 2.x /actuator
+            for v in links.values():
+                if isinstance(v, dict) and isinstance(v.get("href"), str):
+                    path = urlsplit(v["href"]).path
+                    if "{" not in path:
+                        out.append(path)
+            if out:
+                return out
+    # Fallback / Spring 1.x /mappings: pull quoted "/paths" from the raw body.
+    for m in re.finditer(r'"(/[A-Za-z0-9_./*{}-]*)"', body):
+        p = m.group(1)
+        if "{" not in p and p not in out:
+            out.append(p)
+    return out
+
+
+def parse_graphql_introspection(body: str) -> list[str]:
+    """Operation names (queries + mutations) from an introspection response."""
+    doc = _json_or_none(body)
+    out: list[str] = []
+    schema = (doc or {}).get("data", {}).get("__schema") if isinstance(doc, dict) else None
+    if not isinstance(schema, dict):
+        return out
+    for key, prefix in (("queryType", "query"), ("mutationType", "mutation")):
+        t = schema.get(key)
+        if isinstance(t, dict) and isinstance(t.get("fields"), list):
+            for fld in t["fields"]:
+                if isinstance(fld, dict) and isinstance(fld.get("name"), str):
+                    out.append(f"{prefix} {fld['name']}")
+    return out
+
+
+def extract_wsdl_operations(body: str) -> list[str]:
+    """Operation names from a SOAP WSDL document."""
+    return [m.group(1) for m in
+            re.finditer(r'<(?:\w+:)?operation[^>]*\bname=["\']([^"\']+)["\']', body)]
+
+
+def extract_wadl_paths(body: str) -> list[str]:
+    """Resource paths from a REST WADL document."""
+    return [m.group(1) for m in
+            re.finditer(r'<(?:\w+:)?resource[^>]*\bpath=["\']([^"\']+)["\']', body)]
+
+
+def _looks_openapi(body: str) -> bool:
+    doc = _json_or_none(body)
+    if isinstance(doc, dict) and (doc.get("swagger") or doc.get("openapi")
+                                  or "paths" in doc):
+        return True
+    if isinstance(doc, list):   # /swagger-resources -> [{"location": "..."}]
+        return any(isinstance(x, dict) and "location" in x for x in doc)
+    return bool(re.search(r"^\s*(swagger|openapi)\s*:", body, re.MULTILINE))
+
+
+def _looks_actuator(body: str) -> bool:
+    doc = _json_or_none(body)
+    if isinstance(doc, dict):
+        return ("_links" in doc or "contexts" in doc
+                or "/**/favicon.ico" in doc)
+    return False
+
+
+def _looks_wsdl(body: str) -> bool:
+    return bool(re.search(r"<(?:\w+:)?definitions[^>]*wsdl", body)
+                or "http://schemas.xmlsoap.org/wsdl" in body)
+
+
+def _looks_wadl(body: str) -> bool:
+    return "wadl" in body and "<application" in body
+
+
+def _graphql_confirmed(body: str) -> bool:
+    doc = _json_or_none(body)
+    return isinstance(doc, dict) and isinstance(doc.get("data"), dict) \
+        and "__schema" in doc["data"]
+
+
+def _actuator_severity_note(paths: list[str]) -> list[str]:
+    hits = []
+    for p in paths:
+        leaf = p.rstrip("/").rsplit("/", 1)[-1].lower()
+        if leaf in ACTUATOR_SENSITIVE and leaf not in hits:
+            hits.append(leaf)
+    return hits
+
+
+def _api_probe(target: str) -> dict:
+    """Probe one in-scope origin for exposed API documentation."""
+    start = time.time()
+
+    def dur() -> int:
+        return int((time.time() - start) * 1000)
+
+    base = _api_base(target)
+    if not base:
+        return {"ok": False, "error": "missing/unparseable target", "argv": [],
+                "stdout": "", "stderr": "", "exit_code": -1, "duration_ms": 0}
+    base_host = urlsplit(base).hostname
+
+    checked = 0
+    matches: list[dict] = []       # each: type, url, status, endpoints, sensitive
+    primary_traffic: dict | None = None
+
+    def record(mtype, url, status, endpoints, body, req_method="GET",
+               req_body="", resp_headers=None):
+        nonlocal primary_traffic
+        endpoints = endpoints[:API_PROBE_MAX_ENDPOINTS]
+        entry = {"type": mtype, "url": url, "status": status,
+                 "endpoints": endpoints,
+                 "sensitive": _actuator_severity_note(endpoints) if mtype == "SpringBootActuator" else []}
+        matches.append(entry)
+        # Keep the most useful hit's request/response as finding evidence.
+        rank = {"SpringBootActuator": 5, "OpenAPI-Swagger": 4, "GraphQL": 3,
+                "SOAP-WSDL": 2, "REST-WADL": 1}
+        if primary_traffic is None or \
+                rank.get(mtype, 0) > rank.get(primary_traffic.get("_type"), 0):
+            primary_traffic = {
+                "_type": mtype, "method": req_method, "url": url,
+                "req_headers": {"User-Agent": API_PROBE_UA},
+                "req_body": req_body, "status_code": status,
+                "resp_headers": resp_headers or {},
+                "resp_body": body[:262144]}
+
+    def probe(path, extractor, confirm, mtype):
+        nonlocal checked
+        url = base + path
+        if urlsplit(url).hostname != base_host:   # never drift off the scoped host
+            return
+        checked += 1
+        r = _api_get(url)
+        if not r["ok"] or r["status"] != 200 or not confirm(r["body"]):
+            return
+        record(mtype, url, r["status"], extractor(r["body"]), r["body"],
+               resp_headers=r["headers"])
+
+    for p in _SWAGGER_PATHS:
+        probe(p, extract_openapi_paths, _looks_openapi, "OpenAPI-Swagger")
+    for p in _ACTUATOR_PATHS:
+        probe(p, extract_actuator_paths, _looks_actuator, "SpringBootActuator")
+    for p in _WSDL_PATHS:
+        probe(p, extract_wsdl_operations, _looks_wsdl, "SOAP-WSDL")
+    for p in _WADL_PATHS:
+        probe(p, extract_wadl_paths, _looks_wadl, "REST-WADL")
+    for p in _GRAPHQL_PATHS:
+        url = base + p
+        if urlsplit(url).hostname != base_host:
+            continue
+        checked += 1
+        r = _api_get(url, method="POST", body=_GQL_PING)
+        if not r["ok"] or r["status"] != 200 or not _graphql_confirmed(r["body"]):
+            continue
+        r2 = _api_get(url, method="POST", body=_GQL_INTROSPECT)
+        checked += 1
+        ops = parse_graphql_introspection(r2["body"]) if r2["ok"] else []
+        record("GraphQL", url, r["status"], ops,
+               r2["body"] if r2["ok"] else r["body"],
+               req_method="POST", req_body=_GQL_INTROSPECT,
+               resp_headers=(r2["headers"] if r2["ok"] else r["headers"]))
+
+    # Build the summary the model reads.
+    lines = [f"api-probe target: {base}", f"paths checked: {checked}",
+             f"api documentation found: {len(matches)}", ""]
+    for m in matches:
+        lines.append(f"[{m['type']}] {m['url']}  (HTTP {m['status']})")
+        lines.append(f"    endpoints/operations parsed: {len(m['endpoints'])}")
+        if m["sensitive"]:
+            lines.append(f"    SENSITIVE actuator endpoints exposed: "
+                         f"{', '.join(m['sensitive'])}")
+        for ep in m["endpoints"][:50]:
+            lines.append(f"      - {ep}")
+        if len(m["endpoints"]) > 50:
+            lines.append(f"      ... (+{len(m['endpoints']) - 50} more)")
+        lines.append("")
+    if not matches:
+        lines.append("(no exposed API documentation matched on this origin)")
+
+    result = {"ok": True, "argv": ["api-probe", base], "stdout": "\n".join(lines),
+              "stderr": "", "exit_code": 0, "duration_ms": dur(), "error": ""}
+    if primary_traffic is not None:
+        primary_traffic.pop("_type", None)
+        result["traffic"] = primary_traffic
+    return result
+
+
 def _host_port(target: str, default_port: int = 443) -> tuple[str, int]:
     """Pull host + port out of a URL, host:port, or bare host."""
     t = (target or "").strip()
@@ -283,6 +598,12 @@ def _fetch_tls_cert(host: str, port: int) -> dict:
 
 
 def run_tool(tool: str, args: dict) -> dict:
+    if tool == "api-probe":
+        target = str(args.get("target", "")).strip()
+        if not target:
+            return {"ok": False, "error": "missing target", "argv": [], "stdout": "",
+                    "stderr": "", "exit_code": -1, "duration_ms": 0}
+        return _api_probe(target)
     if tool == "tls-cert":
         host, port = _host_port(str(args.get("target", "")), 443)
         raw_port = args.get("port")
@@ -330,7 +651,7 @@ def run_tool(tool: str, args: dict) -> dict:
 
 AVAILABLE_TOOLS = ["nmap", "httpx", "nuclei", "katana", "ffuf", "dalfox",
                    "sqlmap", "curl", "subfinder", "whatweb", "dig",
-                   "tls-cert", "github-dork"] + (["bash"] if ALLOW_BASH else [])
+                   "tls-cert", "github-dork", "api-probe"] + (["bash"] if ALLOW_BASH else [])
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -358,8 +679,10 @@ class Handler(BaseHTTPRequestHandler):
             if not self._auth_ok():
                 return self._send(401, {"error": "unauthorized"})
             # tls-cert isn't a binary of its own — it's available when openssl is.
+            # api-probe is pure-stdlib (urllib), so it's always available.
             installed = [t for t in AVAILABLE_TOOLS
                          if t == "bash"
+                         or t == "api-probe"
                          or (t == "tls-cert" and shutil.which("openssl"))
                          or shutil.which(t)]
             return self._send(200, {"ok": True, "version": VERSION, "tools": installed,

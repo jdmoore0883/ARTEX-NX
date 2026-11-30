@@ -33,6 +33,7 @@ TOOL_CATALOGUE = {
     "dig":     "DNS lookup (A/AAAA/CNAME/MX/TXT/NS/...). args: {target, type?, flags?}",
     "tls-cert": "Fetch & parse the TLS certificate (subject/issuer/validity/SANs). args: {target, port?}",
     "github-dork": "Search public GitHub code for leaked secrets referencing an in-scope domain (discovery only; does NOT validate found keys). args: {target (in-scope domain), pattern? (GitHub search qualifier/term, e.g. filename:.env), limit?}",
+    "api-probe": "Discover exposed API documentation on an in-scope host (Swagger/OpenAPI, Spring Boot Actuator, GraphQL introspection, SOAP/WSDL, REST/WADL) and parse out the endpoint/operation list. Probes the given origin only; never follows redirects or auto-sends to discovered endpoints. args: {target (in-scope URL/host)}",
     "bash":    "Guarded shell command on the tools host (allowlisted binaries only). args: {cmd}",
 }
 
@@ -41,7 +42,7 @@ TOOL_CATALOGUE = {
 # the worker may only dork for the client's own identifiers.
 TARGETED_TOOLS = {"nmap", "httpx", "nuclei", "katana", "ffuf", "dalfox",
                   "sqlmap", "curl", "subfinder", "whatweb", "dig", "tls-cert",
-                  "github-dork"}
+                  "github-dork", "api-probe"}
 
 
 @dataclass
