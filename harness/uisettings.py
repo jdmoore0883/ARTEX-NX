@@ -37,7 +37,13 @@ DEFAULTS = {
     # Local model down/unreachable: pause the task (default) or retry the call on
     # Claude (sends that prompt, incl. target data, to Anthropic; logged).
     "llm_unavailable_action": "pause",    # pause | fallback_claude
+    # ----- Operator approval of tool calls -----
+    # off | llm (calls the MODEL proposed) | all (also playbook-rule calls)
+    "approve_tool_calls": "off",
+    "approval_timeout_minutes": 60,       # unanswered -> denied; 0 = wait forever
 }
+
+APPROVAL_MODES = ("off", "llm", "all")
 
 REASONER_KEYS = ("reasoner", "reasoner_planner", "reasoner_worker", "reasoner_retester")
 
@@ -79,6 +85,12 @@ def load_settings(cfg: dict) -> dict:
             s[k] = ""
     if s.get("llm_unavailable_action") not in ("pause", "fallback_claude"):
         s["llm_unavailable_action"] = "pause"
+    if s.get("approve_tool_calls") not in APPROVAL_MODES:
+        s["approve_tool_calls"] = "off"
+    try:
+        s["approval_timeout_minutes"] = max(0, min(10_080, int(s["approval_timeout_minutes"])))
+    except (TypeError, ValueError):
+        s["approval_timeout_minutes"] = 60
     s = sanitize_pb(s)
     return s
 

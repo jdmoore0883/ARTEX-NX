@@ -19,6 +19,7 @@ import json
 import os
 import sys
 import textwrap
+import time
 import uuid
 from dataclasses import dataclass, field
 
@@ -64,6 +65,10 @@ def _log(msg: str):
     # Console (journald) + the structured file log at INFO.
     print(f"[artex-nx] {msg}", flush=True)
     log.info(msg)
+
+
+# How often a run waiting for an operator's approval re-reads the decision.
+APPROVAL_POLL_SECONDS = float(os.environ.get("ARTEXNX_APPROVAL_POLL_SECONDS", "1"))
 
 
 def _pause_hint(e: Exception) -> str:
@@ -263,7 +268,8 @@ class Engine:
                     meta = decision["_meta"]
                     self.g.record_exec(task_id, meta["fingerprint"], "rule", intent["id"])
                     act = decision["actions"][0]
-                    last_output = self._exec_tool(task_id, intent, act, dispatcher)
+                    last_output = self._exec_tool(task_id, intent, act, dispatcher,
+                                                  source="rule")
                     scope_block = 1 if "SCOPE DENIED" in last_output else 0
                     est = self.g.avg_llm_tokens(meta["signature"])
                     last_obs_id = self.g.record_observation(
@@ -401,10 +407,53 @@ class Engine:
                 log.error("auto-promotion failed — %s", logkit.kv(error=str(e)),
                           exc_info=True)
 
+    def _await_approval(self, task_id: str, intent: dict, tool: str, args: dict,
+                        source: str, dispatcher: ToolDispatcher) -> str | None:
+        """Operator approval gate (Settings -> approve tool calls). None = run it;
+        else the refusal text fed back as the tool result. Calls the harness would
+        refuse anyway (scope, unknown tool) are never put to the operator."""
+        s = uisettings.load_settings(self.cfg_dict)
+        mode = s["approve_tool_calls"]
+        if mode == "off" or (mode == "llm" and source == "rule"):
+            return None
+        if dispatcher.precheck(tool, args):
+            return None                    # dispatch() refuses + records it as usual
+        aid = self.g.add_approval(task_id, intent.get("id"), tool, args, source)
+        _log(f"waiting for operator approval of {tool} ({aid[:8]})")
+        log.info("tool call awaiting approval — %s", logkit.kv(
+            task=task_id[:8], approval=aid[:8], tool=tool, source=source,
+            args=_args_json(args, 500)))
+        timeout = s["approval_timeout_minutes"] * 60
+        start = time.monotonic()
+        while True:
+            a = self.g.get_approval(aid) or {}
+            if a.get("status") == "approved":
+                _log(f"tool call {aid[:8]} approved by {a.get('decided_by') or 'operator'}")
+                return None
+            if a.get("status") in ("denied", "expired"):
+                break
+            if timeout and time.monotonic() - start > timeout:
+                self.g.decide_approval(aid, "expired", "no decision within "
+                                       f"{s['approval_timeout_minutes']} min", "timeout")
+                a = self.g.get_approval(aid) or a
+                break
+            self.g.touch_task(task_id)     # waiting is not a stall
+            time.sleep(APPROVAL_POLL_SECONDS)
+        why = a.get("note") or ("timed out" if a.get("status") == "expired" else "")
+        log.warning("tool call not approved — %s", logkit.kv(
+            task=task_id[:8], approval=aid[:8], tool=tool, status=a.get("status"),
+            note=why))
+        body = (f"TOOL {tool} NOT RUN: the operator {a.get('status', 'denied')} this call"
+                f"{': ' + why if why else ''}. Choose a different approach.")
+        return frame_untrusted(body) if self.cfg.untrusted_boundary else body
+
     def _exec_tool(self, task_id: str, intent: dict, act: dict,
-                   dispatcher: ToolDispatcher) -> str:
+                   dispatcher: ToolDispatcher, source: str = "llm") -> str:
         tool = act.get("tool", "")
         args = act.get("args", {}) or {}
+        refused = self._await_approval(task_id, intent, tool, args, source, dispatcher)
+        if refused is not None:
+            return refused
         task = self.g.get_task(task_id)
         cid = task["company_id"] if task else None
         scfg = {"db_path": self.cfg.db_path}
@@ -491,7 +540,7 @@ class Engine:
             for act in decision.get("actions", []):
                 if act.get("type") == "run_tool":
                     last_output = self._exec_tool(task_id, {"id": finding["intent_id"]},
-                                                  act, dispatcher)
+                                                  act, dispatcher, source="retester")
                 elif act.get("type") == "record_finding_retest_result":
                     rid = self.g.add_retest(finding_id, act.get("result", "cannot_confirm"),
                                             act.get("note", ""))
@@ -505,6 +554,8 @@ class Engine:
             raise ValueError("no such task")
         _log(f"starting task {task_id[:8]} — goal: {task['goal']!r}")
         self.g.set_task_status(task_id, "running")
+        # Approvals still pending from an earlier, cut-off run can never be acted on.
+        self.g.expire_pending_approvals(task_id)
 
         # Preflight: tool agent reachable?
         try:

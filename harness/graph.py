@@ -183,6 +183,22 @@ CREATE TABLE IF NOT EXISTS llm_calls (
     backend     TEXT DEFAULT ''
 );
 
+-- operator approval of individual tool calls (Settings -> approve tool calls)
+CREATE TABLE IF NOT EXISTS tool_approvals (
+    id          TEXT PRIMARY KEY,
+    task_id     TEXT REFERENCES tasks(id) ON DELETE CASCADE,
+    intent_id   TEXT,
+    tool        TEXT NOT NULL,
+    args        TEXT DEFAULT '{}',
+    source      TEXT DEFAULT 'llm',        -- llm | rule | retester
+    status      TEXT DEFAULT 'pending',    -- pending | approved | denied | expired
+    note        TEXT DEFAULT '',
+    decided_by  TEXT DEFAULT '',
+    created_at  REAL NOT NULL,
+    decided_at  REAL
+);
+CREATE INDEX IF NOT EXISTS idx_tool_approvals_task ON tool_approvals(task_id, status);
+
 -- retest results for the retester loop
 CREATE TABLE IF NOT EXISTS retests (
     id          TEXT PRIMARY KEY,
@@ -721,6 +737,55 @@ class Graph:
                       "cost_usd,created_at,backend) VALUES(?,?,?,?,?,?,?,?)",
                       (_id(), task_id, role, input_tokens, output_tokens, cost_usd, now(),
                        backend))
+
+    def touch_task(self, task_id: str) -> None:
+        """Mark activity (e.g. while waiting for an operator) so it isn't a stall."""
+        with self.tx() as c:
+            c.execute("UPDATE tasks SET updated_at=? WHERE id=?", (now(), task_id))
+
+    # ------- tool-call approvals -------
+    def add_approval(self, task_id: str, intent_id: str | None, tool: str, args: dict,
+                     source: str = "llm") -> str:
+        aid = _id()
+        with self.tx() as c:
+            c.execute("INSERT INTO tool_approvals(id,task_id,intent_id,tool,args,source,"
+                      "created_at) VALUES(?,?,?,?,?,?,?)",
+                      (aid, task_id, intent_id, tool,
+                       json.dumps(args, sort_keys=True, default=str), source, now()))
+        return aid
+
+    def get_approval(self, aid: str) -> dict | None:
+        r = self._conn.execute("SELECT * FROM tool_approvals WHERE id=?", (aid,)).fetchone()
+        return dict(r) if r else None
+
+    def list_approvals(self, task_id: str | None = None, status: str | None = None,
+                       limit: int = 200) -> list[dict]:
+        q, a = "SELECT * FROM tool_approvals WHERE 1=1", []
+        if task_id:
+            q += " AND task_id=?"; a.append(task_id)
+        if status:
+            q += " AND status=?"; a.append(status)
+        q += " ORDER BY created_at DESC LIMIT ?"; a.append(int(limit))
+        return [dict(r) for r in self._conn.execute(q, a).fetchall()]
+
+    def decide_approval(self, aid: str, status: str, note: str = "", by: str = "") -> bool:
+        """Settle a PENDING approval. False if it was already decided/expired."""
+        if status not in ("approved", "denied", "expired"):
+            raise ValueError(f"bad approval status {status!r}")
+        with self.tx() as c:
+            cur = c.execute("UPDATE tool_approvals SET status=?, note=?, decided_by=?,"
+                            " decided_at=? WHERE id=? AND status='pending'",
+                            (status, note[:500], by[:64], now(), aid))
+            return (cur.rowcount or 0) > 0
+
+    def expire_pending_approvals(self, task_id: str | None = None) -> int:
+        q = ("UPDATE tool_approvals SET status='expired', note='run ended before a "
+             "decision', decided_at=? WHERE status='pending'")
+        a: list = [now()]
+        if task_id:
+            q += " AND task_id=?"; a.append(task_id)
+        with self.tx() as c:
+            return c.execute(q, a).rowcount or 0
 
     def llm_backend_summary(self, task_id: str) -> list[dict]:
         """Calls/tokens per reasoning backend for a task (e.g. claude vs local)."""

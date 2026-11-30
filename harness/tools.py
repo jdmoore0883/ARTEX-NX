@@ -108,28 +108,34 @@ class ToolDispatcher:
         self.agent = agent
         self.scope = scope
 
-    def dispatch(self, tool: str, args: dict) -> ToolResult:
+    def precheck(self, tool: str, args: dict) -> str:
+        """Every harness-side refusal, without running anything: "" if the call
+        may go to the agent, else the error. Used by dispatch() and BEFORE asking
+        the operator to approve a call (never ask about a call that would be
+        refused anyway)."""
         if tool not in TOOL_CATALOGUE:
-            return ToolResult(False, tool, [], "", "", -1, 0,
-                              error=f"unknown tool {tool!r}")
+            return f"unknown tool {tool!r}"
         # scope enforcement for targeted tools
         if tool in TARGETED_TOOLS:
             target = str(args.get("target", "")).strip()
             if not target:
-                return ToolResult(False, tool, [], "", "", -1, 0,
-                                  error="missing target")
+                return "missing target"
             decision: ScopeDecision = self.scope.check(target)
             if not decision.allowed:
-                return ToolResult(False, tool, [], "", "", -1, 0,
-                                  error=f"SCOPE DENIED: {decision.reason}")
+                return f"SCOPE DENIED: {decision.reason}"
         # Free-form flags (and a bash cmd) reach argv verbatim: refuse
         # target-adding options and scope-check every destination-like token.
         extra = args.get("cmd") if tool == "bash" else args.get("flags")
         if extra:
             decision = self.scope.check_flags(tool, extra)
             if not decision.allowed:
-                return ToolResult(False, tool, [], "", "", -1, 0,
-                                  error=f"SCOPE DENIED: {decision.reason}")
+                return f"SCOPE DENIED: {decision.reason}"
+        return ""
+
+    def dispatch(self, tool: str, args: dict) -> ToolResult:
+        err = self.precheck(tool, args)
+        if err:
+            return ToolResult(False, tool, [], "", "", -1, 0, error=err)
         # Hand the tool the exclusions it can actually use (suitable types only).
         suitable = self.scope.tool_exclude_values(tool)
         if suitable and "exclude" not in args:

@@ -609,6 +609,99 @@ def svc_set_reasoner(updates: dict) -> dict:
     return svc_reasoner_state(check_health=False)
 
 
+def svc_set_approval_settings(mode, timeout_minutes=None) -> dict:
+    """approve_tool_calls: off | llm (model-proposed calls) | all (also playbook
+    rules); approval_timeout_minutes: unanswered -> denied (0 = wait forever).
+    Applies to the next tool call, including in a running task."""
+    mode = (str(mode or "")).strip().lower()
+    if mode not in uisettings.APPROVAL_MODES:
+        raise ServiceError("approve_tool_calls must be off, llm or all")
+    upd = {"approve_tool_calls": mode}
+    if timeout_minutes not in (None, ""):
+        try:
+            tm = int(timeout_minutes)
+        except (TypeError, ValueError):
+            raise ServiceError("approval_timeout_minutes must be a whole number")
+        if not 0 <= tm <= 10_080:
+            raise ServiceError("approval_timeout_minutes must be 0..10080 (0 = no timeout)")
+        upd["approval_timeout_minutes"] = tm
+    s = uisettings.save_settings(CFG, upd)
+    LOG.warning("tool-call approval setting changed — %s", logkit.kv(
+        mode=s["approve_tool_calls"], timeout_min=s["approval_timeout_minutes"],
+        user=_display_user()))
+    return {k: s[k] for k in ("approve_tool_calls", "approval_timeout_minutes")}
+
+
+def _ser_approval(a: dict) -> dict:
+    try:
+        args = json.loads(a.get("args") or "{}")
+    except ValueError:
+        args = {}
+    return {"id": a["id"], "tool": a["tool"], "args": args, "source": a["source"],
+            "status": a["status"], "note": a["note"], "decided_by": a["decided_by"],
+            "created_at": a["created_at"], "decided_at": a["decided_at"]}
+
+
+def svc_list_approvals(tid: str, status: str | None = None) -> list[dict]:
+    db = g()
+    if not db.get_task(tid):
+        raise ServiceError("No such task.", 404)
+    return [_ser_approval(a) for a in db.list_approvals(tid, status)]
+
+
+def svc_decide_approval(tid: str, aid: str, decision: str, note: str = "") -> dict:
+    """Approve or deny ONE pending tool call of a task."""
+    decision = (decision or "").strip().lower()
+    status = {"approve": "approved", "approved": "approved",
+              "deny": "denied", "denied": "denied"}.get(decision)
+    if not status:
+        raise ServiceError("decision must be approve or deny")
+    db = g()
+    a = db.get_approval(aid)
+    if not a or a["task_id"] != tid:
+        raise ServiceError("No such approval for this task.", 404)
+    if not db.decide_approval(aid, status, (note or "").strip(), _display_user()):
+        raise ServiceError(f"Already {a['status']}.", 409)
+    LOG.warning("tool call %s — %s", status, logkit.kv(
+        task=tid[:8], approval=aid[:8], tool=a["tool"], user=_display_user(),
+        note=(note or "")[:200]))
+    return _ser_approval(db.get_approval(aid))
+
+
+def _pending_approval_count() -> int:
+    try:
+        return len(g().list_approvals(status="pending"))
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _approvals_html(tid: str, rows: list[dict]) -> str:
+    """Pending calls with Approve/Deny, then the last few decisions. Every
+    model-supplied value is escaped (tool args come from the model)."""
+    esc = _html_escape
+    pend = [a for a in rows if a["status"] == "pending"]
+    done = [a for a in rows if a["status"] != "pending"][:8]
+    out = []
+    for a in pend:
+        args = esc(json.dumps(a["args"], sort_keys=True))
+        act = url_for("task_approval", tid=tid, aid=a["id"])
+        out.append(
+            f"<tr><td><b>{esc(a['tool'])}</b> <span class='muted'>({esc(a['source'])})</span>"
+            f"<div><code style='white-space:pre-wrap;word-break:break-all'>{args}</code></div></td>"
+            f"<td><form method='post' action='{act}' class='inline'>"
+            f"<input name='note' placeholder='note (optional)' style='max-width:180px'>"
+            f"<button name='decision' value='approve' class='btn sm'>Approve</button>"
+            f"<button name='decision' value='deny' class='btn sm ghost'>Deny</button>"
+            f"</form></td></tr>")
+    for a in done:
+        out.append(
+            f"<tr class='muted'><td>{esc(a['tool'])} "
+            f"<code style='word-break:break-all'>{esc(json.dumps(a['args'], sort_keys=True)[:160])}</code></td>"
+            f"<td><span class='pill'>{esc(a['status'])}</span> {esc(a['decided_by'] or '')}"
+            f"{(' · ' + esc(a['note'])) if a['note'] else ''}</td></tr>")
+    return "".join(out) or "<tr><td colspan=2 class='muted'>none</td></tr>"
+
+
 def _llm_pins() -> dict:
     """KEY="value" pairs from scripts/llm-pins.conf (data-only file)."""
     out = {}
@@ -1152,6 +1245,11 @@ TIP = {
                  "tool output from targets, go to Anthropic). Local = a model behind "
                  "llama.cpp llama-server at llm_url (data stays on your network). "
                  "Mix per role, e.g. Claude as planner with local workers."),
+    "approve_tool_calls": ("When on, a task stops before each tool call and waits on its "
+                           "task page for you to Approve or Deny it (a header badge shows "
+                           "pending calls). Denied or timed-out calls are reported back "
+                           "to the model as not run. Scope checks still apply first: "
+                           "an out-of-scope call is refused without asking you."),
     "llm_model": ("Installs or switches the local model on this host through the "
                   "updater (the WebUI cannot do it itself): it re-runs the installer "
                   "for the installed branch, downloads and verifies the model, sets "
@@ -1567,6 +1665,8 @@ BASE = """
  <a href="{{ url_for('help_page') }}" class="{{ 'navactive' if active=='help' }}">Help</a>
  <a href="{{ url_for('settings') }}" class="{{ 'navactive' if active=='settings' }}">Settings</a>
  <a href="{{ url_for('api_docs') }}" target="_blank" title="REST API explorer (Swagger UI)">API</a>
+ {% if pending_approvals %}<a href="{{ url_for('approvals_page') }}" class="st st-queued"
+   title="Tool calls waiting for your approval">⚑ {{ pending_approvals }} approval{{ 's' if pending_approvals != 1 }}</a>{% endif %}
  <span class="hmeta"><span class="muted hagent">agent: {{ agent }}</span>
  <select id="themeSel" title="Theme" onchange="applyTheme(this.value)"></select>
  <button class="btn sm ghost themebtn" title="Toggle dark / light"
@@ -1678,6 +1778,14 @@ BASE = """
    var facts=(d.facts.length?d.facts.map(function(s){return '<li>'+esc(s)+'</li>';}).join('')
      :'<li class="muted">none yet</li>');
    setHTML('facts-list',facts);
+   // approvals: server-rendered (escaped); only replace when it changed so a
+   // half-typed note is not wiped by the next poll
+   var ab=document.getElementById('approvals-body');
+   if(ab && d.approvals_html!==undefined && ab.dataset.last!==d.approvals_html){
+     var focused=ab.contains(document.activeElement);
+     if(!focused){ ab.innerHTML=d.approvals_html; ab.dataset.last=d.approvals_html; }
+   }
+   if(d.approvals_pending!==undefined) setHTML('approvals-count', ''+d.approvals_pending);
    markLive();
  }
  var STATUS_LABEL={created:'created',queued:'● queued',running:'● running',
@@ -1995,6 +2103,7 @@ def page(body, poll=None):
     import json as _json
     return render_template_string(
         BASE, body=body, agent=CFG["agent_url"], version=get_version(),
+        pending_approvals=_pending_approval_count(),
         active=_active_tab(),
         structural_css=STRUCTURAL_CSS,
         default_theme=(DEFAULT_THEME if DEFAULT_THEME in list_themes() else
@@ -2645,6 +2754,14 @@ def task_view(tid):
         <code>harness/report_templates/</code>.</div>
     </div>"""
 
+    approvals = [_ser_approval(a) for a in db.list_approvals(tid, limit=50)]
+    n_pending = sum(1 for a in approvals if a["status"] == "pending")
+    approvals_card = (
+        f"<div class='card' id='approvals-card'><h2>Tool calls awaiting approval "
+        f"<span class='hint' title=\"{TIP['approve_tool_calls']}\">?</span> "
+        f"<span id='approvals-count' class='pill'>{n_pending}</span></h2>"
+        f"<table id='approvals-body'>{_approvals_html(tid, approvals)}</table></div>"
+        if approvals or uisettings.load_settings(CFG)["approve_tool_calls"] != "off" else "")
     backends = db.llm_backend_summary(tid)
     backends_html = ("<div class='muted' style='font-size:11px'>reasoner: " + ", ".join(
         f"{_html_escape(b['backend'])} ×{b['calls']}" for b in backends) + "</div>"
@@ -2667,6 +2784,7 @@ def task_view(tid):
         {backends_html}
         <div class="muted" id="task-activity" style="font-size:11px">{(_finished_info(t, state)[1] if _finished_info(t, state)[0] else f"last activity {health['last_activity_age']}s ago")}</div></div>
     </div>
+    {approvals_card}
     <div class="card"><h2>Intents <span class="muted" style="font-weight:400">(exploration frontier)</span>
       <span class="hint" title="{TIP['intents']}">?</span></h2>
       <table id="intents-body"><tr><th>Summary</th><th>Status</th></tr>{intent_rows}</table></div>
@@ -4184,6 +4302,9 @@ def api_task(tid):
         "intents": [{"summary": i["summary"], "status": i["status"]}
                     for i in db.list_intents(tid)],
         "facts": [f["summary"] for f in db.list_facts(tid)[-30:]],
+        "approvals_html": _approvals_html(tid, [_ser_approval(a) for a in
+                                                db.list_approvals(tid, limit=50)]),
+        "approvals_pending": len(db.list_approvals(tid, status="pending")),
         "findings": [{"severity": f["severity"], "title": f["title"],
                       "status": f["status"], "evidence": (f["evidence"] or "")[:60]}
                      for f in db.list_findings(tid)],
@@ -4267,6 +4388,20 @@ def settings():
         <button class="btn ghost sm">Save</button>
       </form>
       {ar_note}
+      <form method="post" action="{url_for('settings_approvals')}" class="inline"
+            style="margin-top:10px">
+        <div><label>Approve each tool call
+          <span class="hint" title="{TIP['approve_tool_calls']}">?</span></label>
+          <select name="approve_tool_calls">
+            <option value="off" {'selected' if s['approve_tool_calls'] == 'off' else ''}>Off: run without asking</option>
+            <option value="llm" {'selected' if s['approve_tool_calls'] == 'llm' else ''}>Calls the model proposes</option>
+            <option value="all" {'selected' if s['approve_tool_calls'] == 'all' else ''}>Every call (also playbook rules)</option>
+          </select></div>
+        <div><label>Deny if unanswered after (minutes, 0 = never)</label>
+          <input name="approval_timeout_minutes" type="number" min="0" max="10080"
+            value="{s['approval_timeout_minutes']}" style="max-width:120px"></div>
+        <button class="btn ghost sm">Save</button>
+      </form>
     </div>"""
 
     body = org_card + tasks_card + _reasoner_card() + _update_card() + _backup_card() + f"""
@@ -4729,6 +4864,54 @@ def settings_reasoner():
         flash(str(e)); return redirect(url_for("settings"))
     flash("Reasoner settings saved. They apply from the next task run.")
     return redirect(url_for("settings"))
+
+
+@app.route("/approvals")
+def approvals_page():
+    """Every tool call waiting for approval, across tasks."""
+    db = g()
+    rows = db.list_approvals(status="pending")
+    by_task: dict = {}
+    for a in rows:
+        by_task.setdefault(a["task_id"], []).append(_ser_approval(a))
+    cards = []
+    for tid, items in by_task.items():
+        tk = db.get_task(tid) or {"title": tid[:8]}
+        cards.append(
+            f"<div class='card'><h2><a href='{url_for('task_view', tid=tid)}'>"
+            f"{_html_escape(tk['title'])}</a></h2>"
+            f"<table>{_approvals_html(tid, items)}</table></div>")
+    mode = uisettings.load_settings(CFG)["approve_tool_calls"]
+    head = (f"<div class='card'><h2>Tool calls awaiting approval "
+            f"<span class='hint' title=\"{TIP['approve_tool_calls']}\">?</span></h2>"
+            f"<div class='muted'>Approval mode: <b>{_html_escape(mode)}</b> "
+            f"(<a href='{url_for('settings')}'>Settings → Tasks</a>)</div></div>")
+    return page(head + ("".join(cards) or
+                        "<div class='card muted'>Nothing is waiting for approval.</div>"))
+
+
+@app.route("/settings/approvals", methods=["POST"])
+def settings_approvals():
+    try:
+        s = svc_set_approval_settings(request.form.get("approve_tool_calls"),
+                                      request.form.get("approval_timeout_minutes"))
+    except ServiceError as e:
+        flash(str(e)); return redirect(url_for("settings"))
+    flash({"off": "Tool calls run without asking.",
+           "llm": "Tool calls the MODEL proposes now wait for your approval.",
+           "all": "Every tool call now waits for your approval."}[s["approve_tool_calls"]])
+    return redirect(url_for("settings"))
+
+
+@app.route("/task/<tid>/approval/<aid>", methods=["POST"])
+def task_approval(tid, aid):
+    try:
+        a = svc_decide_approval(tid, aid, request.form.get("decision", ""),
+                                request.form.get("note", ""))
+        flash(f"{a['tool']} call {a['status']}.")
+    except ServiceError as e:
+        flash(str(e))
+    return redirect(url_for("task_view", tid=tid))
 
 
 @app.route("/settings/reasoner/model", methods=["POST"])

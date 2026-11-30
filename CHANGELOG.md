@@ -4,6 +4,30 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.39.0 — 2026-11-29
+
+- **Approve each tool call** (operator's choice; Settings → Tasks and
+  `PATCH /api/v1/settings/approvals`): `off` (default), `llm` (only calls the
+  model proposes) or `all` (also playbook-rule calls). A gated call pauses the
+  run and waits on its task page for **Approve** / **Deny** (optional note). A
+  **⚑ N approvals** header badge links to the new `/approvals` page, which lists
+  pending calls across tasks. A denied call, or one unanswered for
+  `approval_timeout_minutes` (default 60; 0 = wait forever), is NOT run and is
+  reported back to the model ("TOOL … NOT RUN: the operator denied this call:
+  <note>"). Scope and other harness checks run first, so an out-of-scope call
+  is refused without asking. The setting applies from the next tool call, even
+  in a running task. Waiting is not flagged as a stall, and approvals left
+  pending by a cut-off run are expired when the task runs again.
+- New `tool_approvals` table; `ToolDispatcher.precheck()` holds every
+  harness-side refusal (used by `dispatch()` and the approval gate). API:
+  `GET /approvals`, `GET /tasks/{tid}/approvals`,
+  `POST /tasks/{tid}/approvals/{aid}`; `GET /settings` reports the mode.
+  Model-supplied tool args are escaped everywhere they are shown.
+- Docs: USAGE safety controls, API.md, webui/ + harness/ CLAUDE.md. Tests:
+  `tests/test_tool_approvals.py` (off / approve / deny / timeout, out-of-scope
+  not asked, `llm` mode skips rule calls, stale expiry, API decide-once + 404,
+  escaping, header badge, settings validation).
+
 ## 0.38.0 — 2026-11-29
 
 - **Install or switch the local model from the WebUI** (Settings → Reasoner →

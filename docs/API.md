@@ -146,6 +146,15 @@ curl -s $AUTH -OJ $API/backups/artexnx-backup-20261129-020000-nightly.tar.gz
 | `GET /settings/reasoner/models` | local models installable from the WebUI (`bimo`, `test`), whether each download is configured yet, the installed one, and whether the updater can apply a change here |
 | `POST /settings/reasoner/model` | `{"model": "test"\|"bimo", "force": false}` → the root updater re-runs the installer (installed branch) with `--reasoner local --llm-model <model>` and restarts the services. 409 while tasks run (unless `force`) or when that download is not configured; 503 without the updater |
 
+### Tool-call approval endpoints
+
+| Endpoint | Does |
+|---|---|
+| `PATCH /settings/approvals` | `{"approve_tool_calls": "off"\|"llm"\|"all", "approval_timeout_minutes": 60}` (0 = wait forever) |
+| `GET /approvals` | every pending tool call across tasks (`task_id`, `tool`, `args`, `source`) |
+| `GET /tasks/{tid}/approvals` | a task's approvals, newest first (`?status=pending` …) |
+| `POST /tasks/{tid}/approvals/{aid}` | `{"decision": "approve"\|"deny", "note": "…"}`; 409 if already decided/expired |
+
 `GET /tasks/{tid}` also returns `llm_backends`: calls and tokens per backend
 (e.g. `local:default`, `claude:default (fallback)`).
 

@@ -1128,6 +1128,8 @@ def get_settings():
            else ("environment variables" if M.WEB_PASSWORD else "none (loopback, auth off)"))
     return ok({"org_name": s.get("org_name", ""), "has_org_logo": has_logo,
                "auto_resume_tasks": M._auto_resume_enabled(),
+               "approve_tool_calls": s["approve_tool_calls"],
+               "approval_timeout_minutes": s["approval_timeout_minutes"],
                "org_logo_url": f"{API_PREFIX}/settings/org/logo" if has_logo else None,
                "auth": {"required": M._auth_required(), "user": M._display_user(),
                         "source": src, "credentials_file": M.AUTH_FILE}})
@@ -1200,6 +1202,49 @@ def request_llm_model():
     when that download is not configured yet; 503 without the updater."""
     d = body()
     return ok(M.svc_llm_model_request(d.get("model", ""), force=bool(d.get("force"))))
+
+
+_APPROVAL_SCHEMA = {"type": "string", "enum": ["off", "llm", "all"],
+                    "description": "off | llm (model-proposed calls) | all (also "
+                    "playbook-rule calls)"}
+
+
+@op("PATCH", "/settings/approvals", "Approve each tool call: mode and timeout",
+    "Settings", ui=["settings_approvals"], json_body=obj({
+        "approve_tool_calls": _APPROVAL_SCHEMA,
+        "approval_timeout_minutes": {"type": "integer", "minimum": 0, "maximum": 10080,
+                                     "description": "unanswered -> denied; 0 = never"}},
+        ["approve_tool_calls"]))
+def update_approval_settings():
+    """Applies to the next tool call, including in a running task."""
+    d = body()
+    return ok(M.svc_set_approval_settings(d.get("approve_tool_calls"),
+                                          d.get("approval_timeout_minutes")))
+
+
+@op("GET", "/approvals", "Tool calls waiting for approval (all tasks)", "Tasks",
+    ui=["approvals_page"])
+def list_pending_approvals():
+    db = _db()
+    return ok([{**M._ser_approval(a), "task_id": a["task_id"]}
+               for a in db.list_approvals(status="pending")])
+
+
+@op("GET", "/tasks/{tid}/approvals", "A task's tool-call approvals", "Tasks")
+def list_task_approvals(tid):
+    """Newest first; `?status=pending|approved|denied|expired` filters."""
+    return ok(M.svc_list_approvals(tid, request.args.get("status") or None))
+
+
+@op("POST", "/tasks/{tid}/approvals/{aid}", "Approve or deny a pending tool call",
+    "Tasks", ui=["task_approval"], json_body=obj({
+        "decision": {"type": "string", "enum": ["approve", "deny"]},
+        "note": {**STR, "description": "optional; a deny note is shown to the model"}},
+        ["decision"]))
+def decide_task_approval(tid, aid):
+    """409 if it was already decided or expired."""
+    d = body()
+    return ok(M.svc_decide_approval(tid, aid, d.get("decision", ""), d.get("note", "")))
 
 
 @op("GET", "/settings/org/logo", "Get the organization logo", "Settings",

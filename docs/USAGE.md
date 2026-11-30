@@ -211,7 +211,16 @@ there if a new template needs more.
 ## Safety controls
 
 - **Scope gate** (`harness/scope.py`): every targeted tool call is checked; out of
-  scope → refused before execution.
+  scope → refused before execution. Hosts/IPs/URLs inside free-form `flags` (and
+  options that add targets, like a second `-u` or `-iL`) are checked too, and
+  model-proposed assets outside scope are kept as a fact, never as targets.
+- **Approve each tool call** (Settings → Tasks, or `PATCH /api/v1/settings/approvals`):
+  `off` (default), `llm` (only calls the model proposes) or `all` (also
+  playbook-rule calls). A gated call waits on its task page (a **⚑ N approvals**
+  badge in the header links to `/approvals`) for **Approve** or **Deny**. A denied
+  call, or one unanswered for `approval_timeout_minutes` (0 = never), is reported
+  back to the model as not run. Calls the scope gate refuses are never put to
+  you. It applies from the next tool call, even in a running task.
 - **On-box allowlist** (`tool-agent/agent_server.py`): the agent only runs known
   tools; the optional `bash` tool is off by default and, when on, restricted to an
   allowlisted set of binaries with deny rules.

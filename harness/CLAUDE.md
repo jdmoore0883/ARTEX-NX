@@ -108,6 +108,15 @@ PAUSES the task (`interrupted`) through the existing rate-limit path. Every
 `llm_calls` row records `backend`. Tool stdout shown to the model is capped at
 `tool_output_chars`. Tests: tests/test_local_llm.py (stub HTTP server).
 
+## Tool-call approval (0.39.0)
+
+`_exec_tool(..., source=llm|rule|retester)` calls `_await_approval` first. Mode
+from uisettings `approve_tool_calls` (off | llm | all). `dispatcher.precheck()`
+runs before asking, so scope-refused calls are never put to the operator. The
+run blocks polling `tool_approvals` (touching `tasks.updated_at` so it isn't a
+stall) until approved / denied / `approval_timeout_minutes`; a refusal is fed
+back as the (framed) tool result. `run_task` expires stale pending rows.
+
 ## Gotchas
 
 - `claude -p --output-format json` wraps the reply in an envelope; `llm.py` reads

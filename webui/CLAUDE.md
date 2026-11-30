@@ -77,6 +77,13 @@ Flask UI: targets CRUD + tasks + findings + reports + playbooks + logs + Setting
   whitelisted `llm_model` (test|bimo); the ROOT updater maps it to fixed
   installer flags (`LLM_MODEL_FLAGS` in scripts/artexnx-updater.py). Availability
   comes from `scripts/llm-pins.conf` (placeholders = not installable).
+- **Tool-call approvals** (`svc_set_approval_settings`, `svc_decide_approval`,
+  `_approvals_html`, routes `settings_approvals`, `task_approval`, `approvals_page`;
+  API `/settings/approvals`, `/approvals`, `/tasks/{tid}/approvals[/{aid}]`): the
+  engine (`Engine._await_approval`) writes a `tool_approvals` row and polls it.
+  Tool args are MODEL-supplied: always escape them (server `_html_escape`; the
+  poller swaps server-rendered `approvals_html`, and skips the swap while a note
+  field has focus). Header badge = `_pending_approval_count()` in `page()`.
 - **Logs** page is static by default (no `POLL`); a Refresh button + Live checkbox
   drive a page-local poller that skips updates while text is selected. Force
   rotation calls `logkit.force_rotate()`.
