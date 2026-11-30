@@ -163,13 +163,39 @@ class DryRunPlans(unittest.TestCase):
         self.assertNotIn("model server: ", r.stdout)
 
     def test_unpinned_download_is_refused_up_front(self):
-        r = self._dry("--all", "--reasoner", "local", "--llm-test-model")
+        r = self._dry("--all", "--reasoner", "local", "--llm-model", "bimo")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("not configured yet", r.stderr)
+
+    def test_pinned_test_model_plans_download(self):
+        r = self._dry("--all", "--reasoner", "local", "--llm-test-model")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("TEST ONLY", r.stdout)
+        self.assertRegex(r.stdout, r"llama\.cpp   : prebuilt b\d+")
 
     def test_bad_flag_values(self):
         self.assertNotEqual(self._dry("--reasoner", "gpt").returncode, 0)
         self.assertNotEqual(self._dry("--llm-quant", "Q2").returncode, 0)
+
+
+class ShippedPins(unittest.TestCase):
+    """The pins that ARE filled in must be well-formed (tag, asset, 64-hex SHA, pinned URL)."""
+
+    def test_pins_well_formed(self):
+        import re
+        pins = {}
+        with open(os.path.join(ROOT, "scripts", "llm-pins.conf")) as f:
+            for line in f:
+                m = re.match(r'^(ARTEXNX_\w+)="([^"]*)"', line)
+                if m:
+                    pins[m.group(1)] = m.group(2)
+        self.assertRegex(pins["ARTEXNX_LLAMACPP_TAG"], r"^b\d+$")
+        tag = pins["ARTEXNX_LLAMACPP_TAG"]
+        for v in ("CPU", "VULKAN"):
+            self.assertTrue(pins[f"ARTEXNX_LLAMACPP_ASSET_{v}"].startswith(f"llama-{tag}-bin-ubuntu-"))
+            self.assertRegex(pins[f"ARTEXNX_LLAMACPP_SHA256_{v}"], r"^[0-9a-f]{64}$")
+        self.assertRegex(pins["ARTEXNX_LLM_TEST_URL"], r"^https://huggingface\.co/.+/resolve/[0-9a-f]{40}/.+\.gguf$")
+        self.assertRegex(pins["ARTEXNX_LLM_TEST_SHA256"], r"^[0-9a-f]{64}$")
 
 
 @unittest.skipUnless(shutil.which("bash"), "needs bash")

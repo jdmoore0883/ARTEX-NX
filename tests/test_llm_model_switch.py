@@ -118,9 +118,9 @@ class WebUIModelSwitch(unittest.TestCase):
     def test_placeholder_pins_refuse(self):
         info = self.M.svc_llm_models()
         self.assertEqual({m["id"]: m["available"] for m in info["models"]},
-                         {"bimo": False, "test": False})        # shipped pins are placeholders
+                         {"bimo": False, "test": True})         # Bimo GGUF still a placeholder
         r = self.M.app.test_client().post("/api/v1/settings/reasoner/model",
-                                          json={"model": "test"})
+                                          json={"model": "bimo"})
         self.assertEqual(r.status_code, 409)
         self.assertIn("not configured", r.get_data(as_text=True))
 

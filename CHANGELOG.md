@@ -4,6 +4,21 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.39.2 — 2026-11-30
+
+- **Pins filled in** (`scripts/llm-pins.conf`): llama.cpp `b12374` (2026-11-14,
+  the first build after llama.cpp v1.0.0) with the SHA-256 of its prebuilt
+  Ubuntu x64 CPU and Vulkan archives (both match the release's published
+  digests), and the TEST model, Qwen2.5-0.5B-Instruct Q4_K_M (Apache-2.0), at a
+  commit-pinned Hugging Face URL with its SHA-256. `--llm-test-model` and the
+  WebUI **Install / switch → test model** now work end to end; llama.cpp is
+  installed automatically. Only the Bimo-7B GGUF is still a placeholder.
+- Checked against the real archives: `llama-server` unpacks as a regular file
+  that loads its libraries from its own directory (`$ORIGIN`), and every flag the
+  service uses exists in this build (`--defrag-thold`, removed in v1.0, is not used).
+- Tests: a shipped-pins format check; the "unpinned download is refused" checks
+  now use Bimo.
+
 ## 0.39.1 — 2026-11-29
 
 - Docs: INSTALL links the upstream Bimo-7B-CyberAgent model card and summarizes

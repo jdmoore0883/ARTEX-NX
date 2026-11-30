@@ -117,10 +117,11 @@ sudo ./install.sh --all --reasoner local --llm-model-file ~/models/my.gguf
 sudo ./install.sh --update --reasoner local                 # switch an existing install
 ```
 
-> **Status:** model and llama.cpp downloads are pinned (exact version + SHA-256) in
-> `scripts/llm-pins.conf`. Entries still marked `__REPLACE_ME_` are not available
-> yet, and the installer will not download them. Until they are filled in, use
-> `--llm-model-file`, and put a `llama-server` binary in `<prefix>/llm/bin/`.
+> **Status:** every download is pinned (exact version + SHA-256) in
+> `scripts/llm-pins.conf`. llama.cpp (`b12374`, CPU and Vulkan builds) and the
+> TEST model (Qwen2.5-0.5B-Instruct Q4_K_M, Apache-2.0) are pinned. The Bimo-7B
+> GGUF is still marked `__REPLACE_ME_` and is not downloadable yet: until it is,
+> use `--llm-test-model` to try the path, or `--llm-model-file` with your own GGUF.
 
 **Model server on another host** (`--llm`): the server listens on the network
 and is protected by its token. Prompts carry target data, so firewall the port
