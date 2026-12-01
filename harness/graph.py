@@ -389,7 +389,7 @@ class Graph:
             self._conn.execute("INSERT INTO schema_marks(name, done_at) VALUES(?,?)",
                                (mark, now()))
             self._conn.commit()
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — a start-up migration must never stop the DB opening
             self._conn.rollback()
             import logkit
             logkit.get_logger().error("unpromotable-observation migration failed — %s",

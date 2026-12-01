@@ -4,6 +4,13 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.44.1 — 2026-12-01
+
+- Lint only: mark the intentional broad `except` in the one-time
+  never-promotable-observation migration (`graph.py`, 0.42.0) with
+  `# noqa: BLE001`. A failure there must never stop the DB from opening; it
+  still rolls back, logs, and retries on the next start. No behavior change.
+
 ## 0.44.0 — 2026-12-01
 
 Software updates can now be **checked for automatically** on a schedule. They
