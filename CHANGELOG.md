@@ -4,6 +4,29 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.43.0 — 2026-12-01
+
+Every list in the WebUI that can grow long is now paged the same way as the
+Tasks list: a **Show N per page** picker in the card heading (5–100 or All,
+remembered per section in the browser) and a Prev / numbered pages / Next bar
+under the list.
+
+- **One shared pager.** The two hand-written pagers (All tasks, Rule
+  suggestions) are replaced by one generic pager in `BASE`: tag a table or list
+  with `data-pg="<key>"` (server helper `_pg()`) and put `_pg_ctl("<key>")` in
+  the heading. Live-updating lists keep their current page across polls. Saved
+  Tasks / candidates page sizes carry over.
+- **Newly paged:** Targets list; target Scope, Seed assets and Tasks; task
+  Intents, Findings and Facts; Findings page (each task table); Generated
+  reports; Bounty recent jobs, exports, job Programs and Exported results;
+  Settings backups and update history; Log files; Approvals.
+- **Bounty programs** lose the fixed-height scroll box; the filter now works
+  with paging, and "select visible" is now **select matching** (every program
+  matching the filter, on all pages).
+- Bounty recent jobs and update history show all entries (paged) instead of
+  only the last 10.
+- On phones the page-size picker sits on its own line under the heading.
+
 ## 0.42.0 — 2026-12-01
 
 Playbook candidates no longer pile up as rows that can never become a rule, and

@@ -1613,6 +1613,9 @@ STRUCTURAL_CSS = """
  .pager button.cur{background:var(--accent);color:var(--accent-txt);border-color:var(--accent)}
  .pager button:disabled{opacity:.4;cursor:default}
  .pager .pinfo{color:var(--muted);font-size:12px;margin-left:auto}
+ .pgctl{float:right;font-size:12px;font-weight:400;color:var(--muted)}
+ .pgctl select{width:auto;padding:2px 6px;display:inline-block}
+ h2:has(>.pgctl){display:flow-root}   /* keep the floated picker inside the heading */
  /* ---- Responsive layout (phones / tablets) ---- */
  header{flex-wrap:wrap;row-gap:6px}
  .hbrand{display:flex;align-items:center;gap:10px}
@@ -1655,6 +1658,7 @@ STRUCTURAL_CSS = """
    /* Text cells keep a readable width; the .tscroll wrapper scrolls the rest. */
    td{min-width:4.5em} td:has(>input[type=checkbox]:only-child){min-width:0}
    .pager .pinfo{margin-left:0;flex-basis:100%}
+   .pgctl{float:none;display:block;margin-top:6px}
  }
  @media (hover:none),(pointer:coarse){
    .btn.sm{padding:7px 12px} .pager button{padding:6px 11px;min-width:36px}
@@ -1898,10 +1902,91 @@ BASE = """
    ul.innerHTML = html || '<li class="muted" style="border:0">Nothing running or queued.</li>';
    queueAttach(); markQLive();
  }
- // ---- Tasks table: ordering + pagination ----
- var tasksAll=[], tasksPage=1, tasksPageSize=10;
- try{var _ps=localStorage.getItem('artexnx_tasks_pagesize');
-   if(_ps) tasksPageSize=(_ps==='All'?'All':parseInt(_ps,10));}catch(e){}
+ // ---- Generic pager --------------------------------------------------------
+ // Any <table data-pg="key" data-pg-noun="rule"> (or <ul>/<ol>) is paged in place:
+ // rows outside the current page get `hidden`, and a .pager bar is inserted after
+ // it. A <select data-pg-size="key"> (server helper _pg_ctl) picks the page size,
+ // saved per key in localStorage. Header rows (<th>), single-cell colspan
+ // placeholder rows and a lone .muted <li> are not counted; rows with class
+ // `pg-out` (filtered away) are hidden and not counted. A MutationObserver
+ // re-applies paging when a poller rewrites the rows, keeping the current page.
+ var PG_DEFAULT=10, PG_LEGACY={tasks:'artexnx_tasks_pagesize', cand:'artexnx_cand_pagesize'};
+ function pgGetSize(key){
+   try{var v=localStorage.getItem('artexnx_pg_'+key);
+     if(!v && PG_LEGACY[key]) v=localStorage.getItem(PG_LEGACY[key]);
+     if(v) return v==='All'?'All':(parseInt(v,10)||PG_DEFAULT);}catch(e){}
+   return PG_DEFAULT;
+ }
+ function pgRows(el){ return [].slice.call(el.tagName==='TABLE'?el.rows:el.children); }
+ function pgItems(el){
+   var all=pgRows(el);
+   return all.filter(function(r){
+     if(r.classList.contains('pg-out')) return false;
+     if(el.tagName==='TABLE'){
+       if(r.querySelector(':scope > th')) return false;
+       if(r.cells.length===1 && r.cells[0].colSpan>1) return false;
+     } else if(all.length===1 && r.classList.contains('muted')) return false;
+     return true;
+   });
+ }
+ function pgNavBtn(p,label,dis,cur){
+   return '<button type="button" data-p="'+p+'"'+(dis?' disabled':'')+(cur?' class="cur"':'')+'>'+label+'</button>';
+ }
+ function pgApply(el){
+   var key=el.getAttribute('data-pg'), size=pgGetSize(key);
+   var items=pgItems(el), total=items.length;
+   var pages=(size==='All')?1:Math.max(1,Math.ceil(total/size));
+   var p=el._pgPage||1; if(p>pages) p=pages; if(p<1) p=1; el._pgPage=p;
+   pgRows(el).forEach(function(r){ if(r.classList.contains('pg-out') && !r.hidden) r.hidden=true; });
+   items.forEach(function(r,i){
+     var show=(size==='All')||(i>=(p-1)*size && i<p*size);
+     if(r.hidden===show) r.hidden=!show;
+   });
+   var nav=el._pgNav;
+   if(!nav || !nav.isConnected){
+     nav=document.createElement('div'); nav.className='pager';
+     nav.addEventListener('click',function(e){
+       var b=e.target.closest?e.target.closest('button[data-p]'):null;
+       if(b && !b.disabled){ el._pgPage=parseInt(b.getAttribute('data-p'),10); pgApply(el); }
+     });
+     var a=(el.parentElement && el.parentElement.classList.contains('tscroll'))?el.parentElement:el;
+     a.parentNode.insertBefore(nav, a.nextSibling); el._pgNav=nav;
+   }
+   if(total===0){ nav.innerHTML=''; nav.hidden=true; }
+   else {
+     nav.hidden=false;
+     var noun=el.getAttribute('data-pg-noun')||'item';
+     var h=pgNavBtn(p-1,'‹ Prev',p<=1);
+     var win=4, from=Math.max(1,p-win), to=Math.min(pages,p+win);   // ~9 numbered buttons
+     if(from>1){ h+=pgNavBtn(1,'1'); if(from>2) h+='<span class="muted">…</span>'; }
+     for(var i=from;i<=to;i++) h+=pgNavBtn(i,''+i,false,i===p);
+     if(to<pages){ if(to<pages-1) h+='<span class="muted">…</span>'; h+=pgNavBtn(pages,''+pages); }
+     h+=pgNavBtn(p+1,'Next ›',p>=pages);
+     h+='<span class="pinfo">'+total+' '+noun+(total===1?'':'s')+' · page '+p+' of '+pages+'</span>';
+     nav.innerHTML=h;
+   }
+   try{ el.dispatchEvent(new CustomEvent('pgchange')); }catch(e){}
+ }
+ function pgSync(key){
+   var v=String(pgGetSize(key));
+   [].forEach.call(document.querySelectorAll('select[data-pg-size="'+key+'"]'),
+     function(s){ s.value=v; });
+ }
+ function pgSetSize(key,v){
+   try{ localStorage.setItem('artexnx_pg_'+key, v); }catch(e){}
+   pgSync(key);
+   [].forEach.call(document.querySelectorAll('[data-pg="'+key+'"]'),
+     function(el){ el._pgPage=1; pgApply(el); });
+ }
+ function pgInit(el){
+   if(el._pgInit) return; el._pgInit=true;
+   pgSync(el.getAttribute('data-pg')); pgApply(el);
+   try{ new MutationObserver(function(ms){
+       for(var i=0;i<ms.length;i++){ if(ms[i].type==='childList'){ pgApply(el); return; } }
+     }).observe(el,{childList:true,subtree:true}); }catch(e){}
+ }
+ function pgInitAll(){ [].forEach.call(document.querySelectorAll('[data-pg]'), pgInit); }
+ // ---- Tasks table: ordering (paging is the generic pager) ----
  function sortTasks(list){
    return list.slice().sort(function(a,b){
      var ra=taskRank(a), rb=taskRank(b);
@@ -1916,43 +2001,14 @@ BASE = """
      +(t.queue_position>0?' <span class="muted">#'+t.queue_position+'</span>':'')
      +'</td><td class="muted">'+esc(t.goal)+'</td></tr>';
  }
- function renderTasksPaged(list){
-   tasksAll=sortTasks(list);
-   var total=tasksAll.length;
-   var size=(tasksPageSize==='All')?total:tasksPageSize;
-   var pages=(size<=0)?1:Math.max(1, Math.ceil(total/size));
-   if(tasksPage>pages) tasksPage=pages;
-   if(tasksPage<1) tasksPage=1;
-   var slice=(tasksPageSize==='All')?tasksAll:tasksAll.slice((tasksPage-1)*size, tasksPage*size);
-   var rows=slice.map(taskRowHTML).join('');
+ function renderAllTasks(list){
+   var rows=sortTasks(list).map(taskRowHTML).join('');
    setHTML('tasks-body','<tr><th>Title</th><th>Status</th><th>Goal</th></tr>'
      +(rows||'<tr><td colspan=3 class="muted">No tasks.</td></tr>'));
-   renderPager(pages, total);
    markLive();
  }
- function renderPager(pages, total){
-   var el=document.getElementById('tasks-pagination'); if(!el) return;
-   if(total===0){ el.innerHTML=''; return; }
-   var h='<button '+(tasksPage<=1?'disabled':'')+' onclick="gotoTasksPage('+(tasksPage-1)+')">‹ Prev</button>';
-   // windowed page numbers (max ~9 buttons)
-   var win=4, from=Math.max(1,tasksPage-win), to=Math.min(pages,tasksPage+win);
-   if(from>1){ h+='<button onclick="gotoTasksPage(1)">1</button>'; if(from>2) h+='<span class="muted">…</span>'; }
-   for(var p=from;p<=to;p++) h+='<button class="'+(p===tasksPage?'cur':'')+'" onclick="gotoTasksPage('+p+')">'+p+'</button>';
-   if(to<pages){ if(to<pages-1) h+='<span class="muted">…</span>'; h+='<button onclick="gotoTasksPage('+pages+')">'+pages+'</button>'; }
-   h+='<button '+(tasksPage>=pages?'disabled':'')+' onclick="gotoTasksPage('+(tasksPage+1)+')">Next ›</button>';
-   h+='<span class="pinfo">'+total+' task'+(total===1?'':'s')+' · page '+tasksPage+' of '+pages+'</span>';
-   el.innerHTML=h;
- }
- function gotoTasksPage(p){ tasksPage=p; renderTasksPaged(tasksAll); }
- function setTasksPageSize(v){ tasksPageSize=(v==='All')?'All':parseInt(v,10); tasksPage=1;
-   try{localStorage.setItem('artexnx_tasks_pagesize', v);}catch(e){}
-   renderTasksPaged(tasksAll); }
- function syncPageSizeSelect(){ var sel=document.getElementById('tasks-pagesize');
-   if(sel) sel.value=(tasksPageSize==='All')?'All':String(tasksPageSize); }
- // ---- Playbooks candidates: list, pagination, checkboxes, AJAX mass actions ----
- var candAll=[], candPage=1, candPageSize=10, candSel={};
- try{var _cps=localStorage.getItem('artexnx_cand_pagesize');
-   if(_cps) candPageSize=(_cps==='All'?'All':parseInt(_cps,10));}catch(e){}
+ // ---- Playbooks candidates: list, checkboxes, AJAX mass actions (generic pager) ----
+ var candAll=[], candSel={};
  function nfmt(n){try{return (n||0).toLocaleString();}catch(e){return ''+(n||0);}}
  function candKey(c){return c.signature+'\u0001'+c.tool+'\u0001'+c.args_sig;}
  function markCandLive(){var el=document.getElementById('cand-live');
@@ -1963,23 +2019,19 @@ BASE = """
      .then(function(r){return r.json();})
      .then(function(d){candAll=d.candidates||[]; renderCandidates();}).catch(function(){});
  }
- function candCurrentSlice(){
-   var total=candAll.length;
-   var size=(candPageSize==='All')?Math.max(total,1):candPageSize;
-   var pages=Math.max(1,Math.ceil(total/size));
-   if(candPage>pages) candPage=pages; if(candPage<1) candPage=1;
-   var slice=(candPageSize==='All')?candAll:candAll.slice((candPage-1)*size,candPage*size);
-   return {slice:slice,pages:pages,total:total};
+ function candVisible(){   // candidates on the page the pager is showing
+   var body=document.getElementById('cand-body'); if(!body) return [];
+   return [].filter.call(body.querySelectorAll('tr[data-idx]'),function(tr){return !tr.hidden;})
+     .map(function(tr){return candAll[parseInt(tr.getAttribute('data-idx'),10)];});
  }
  function renderCandidates(){
    var body=document.getElementById('cand-body'); if(!body) return;
-   var r=candCurrentSlice();
-   if(r.total===0){
+   if(candAll.length===0){
      body.innerHTML='<tr><td colspan=8 class="muted">No candidates yet. Run tasks in '
        +'suggest, assist or auto mode and recurring LLM decisions that no rule covers '
        +'will appear here.</td></tr>';
    } else {
-     body.innerHTML=r.slice.map(function(c,i){
+     body.innerHTML=candAll.map(function(c,i){
        return '<tr data-idx="'+i+'">'
          +'<td><input type="checkbox" class="cand-cb" style="width:auto"></td>'
          +'<td><code>'+esc(c.signature)+'</code> → <b>'+esc(c.tool)+'</b>'
@@ -1995,7 +2047,7 @@ BASE = """
            +'<button class="btn sm ghost cand-dismiss">dismiss</button></td></tr>';
      }).join('');
      [].forEach.call(body.querySelectorAll('tr[data-idx]'), function(tr){
-       var c=r.slice[parseInt(tr.getAttribute('data-idx'),10)];
+       var c=candAll[parseInt(tr.getAttribute('data-idx'),10)];
        var cb=tr.querySelector('.cand-cb');
        if(cb){ cb.checked=!!candSel[candKey(c)];
          cb.addEventListener('change',function(){
@@ -2007,30 +2059,13 @@ BASE = """
        if(db2) db2.addEventListener('click',function(){candAction('dismiss',[c]);});
      });
    }
-   renderCandPager(r.pages,r.total);
+   var tbl=document.getElementById('cand-table');
+   if(tbl){ pgInit(tbl); pgApply(tbl); }   // page now so select-all sees the right rows
    updateCandSelUI();
    markCandLive();
  }
- function renderCandPager(pages,total){
-   var el=document.getElementById('cand-pager'); if(!el) return;
-   if(total===0){el.innerHTML='';return;}
-   var h='<button '+(candPage<=1?'disabled':'')+' onclick="gotoCandPage('+(candPage-1)+')">‹ Prev</button>';
-   var win=4, from=Math.max(1,candPage-win), to=Math.min(pages,candPage+win);
-   if(from>1){h+='<button onclick="gotoCandPage(1)">1</button>'; if(from>2) h+='<span class="muted">…</span>';}
-   for(var p=from;p<=to;p++) h+='<button class="'+(p===candPage?'cur':'')+'" onclick="gotoCandPage('+p+')">'+p+'</button>';
-   if(to<pages){ if(to<pages-1) h+='<span class="muted">…</span>'; h+='<button onclick="gotoCandPage('+pages+')">'+pages+'</button>';}
-   h+='<button '+(candPage>=pages?'disabled':'')+' onclick="gotoCandPage('+(candPage+1)+')">Next ›</button>';
-   h+='<span class="pinfo">'+total+' candidate'+(total===1?'':'s')+' · page '+candPage+' of '+pages+'</span>';
-   el.innerHTML=h;
- }
- function gotoCandPage(p){candPage=p; renderCandidates();}
- function setCandPageSize(v){candPageSize=(v==='All')?'All':parseInt(v,10); candPage=1;
-   try{localStorage.setItem('artexnx_cand_pagesize',v);}catch(e){} renderCandidates();}
- function syncCandPageSizeSelect(){var sel=document.getElementById('cand-pagesize');
-   if(sel) sel.value=(candPageSize==='All')?'All':String(candPageSize);}
  function candSelectAllPage(on){
-   var r=candCurrentSlice();
-   r.slice.forEach(function(c){ if(on) candSel[candKey(c)]=true; else delete candSel[candKey(c)]; });
+   candVisible().forEach(function(c){ if(on) candSel[candKey(c)]=true; else delete candSel[candKey(c)]; });
    renderCandidates();
  }
  function updateCandSelUI(){
@@ -2038,8 +2073,8 @@ BASE = """
    var pb=document.getElementById('cand-promote-sel'), db2=document.getElementById('cand-dismiss-sel');
    if(pb) pb.disabled=(n===0); if(db2) db2.disabled=(n===0);
    var info=document.getElementById('cand-selinfo'); if(info) info.textContent=n?(n+' selected'):'';
-   var r=candCurrentSlice(), sa=document.getElementById('cand-selall');
-   if(sa) sa.checked=(r.slice.length>0 && r.slice.every(function(c){return candSel[candKey(c)];}));
+   var vis=candVisible(), sa=document.getElementById('cand-selall');
+   if(sa) sa.checked=(vis.length>0 && vis.every(function(c){return candSel[candKey(c)];}));
  }
  function candAction(action, items){
    if(!items||!items.length) return;
@@ -2086,12 +2121,14 @@ BASE = """
      if(POLL.type==='task') renderTask(d);
      else if(POLL.type==='findings') renderFindings(d);
      else if(POLL.type==='logs') renderLogs(d);
-     else if(POLL.type==='tasks'){ renderTasksPaged(d); renderQueue(d); }
+     else if(POLL.type==='tasks'){ renderAllTasks(d); renderQueue(d); }
      else if(POLL.type==='target') renderTaskRows(d,'target-tasks-body',POLL.id);
    }).catch(function(){});
  }
- syncPageSizeSelect();   // reflect the saved page size in the selector
- syncCandPageSizeSelect(); loadCandidates();   // Playbooks page: load suggestions (no-op elsewhere)
+ pgInitAll();   // page every [data-pg] table/list on this page
+ (function(){ var t=document.getElementById('cand-table');   // select-all follows the page
+   if(t) t.addEventListener('pgchange', updateCandSelUI); })();
+ loadCandidates();   // Playbooks page: load suggestions (no-op elsewhere)
  queueAttach();   // wire drag handlers on the server-rendered queue before first poll
  if(POLL){ pollOnce(); setInterval(pollOnce, 3000); }
 </script>
@@ -2120,6 +2157,24 @@ def _active_tab() -> str:
     if p == "/" or p.startswith("/target"):
         return "targets"
     return ""
+
+
+_PG_SIZES = ("5", "10", "15", "20", "25", "50", "100", "All")
+
+
+def _pg_ctl(key: str) -> str:
+    """'Show N per page' picker for every table/list tagged data-pg="<key>" on the
+    page (generic pager in BASE). Goes in the card's <h2>; the JS restores the
+    viewer's saved size for that key on load."""
+    opts = "".join(f"<option value='{v}'{' selected' if v == '10' else ''}>{v}</option>"
+                   for v in _PG_SIZES)
+    return (f"<span class='pgctl'>Show <select data-pg-size='{key}' "
+            f"onchange=\"pgSetSize('{key}',this.value)\">{opts}</select> per page</span>")
+
+
+def _pg(key: str, noun: str) -> str:
+    """Attributes that put a table/list on the generic pager."""
+    return f" data-pg='{key}' data-pg-noun='{noun}'"
 
 
 def page(body, poll=None):
@@ -2162,8 +2217,8 @@ def index():
         f"</form></td></tr>" for c in companies) or \
         "<tr><td colspan=3 class='muted'>No targets yet.</td></tr>"
     body = f"""
-    <div class="card"><h2>Targets / Engagements</h2>
-      <table><tr><th>Name</th><th>ID</th><th></th></tr>{rows}</table>
+    <div class="card"><h2>Targets / Engagements {_pg_ctl('targets')}</h2>
+      <table{_pg('targets', 'target')}><tr><th>Name</th><th>ID</th><th></th></tr>{rows}</table>
       <div class="muted" style="margin-top:6px">Each target's data, scans, scan
         logs, evidence and reports are stored in its own segregated folder.
         <b>Export</b> downloads a complete plaintext bundle; <b>delete</b> removes
@@ -2377,8 +2432,8 @@ def target(cid):
       </form>
     </div>
 
-    <div class="card"><h2>Scope <span class="hint" title="{TIP['scope']}">?</span></h2>
-      <table><tr><th>Kind</th><th>Value</th><th></th></tr>{scope_rows}</table>
+    <div class="card"><h2>Scope <span class="hint" title="{TIP['scope']}">?</span> {_pg_ctl('scope')}</h2>
+      <table{_pg('scope', 'rule')}><tr><th>Kind</th><th>Value</th><th></th></tr>{scope_rows}</table>
       <form method="post" action="{url_for('add_scope', cid=cid)}" class="inline" style="margin-top:10px">
         <div style="max-width:140px"><label>Kind</label>
           <select name="kind"><option value="include">include</option><option value="exclude">exclude</option></select></div>
@@ -2399,8 +2454,8 @@ def target(cid):
         <code>-</code>/<code>exclude</code> to override the default kind.</div>
     </div>
 
-    <div class="card"><h2>Seed assets <span class="hint" title="{TIP['assets']}">?</span></h2>
-      <table><tr><th>Kind</th><th>Value</th><th></th></tr>{asset_rows}</table>
+    <div class="card"><h2>Seed assets <span class="hint" title="{TIP['assets']}">?</span> {_pg_ctl('assets')}</h2>
+      <table{_pg('assets', 'asset')}><tr><th>Kind</th><th>Value</th><th></th></tr>{asset_rows}</table>
       <form method="post" action="{url_for('add_asset', cid=cid)}" class="inline" style="margin-top:10px">
         <div style="max-width:160px"><label>Kind</label>
           <select name="kind">
@@ -2413,8 +2468,8 @@ def target(cid):
 
     <div class="card"><h2>Tasks
       <span class="hint" title="{TIP['status']}">?</span>
-      <span id="live-dot" class="live" style="margin-left:10px"></span></h2>
-      <table id="target-tasks-body"><tr><th>Title</th><th>Status</th><th>Goal</th></tr>{task_rows}</table>
+      <span id="live-dot" class="live" style="margin-left:10px"></span> {_pg_ctl('target-tasks')}</h2>
+      <table id="target-tasks-body"{_pg('target-tasks', 'task')}><tr><th>Title</th><th>Status</th><th>Goal</th></tr>{task_rows}</table>
       <form method="post" action="{url_for('add_task', cid=cid)}" style="margin-top:10px">
         <div class="row">
           <div><label>Title</label><input name="title" required placeholder="External recon"></div>
@@ -2694,19 +2749,13 @@ def tasks():
         new_form = (f"<div class='muted' style='margin-top:10px'>Create a "
                     f"<a href='{url_for('index')}'>target</a> first, then you can add tasks here.</div>")
 
-    size_opts = "".join(
-        f"<option value='{v}'{' selected' if v == '10' else ''}>{v}</option>"
-        for v in ("5", "10", "15", "20", "25", "50", "100", "All"))
     return page(_render_queue_card(db)
                 + f"<div class='card'><h2>All tasks "
                 f"<span class='hint' title=\"{TIP['status']}\">?</span>"
                 f"<span id='live-dot' class='live' style='margin-left:10px'></span>"
-                f"<span style='float:right;font-size:12px;font-weight:400' class='muted'>"
-                f"Show <select id='tasks-pagesize' onchange='setTasksPageSize(this.value)' "
-                f"style='width:auto;padding:2px 6px;display:inline-block'>{size_opts}</select> per page</span></h2>"
-                f"<table id='tasks-body'><tr><th>Title</th><th>Status</th><th>Goal</th></tr>"
-                f"{rows}</table>"
-                f"<div id='tasks-pagination' class='pager'></div></div>"
+                f" {_pg_ctl('tasks')}</h2>"
+                f"<table id='tasks-body'{_pg('tasks', 'task')}><tr><th>Title</th><th>Status</th><th>Goal</th></tr>"
+                f"{rows}</table></div>"
                 f"<div class='card'><h2>New task</h2>{new_form}</div>",
                 poll={"type": "tasks"})
 
@@ -2811,13 +2860,13 @@ def task_view(tid):
     </div>
     {approvals_card}
     <div class="card"><h2>Intents <span class="muted" style="font-weight:400">(exploration frontier)</span>
-      <span class="hint" title="{TIP['intents']}">?</span></h2>
-      <table id="intents-body"><tr><th>Summary</th><th>Status</th></tr>{intent_rows}</table></div>
-    <div class="card"><h2>Findings <span class="hint" title="{TIP['findings']}">?</span></h2>
-      <table id="findings-body"><tr><th>Sev</th><th>Title</th><th>Status</th><th>Evidence</th></tr>{find_rows}</table></div>
+      <span class="hint" title="{TIP['intents']}">?</span> {_pg_ctl('intents')}</h2>
+      <table id="intents-body"{_pg('intents', 'intent')}><tr><th>Summary</th><th>Status</th></tr>{intent_rows}</table></div>
+    <div class="card"><h2>Findings <span class="hint" title="{TIP['findings']}">?</span> {_pg_ctl('task-findings')}</h2>
+      <table id="findings-body"{_pg('task-findings', 'finding')}><tr><th>Sev</th><th>Title</th><th>Status</th><th>Evidence</th></tr>{find_rows}</table></div>
     {report_card}
-    <div class="card"><h2>Facts <span class="hint" title="{TIP['facts']}">?</span></h2>
-      <ul id="facts-list">{fact_rows}</ul></div>
+    <div class="card"><h2>Facts <span class="hint" title="{TIP['facts']}">?</span> {_pg_ctl('facts')}</h2>
+      <ul id="facts-list"{_pg('facts', 'fact')}>{fact_rows}</ul></div>
     <p><a href="{url_for('target', cid=t['company_id'])}">&larr; target</a></p>
     """
     return page(body, poll={"type": "task", "id": tid})
@@ -2936,7 +2985,7 @@ def _generated_reports_card(db) -> str:
             task_blocks += (
                 f"<h3 style='margin-top:10px'><a href='{url_for('task_view', tid=t['id'])}'>"
                 f"{_html_escape(t['title'])}</a> <span class='muted'>· {len(files)} report(s)</span></h3>"
-                f"<table><tr><th>File</th><th>Size</th><th></th></tr>{rows}</table>")
+                f"<table{_pg('reports', 'report')}><tr><th>File</th><th>Size</th><th></th></tr>{rows}</table>")
         if task_blocks:
             sections += (f"<div class='card'><h2>{_html_escape(cname)}</h2>{task_blocks}"
                          "<div class='muted' style='margin-top:6px'>Saved under "
@@ -2945,7 +2994,7 @@ def _generated_reports_card(db) -> str:
         return ("<div class='card'><h2>Generated reports</h2>"
                 "<div class='muted'>None yet — generate one above and it's saved in its "
                 "task folder.</div></div>")
-    return ("<div class='card'><h2>Generated reports</h2>"
+    return (f"<div class='card'><h2>Generated reports {_pg_ctl('reports')}</h2>"
             "<div class='muted'>Previously generated reports, grouped by target and "
             "task. Each is stored in its task's folder.</div></div>" + sections)
 
@@ -3530,8 +3579,9 @@ def bounty_page():
         f"<td>{_html_escape(j['importer'])}</td><td>{'fetch programs' if j['kind'] == 'list' else 'export'}</td>"
         f"<td>{status_badge(_BJ_STATE[j['status']])}</td>"
         f"<td class='muted'>{_time.strftime('%H:%M:%S', _time.localtime(j['started']))}</td></tr>"
-        for j in jobs[:10])
-    jobs_card = (f"<div class='card'><h2>Recent jobs</h2><table><tr><th>Job</th><th>Importer"
+        for j in jobs)
+    jobs_card = (f"<div class='card'><h2>Recent jobs {_pg_ctl('bounty-jobs')}</h2>"
+                 f"<table{_pg('bounty-jobs', 'job')}><tr><th>Job</th><th>Importer"
                  f"</th><th>Kind</th><th>Status</th><th>Started</th></tr>{job_rows}</table>"
                  "<div class='muted' style='margin-top:6px'>Kept in memory; cleared on "
                  "restart. The exported files stay.</div></div>") if jobs else ""
@@ -3551,7 +3601,7 @@ def bounty_page():
             for e in items)
         ex_html += (f"<h3 style='margin-top:10px'>{_html_escape(imp_name)} "
                     f"<span class='muted'>· {len(items)}</span></h3>"
-                    f"<table><tr><th>Program</th><th></th></tr>{ex_rows}</table>")
+                    f"<table{_pg('bounty-exports', 'export')}><tr><th>Program</th><th></th></tr>{ex_rows}</table>")
     ex_html = ex_html or "<div class='muted'>No exports yet — open an importer above.</div>"
 
     body = f"""
@@ -3568,7 +3618,7 @@ def bounty_page():
         inside the WebUI process.</div>
     </div>
     {jobs_card}
-    <div class="card"><h2>Exports</h2>
+    <div class="card"><h2>Exports {_pg_ctl('bounty-exports')}</h2>
       <div class="muted" style="margin-bottom:6px">Files in <code>{_html_escape(BOUNTY_EXPORT_ROOT)}</code>
         (also where <code>scripts/import-bounty.py</code> writes when run from the repo root).
         <b>Review the scope</b> before creating a target: it lists everything that was not
@@ -3793,24 +3843,29 @@ def bounty_job(jid):
             for p in j["programs"])
         body += f"""
     <form method="post" action="{url_for('bounty_export', jid=j['id'])}">
-    <div class="card"><h2>Programs <span class="muted">· {len(j['programs'])}</span></h2>
+    <div class="card"><h2>Programs <span class="muted">· {len(j['programs'])}</span> {_pg_ctl('bounty-programs')}</h2>
       <div class="inline" style="margin-bottom:8px">
         <div style="flex:1"><input id="bfilter" placeholder="filter by name / handle / state"></div>
-        <button type="button" class="btn ghost sm" id="bsel">select visible</button>
+        <button type="button" class="btn ghost sm" id="bsel"
+          title="Select every program matching the filter, on all pages">select matching</button>
         <button type="button" class="btn ghost sm" id="bnone">clear</button>
       </div>
-      <div style="max-height:520px;overflow:auto"><table id="btable"><tr><th></th><th>Program</th>
-        <th>State</th><th></th></tr>{rows or "<tr><td colspan=4 class='muted'>No programs.</td></tr>"}</table></div>
+      <table id="btable"{_pg('bounty-programs', 'program')}><tr><th></th><th>Program</th>
+        <th>State</th><th></th></tr>{rows or "<tr><td colspan=4 class='muted'>No programs.</td></tr>"}</table>
       <div style="margin-top:10px"><button>Export selected</button>
         <span class="muted" style="margin-left:8px">Fetches each scope and writes
         <code>.target.json</code> + <code>.scope.txt</code>; you review before importing.</span></div>
     </div></form>
     <script>(function(){{
-      var f=document.getElementById('bfilter'), rows=document.querySelectorAll('tr.bprog');
+      var f=document.getElementById('bfilter'), rows=document.querySelectorAll('tr.bprog'),
+          tbl=document.getElementById('btable');
+      // filtered-out rows get .pg-out: hidden and not counted by the pager
       f.addEventListener('input',function(){{ var q=f.value.toLowerCase();
-        rows.forEach(function(r){{ r.style.display = r.textContent.toLowerCase().indexOf(q)>=0?'':'none'; }}); }});
+        rows.forEach(function(r){{ var out=r.textContent.toLowerCase().indexOf(q)<0;
+          r.classList.toggle('pg-out',out); if(!out) r.hidden=false; }});
+        tbl._pgPage=1; pgApply(tbl); }});
       document.getElementById('bsel').addEventListener('click',function(){{
-        rows.forEach(function(r){{ if(r.style.display!=='none') r.querySelector('input').checked=true; }}); }});
+        rows.forEach(function(r){{ if(!r.classList.contains('pg-out')) r.querySelector('input').checked=true; }}); }});
       document.getElementById('bnone').addEventListener('click',function(){{
         rows.forEach(function(r){{ r.querySelector('input').checked=false; }}); }});
     }})();</script>"""
@@ -3828,8 +3883,8 @@ def bounty_job(jid):
             + "</td></tr>" for r in res["results"])
         body += f"""
     <div class="card"><h2>Exported <span class="muted">· {res['programs'] - res['failed']}/{res['programs']}
-      program(s) · {res['total_include']} include / {res['total_exclude']} exclude</span></h2>
-      <table><tr><th>Program</th><th></th></tr>{rows}</table>
+      program(s) · {res['total_include']} include / {res['total_exclude']} exclude</span> {_pg_ctl('bounty-exported')}</h2>
+      <table{_pg('bounty-exported', 'program')}><tr><th>Program</th><th></th></tr>{rows}</table>
       <div class="muted" style="margin-top:6px">Saved in <code>{_html_escape(res['out_dir'])}</code>
         · <a target="_blank" href="{url_for('bounty_export_file', importer=j['importer'], filename='INDEX.md')}">INDEX.md</a>.
         <b>Review scope</b> first — the platform's wording is authoritative, not the importer.</div>
@@ -4011,16 +4066,11 @@ def _pb_kpi_card(db) -> str:
 
 
 def _pb_candidates_card(db) -> str:
-    size_opts = "".join(
-        f"<option value='{v}'{' selected' if v == '10' else ''}>{v}</option>"
-        for v in ("5", "10", "15", "20", "25", "50", "100", "All"))
     return f"""
     <div class="card"><h2>Rule suggestions (candidates)
       <span class="hint" title="{TIP['pb_candidate']}">?</span>
       <span id='cand-live' class='live' style='margin-left:10px'></span>
-      <span style='float:right;font-size:12px;font-weight:400' class='muted'>Show
-        <select id='cand-pagesize' onchange='setCandPageSize(this.value)'
-          style='width:auto;padding:2px 6px;display:inline-block'>{size_opts}</select> per page</span></h2>
+      {_pg_ctl('cand')}</h2>
       <div class="inline" style="gap:8px;margin-bottom:8px">
         <button id="cand-promote-sel" class="btn sm" disabled
           onclick="candActionSelected('promote')">Promote selected</button>
@@ -4028,13 +4078,12 @@ def _pb_candidates_card(db) -> str:
           onclick="candActionSelected('dismiss')">Dismiss selected</button>
         <span id="cand-selinfo" class="muted" style="font-size:12px"></span>
       </div>
-      <table><thead><tr>
+      <table id="cand-table"{_pg('cand', 'candidate')}><thead><tr>
         <th style="width:22px"><input type="checkbox" id="cand-selall" style="width:auto"
           title="Select all on this page" onclick="candSelectAllPage(this.checked)"></th>
         <th>Decision → tool</th><th>Seen</th><th>Targets</th>
         <th>Saving / use</th><th>Cumulative</th><th>Yield</th><th></th></tr></thead>
         <tbody id="cand-body"><tr><td colspan=8 class="muted">Loading…</td></tr></tbody></table>
-      <div id="cand-pager" class="pager"></div>
       <div class="muted" style="margin-top:6px">Saving / use = average model tokens a
         rule would remove per occurrence; cumulative = that × times seen.</div>
     </div>"""
@@ -4280,14 +4329,14 @@ def findings_all():
                 f"<h3 style='margin-top:12px'>"
                 f"<a href='{url_for('task_view', tid=tid)}'>{_html_escape(t.get('title','task'))}</a>"
                 f" <span class='muted'>· {len(flist)} finding(s)</span></h3>"
-                f"<table><tr><th>Sev</th><th>Title</th><th>Status</th><th>PoE</th>"
+                f"<table{_pg('findings', 'finding')}><tr><th>Sev</th><th>Title</th><th>Status</th><th>PoE</th>"
                 f"<th>Evidence</th></tr>{rows}</table>")
         cards += (f"<div class='card'><h2>{_html_escape(cname)} "
                   f"<span class='muted' style='font-weight:400'>· {total} finding(s)</span></h2>"
                   f"{task_sections}</div>")
 
     header = ("<div class='card'><h2>Findings "
-              f"<span class='hint' title=\"{TIP['findings']}\">?</span></h2>"
+              f"<span class='hint' title=\"{TIP['findings']}\">?</span> {_pg_ctl('findings')}</h2>"
               "<div class='muted'>Grouped by target, then task. Change a finding's "
               "status from the dropdown — see <a href='" + url_for('help_page') +
               "#findings'>Help</a> for the open → verified → fixed workflow.</div></div>")
@@ -4619,9 +4668,10 @@ def _update_card() -> str:
             f"<td>{esc(str(h.get('ref') or ''))}</td>"
             f"<td>{esc(str(h.get('from_version') or ''))} → {esc(str(h.get('to_version') or ''))}</td>"
             f"<td>{esc(str(h.get('requested_by') or ''))}</td>"
-            f"<td class='muted'>{esc(str(h.get('message') or ''))}</td></tr>" for h in hist[:10])
+            f"<td class='muted'>{esc(str(h.get('message') or ''))}</td></tr>" for h in hist)
         status_html += ("<details style='margin-top:6px'><summary class='muted'>Update history"
-                        "</summary><table><tr><th>Finished</th><th>Result</th><th>Branch</th>"
+                        f"</summary><div style='overflow:hidden;margin:6px 0'>{_pg_ctl('update-history')}</div>"
+                        f"<table{_pg('update-history', 'update')}><tr><th>Finished</th><th>Result</th><th>Branch</th>"
                         f"<th>Version</th><th>By</th><th>Message</th></tr>{rows}</table></details>")
 
     pend = s["pending"]
@@ -4797,11 +4847,11 @@ def _backup_card() -> str:
             <form method="post" action="{url_for('backup_delete', name=b['name'])}" class="inline"
                   onsubmit="return confirm('Delete {n}?')"><button class="btn ghost sm">Delete</button></form>
           </div></td></tr>""")
-    table = ("<table><tr><th>Backup</th><th>Created</th><th>Version</th><th>Size</th><th></th></tr>"
+    table = (f"<table{_pg('backups', 'backup')}><tr><th>Backup</th><th>Created</th><th>Version</th><th>Size</th><th></th></tr>"
              + "".join(rows) + "</table>") if rows else "<div class='muted'>No backups yet.</div>"
     return f"""
     <div class="card" id="backup"><h2>Backup &amp; restore
-      <span class="hint" title="{TIP['backup']}">?</span></h2>
+      <span class="hint" title="{TIP['backup']}">?</span> {_pg_ctl('backups')}</h2>
       <div class="muted">One file with this whole instance: database (targets, tasks,
         findings, traffic, playbook learning), per-target files, settings, WebUI login,
         playbooks, bounty importer settings and exports, config.json, custom report
@@ -4914,10 +4964,10 @@ def approvals_page():
         cards.append(
             f"<div class='card'><h2><a href='{url_for('task_view', tid=tid)}'>"
             f"{_html_escape(tk['title'])}</a></h2>"
-            f"<table>{_approvals_html(tid, items)}</table></div>")
+            f"<table{_pg('approvals', 'call')}>{_approvals_html(tid, items)}</table></div>")
     mode = uisettings.load_settings(CFG)["approve_tool_calls"]
     head = (f"<div class='card'><h2>Tool calls awaiting approval "
-            f"<span class='hint' title=\"{TIP['approve_tool_calls']}\">?</span></h2>"
+            f"<span class='hint' title=\"{TIP['approve_tool_calls']}\">?</span> {_pg_ctl('approvals')}</h2>"
             f"<div class='muted'>Approval mode: <b>{_html_escape(mode)}</b> "
             f"(<a href='{url_for('settings')}'>Settings → Tasks</a>)</div></div>")
     return page(head + ("".join(cards) or
@@ -5081,8 +5131,8 @@ def logs_page():
         use <b>Refresh</b> or tick <b>Live</b> to auto-update.</div>
     </div>
 
-    <div class="card"><h2>Log files</h2>
-      <table><tr><th>File</th><th>Size</th><th></th></tr>{file_rows}</table>
+    <div class="card"><h2>Log files {_pg_ctl('log-files')}</h2>
+      <table{_pg('log-files', 'file')}><tr><th>File</th><th>Size</th><th></th></tr>{file_rows}</table>
       <div class="muted" style="margin-top:6px">Rotated files are gzip-compressed
         (<code>.gz</code>); downloading one decompresses it for you.</div>
     </div>

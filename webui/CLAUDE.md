@@ -87,6 +87,13 @@ Flask UI: targets CRUD + tasks + findings + reports + playbooks + logs + Setting
 - **Repeat guard** (`svc_set_repeat_window`, route `settings_repeat`, form in the
   Settings → Tasks card; API `PATCH /settings/repeat-guard`): uisettings
   `repeat_window_minutes`; engine side in harness/CLAUDE.md.
+- **Paging** (any list that can grow): generic pager in `BASE` (`pgApply` /
+  `pgInit`). Tag the `<table>`/`<ul>` with `_pg("<key>", "<noun>")` and put
+  `_pg_ctl("<key>")` in the card `<h2>`; page size is saved per key in
+  localStorage. Rows are hidden in place (`hidden`), so pollers just rewrite the
+  rows and a MutationObserver re-pages them, keeping the page. `<th>` rows and
+  single colspan placeholder rows aren't counted; add class `pg-out` to filter a
+  row out (see bounty Programs). Don't hand-roll another pager.
 - **Logs** page is static by default (no `POLL`); a Refresh button + Live checkbox
   drive a page-local poller that skips updates while text is selected. Force
   rotation calls `logkit.force_rotate()`.
