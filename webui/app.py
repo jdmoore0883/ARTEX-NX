@@ -847,10 +847,95 @@ def _active_runs() -> list[str]:
     return [t for t, st in RUN_STATE.items() if st in ("running", "queued")]
 
 
-def svc_update_check(force: bool = False) -> dict:
+def svc_update_check(force: bool = False, scheduled: bool = False) -> dict:
     """Branches of the update repo with their VERSION, each compared with the
-    running version. Cached ~5 min unless force."""
-    return _decorate_check(updater.check(force=force), log_errors=True)
+    running version. Cached ~5 min unless force. CHECK only: nothing is applied.
+    Every real check (manual or scheduled) is recorded so the schedule counts it."""
+    before = (updater.cached() or {}).get("checked_at")
+    data = _decorate_check(updater.check(force=force), log_errors=True)
+    if data.get("checked_at") != before:
+        newer = [{"name": b["name"], "version": b["version"]} for b in
+                 updater.newer_branches(data, RUNNING_VERSION, updater.installed_ref())]
+        uisettings.save_settings(CFG, {"update_check_last": int(data["checked_at"]),
+                                       "update_check_result": {
+                                           "checked_at": int(data["checked_at"]),
+                                           "error": data.get("error", ""),
+                                           "newer": newer}})
+        if scheduled and newer and not data.get("error"):
+            LOG.warning("update available — %s", logkit.kv(
+                running=RUNNING_VERSION,
+                newer=",".join(f"{b['name']}={b['version']}" for b in newer),
+                note="scheduled check only; apply it under Settings → Software updates"))
+    return data
+
+
+def svc_update_schedule() -> dict:
+    """The automatic-check schedule, when it last ran and when it runs next."""
+    s = uisettings.load_settings(CFG)
+    sched, at, day, last = (s["update_check_schedule"], s["update_check_time"],
+                            s["update_check_day"], s["update_check_last"])
+    nxt = updater.next_check_at(sched, at, day, last, _time.time())
+    return {"schedule": sched, "time": at, "day": day,
+            "last_check": last or None, "next_check": int(nxt) if nxt else None}
+
+
+def svc_set_update_schedule(schedule, at_time=None, day=None) -> dict:
+    """schedule: off | hourly | daily | weekly; at_time HH:MM (server local time,
+    daily/weekly); day mon..sun (weekly). Checks only; updates are never applied
+    automatically."""
+    sched = str(schedule or "").strip().lower()
+    if sched not in uisettings.UPDATE_CHECK_SCHEDULES:
+        raise ServiceError("schedule must be off, hourly, daily or weekly")
+    upd = {"update_check_schedule": sched}
+    if at_time not in (None, ""):
+        at_time = str(at_time).strip()
+        if not updater.TIME_RE.match(at_time):
+            raise ServiceError("time must be HH:MM (24-hour, server local time)")
+        hh, mm = at_time.split(":")
+        upd["update_check_time"] = f"{int(hh):02d}:{mm}"
+    if day not in (None, ""):
+        day = str(day).strip().lower()[:3]
+        if day not in uisettings.UPDATE_CHECK_DAYS:
+            raise ServiceError("day must be one of: " + ", ".join(uisettings.UPDATE_CHECK_DAYS))
+        upd["update_check_day"] = day
+    uisettings.save_settings(CFG, upd)
+    LOG.info("update check schedule changed — %s", logkit.kv(user=_display_user(), **upd))
+    return svc_update_schedule()
+
+
+def _update_available() -> list[dict]:
+    """Newer versions found by the last check (memory, else the saved result),
+    re-compared with the running version so an applied update clears it."""
+    data = updater.cached()
+    if data is None:
+        saved = uisettings.load_settings(CFG).get("update_check_result") or {}
+        data = {"branches": saved.get("newer") or []}
+    return updater.newer_branches(data, RUNNING_VERSION, updater.installed_ref())
+
+
+_update_check_started = False
+
+
+def _update_check_loop():
+    """Runs scheduled update CHECKS (never applies anything). Wakes every minute."""
+    while not _SHUTTING_DOWN.wait(60):
+        try:
+            s = uisettings.load_settings(CFG)
+            if updater.check_due(s["update_check_schedule"], s["update_check_time"],
+                                 s["update_check_day"], s["update_check_last"], _time.time()):
+                svc_update_check(force=True, scheduled=True)
+        except Exception as e:
+            LOG.warning("scheduled update check failed — %s", logkit.kv(
+                error=str(e), hint="the scheduler keeps running; check settings file "
+                                   "permissions and outbound HTTPS to GitHub"), exc_info=True)
+
+
+def _ensure_update_checker():
+    global _update_check_started
+    if not _update_check_started:
+        _update_check_started = True
+        threading.Thread(target=_update_check_loop, daemon=True,
+                         name="update-check").start()
 
 
 def _decorate_check(data: dict, log_errors: bool = False) -> dict:
@@ -882,6 +967,8 @@ def svc_update_state() -> dict:
         "pending": updater.read_request(conf), "status": updater.read_status(conf),
         "active_runs": len(_active_runs()),
         "last_check": _decorate_check(cached) if cached else None,
+        "check_schedule": svc_update_schedule(),
+        "update_available": _update_available(),
     }
 
 
@@ -1253,6 +1340,7 @@ def _ensure_watchdog():
         _reconcile_orphans()
         _resume_after_restart()
         threading.Thread(target=_watchdog_loop, daemon=True).start()
+        _ensure_update_checker()
 
 
 # ---- Tooltip help (summaries; full detail on /help) -------------------------
@@ -1314,6 +1402,12 @@ TIP = {
                 "version on each. Applying an update downloads that branch and runs its "
                 "installer as root (via the artexnx-update systemd units), keeping your "
                 "config, data and login, then restarts the services."),
+    "update_check_schedule": ("Check GitHub for a newer version on a schedule (server local "
+                              "time). It only CHECKS: a newer version shows a badge in the "
+                              "header and here, and is never installed until you apply it. "
+                              "Off = check only when you click Check for updates. A slot "
+                              "missed while the WebUI was down is checked once on the next "
+                              "start-up minute."),
     "update_branch": ("Any branch of the repo: main = production, dev = in-progress work; "
                       "other branches (e.g. alpha/beta) appear here automatically. "
                       "Switching to an older version is allowed."),
@@ -1696,6 +1790,8 @@ BASE = """
  <a href="{{ url_for('api_docs') }}" target="_blank" title="REST API explorer (Swagger UI)">API</a>
  {% if pending_approvals %}<a href="{{ url_for('approvals_page') }}" class="st st-queued"
    title="Tool calls waiting for your approval">⚑ {{ pending_approvals }} approval{{ 's' if pending_approvals != 1 }}</a>{% endif %}
+ {% if update_available %}<a href="{{ url_for('settings') }}#updates" class="st st-done"
+   title="A newer version is available ({{ update_available[0].name }} {{ update_available[0].version }}). Nothing is installed until you apply it.">⬆ update {{ update_available[0].version }}</a>{% endif %}
  <span class="hmeta"><span class="muted hagent">agent: {{ agent }}</span>
  <select id="themeSel" title="Theme" onchange="applyTheme(this.value)"></select>
  <button class="btn sm ghost themebtn" title="Toggle dark / light"
@@ -2184,6 +2280,7 @@ def page(body, poll=None):
     return render_template_string(
         BASE, body=body, agent=CFG["agent_url"], version=get_version(),
         pending_approvals=_pending_approval_count(),
+        update_available=_update_available(),
         active=_active_tab(),
         structural_css=STRUCTURAL_CSS,
         default_theme=(DEFAULT_THEME if DEFAULT_THEME in list_themes() else
@@ -4692,6 +4789,51 @@ def _update_card() -> str:
                   f"<span class='muted'>"
                   f"{('last checked ' + _fmt_ts(chk['checked_at'])) if chk else 'not checked yet'}"
                   f"</span></form>")
+    cs = s["check_schedule"]
+    sched_opts = "".join(
+        f"<option value='{v}'{' selected' if cs['schedule'] == v else ''}>{lbl}</option>"
+        for v, lbl in (("off", "Off (manual only)"), ("hourly", "Every hour"),
+                       ("daily", "Daily"), ("weekly", "Weekly")))
+    day_opts = "".join(
+        f"<option value='{d}'{' selected' if cs['day'] == d else ''}>{d.capitalize()}</option>"
+        for d in uisettings.UPDATE_CHECK_DAYS)
+    next_txt = (f"next check {_fmt_ts(cs['next_check'])}" if cs["next_check"]
+                else "automatic checks are off")
+    sched_html = f"""
+      <form method="post" action="{url_for('settings_update_schedule')}" id="upd-sched"
+            style="margin-top:12px">
+        <div class="row">
+          <div style="max-width:200px"><label title="{TIP['update_check_schedule']}">
+            Check automatically</label>
+            <select name="schedule" id="upd-sched-sel">{sched_opts}</select></div>
+          <div style="max-width:130px" class="upd-sched-at"><label>At (server time)</label>
+            <input type="time" name="time" value="{esc(cs['time'])}"></div>
+          <div style="max-width:130px" class="upd-sched-day"><label>On</label>
+            <select name="day">{day_opts}</select></div>
+        </div>
+        <div style="margin-top:8px" class="inline"><button class="btn sm">Save schedule</button>
+          <span class="muted">{esc(next_txt)} · checks only, updates are never applied
+          automatically</span></div>
+      </form>
+      <script>
+      (function(){{
+        var sel=document.getElementById('upd-sched-sel'); if(!sel) return;
+        function sync(){{
+          var v=sel.value;
+          document.querySelectorAll('#upd-sched .upd-sched-at').forEach(function(e){{
+            e.hidden=!(v==='daily'||v==='weekly'); }});
+          document.querySelectorAll('#upd-sched .upd-sched-day').forEach(function(e){{
+            e.hidden=v!=='weekly'; }});
+        }}
+        sel.addEventListener('change',sync); sync();
+      }})();
+      </script>"""
+    avail = s["update_available"]
+    if avail:
+        sched_html = (f"<div style='margin-top:10px'><span class='st st-done'>⬆ newer version "
+                      f"available: {', '.join(esc(b['name']) + ' ' + esc(b['version']) for b in avail)}"
+                      "</span> <span class='muted'>apply it below when you are ready</span></div>"
+                      + sched_html)
     table_html = form_html = ""
     if chk and chk.get("error"):
         table_html = f"<div class='st st-failed' style='margin-top:8px'>{esc(chk['error'])}</div>"
@@ -4783,7 +4925,7 @@ def _update_card() -> str:
       <div class="muted">{head}</div>
       {status_html}{pend_html}
       <div class="muted" id="upd-live"></div>
-      {check_html}{table_html}{form_html}
+      {sched_html}{check_html}{table_html}{form_html}
     </div>{script}"""
 
 
@@ -4796,6 +4938,20 @@ def update_check():
         newer = [b["name"] for b in data["branches"] if b["compare"] == "newer"]
         flash(f"Newer version available on: {', '.join(newer)}." if newer
               else "No newer version on any branch.")
+    return redirect(url_for("settings") + "#updates")
+
+
+@app.route("/settings/update/schedule", methods=["POST"])
+def settings_update_schedule():
+    try:
+        cs = svc_set_update_schedule(request.form.get("schedule"), request.form.get("time"),
+                                     request.form.get("day"))
+    except ServiceError as e:
+        flash(str(e)); return redirect(url_for("settings") + "#updates")
+    flash(f"Automatic update checks: {cs['schedule']}"
+          + (f" — next check {_fmt_ts(cs['next_check'])}." if cs["next_check"] else ".")
+          + (" Updates are only checked, never applied automatically."
+             if cs["schedule"] != "off" else ""))
     return redirect(url_for("settings") + "#updates")
 
 

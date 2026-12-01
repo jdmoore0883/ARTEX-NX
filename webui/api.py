@@ -1319,6 +1319,29 @@ def check_updates():
     return ok(M.svc_update_check(force=True))
 
 
+@op("GET", "/updates/schedule", "Automatic update-check schedule", "Updates")
+def get_update_schedule():
+    """`schedule` (off | hourly | daily | weekly), `time` (HH:MM server local
+    time), `day` (mon..sun), `last_check` and `next_check` (Unix time or null)."""
+    return ok(M.svc_update_schedule())
+
+
+@op("PATCH", "/updates/schedule", "Set the automatic update-check schedule", "Updates",
+    ui=["settings_update_schedule"], json_body=obj({
+        "schedule": {"type": "string", "enum": ["off", "hourly", "daily", "weekly"]},
+        "time": {**STR, "description": "HH:MM, 24-hour, server local time (daily/weekly)"},
+        "day": {"type": "string", "enum": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
+                "description": "Weekday (weekly)"}}, ["schedule"]))
+def set_update_schedule():
+    """Scheduled runs only CHECK for updates (like `POST /updates/check`); a
+    newer version is reported, never applied automatically."""
+    d = body()
+    for k in ("schedule", "time", "day"):
+        if k in d and d[k] is not None and not isinstance(d[k], str):
+            raise ApiError(f"{k} must be a string.")
+    return ok(M.svc_set_update_schedule(need(d, "schedule"), d.get("time"), d.get("day")))
+
+
 @op("POST", "/updates/apply", "Apply an update now or schedule it", "Updates",
     ui=["update_apply"], json_body=obj({
         "ref": {**STR, "description": "Branch name, e.g. main or dev"},

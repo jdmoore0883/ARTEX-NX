@@ -292,6 +292,13 @@ pick a branch (`main`, `dev`, or any other), and apply now or schedule it. The
 services restart on their own. Details and how it works: `docs/INSTALL.md`
 ("Updating from the WebUI"). API: `/api/v1/updates/*`.
 
+**Check automatically** (same card) runs the check on a schedule: off (default,
+manual only), every hour, daily at a time, or weekly on a day and time (server
+local time). A scheduled run only **checks**: when the installed branch has a
+newer version, a **⬆ update** badge shows in the header and on the card, and a
+WARNING line is logged. Nothing is downloaded or installed until you apply it.
+A check missed while the WebUI was down runs once at the next start.
+
 ## Whole-instance backup & restore
 
 **Settings → Backup & restore** writes one `artexnx-backup-<time>[-label].tar.gz`

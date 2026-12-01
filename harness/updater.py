@@ -184,6 +184,71 @@ def check(force: bool = False, conf: dict | None = None) -> dict:
     return data
 
 
+def newer_branches(data: dict | None, running: str, installed_ref: str = "") -> list[dict]:
+    """Branches from a check result whose VERSION is newer than `running`.
+    With a known installed branch only that branch counts (a dev install is not
+    told about main and vice versa); otherwise any branch does."""
+    out = [b for b in (data or {}).get("branches", [])
+           if b.get("version") and compare_versions(b["version"], running) > 0]
+    if installed_ref:
+        out = [b for b in out if b.get("name") == installed_ref]
+    return out
+
+
+# --------------------------------------------------------------------------- #
+#  Automatic (scheduled) checks — CHECK only, never apply
+# --------------------------------------------------------------------------- #
+CHECK_SCHEDULES = ("off", "hourly", "daily", "weekly")
+WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")   # datetime.weekday() order
+TIME_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
+
+
+def last_slot(schedule: str, at_time: str, weekday: str, now: float) -> float | None:
+    """Epoch of the most recent scheduled check slot at or before `now` (server
+    local time), or None when the schedule is off. hourly has no fixed slot: it
+    returns now - 3600, i.e. "due once the last check is an hour old"."""
+    from datetime import datetime, timedelta
+    if schedule == "hourly":
+        return now - 3600
+    if schedule not in ("daily", "weekly"):
+        return None
+    m = TIME_RE.match(at_time or "") or TIME_RE.match("03:00")
+    dt = datetime.fromtimestamp(now).replace(hour=int(m.group(1)), minute=int(m.group(2)),
+                                             second=0, microsecond=0)
+    if schedule == "daily":
+        if dt.timestamp() > now:
+            dt -= timedelta(days=1)
+    else:
+        wd = WEEKDAYS.index(weekday) if weekday in WEEKDAYS else 0
+        dt -= timedelta(days=(dt.weekday() - wd) % 7)
+        if dt.timestamp() > now:
+            dt -= timedelta(days=7)
+    return dt.timestamp()
+
+
+def check_due(schedule: str, at_time: str, weekday: str, last_check: float,
+              now: float) -> bool:
+    """True when a scheduled check should run now: the most recent slot has
+    passed since the last check (manual checks count). A slot missed while the
+    WebUI was down is caught up once, not once per missed slot."""
+    slot = last_slot(schedule, at_time, weekday, now)
+    return slot is not None and (last_check or 0) < slot
+
+
+def next_check_at(schedule: str, at_time: str, weekday: str, last_check: float,
+                  now: float) -> float | None:
+    """When the next scheduled check will run (for display), or None if off."""
+    if schedule == "off" or schedule not in CHECK_SCHEDULES:
+        return None
+    if check_due(schedule, at_time, weekday, last_check, now):
+        return now
+    if schedule == "hourly":
+        return (last_check or now) + 3600
+    step = 86400 if schedule == "daily" else 7 * 86400
+    # The slot after the current one; DST shifts are within the minute-loop slack.
+    return last_slot(schedule, at_time, weekday, now + step)
+
+
 # --------------------------------------------------------------------------- #
 #  Request / status files
 # --------------------------------------------------------------------------- #

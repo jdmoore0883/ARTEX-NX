@@ -4,6 +4,23 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.44.0 — 2026-12-01
+
+Software updates can now be **checked for automatically** on a schedule. They
+are only checked, never applied automatically.
+
+- **Settings → Software updates → Check automatically**: Off (default, manual
+  only), Every hour, Daily at HH:MM, or Weekly on a day at HH:MM (server local
+  time). Manual checks count toward the schedule; a slot missed while the WebUI
+  was down is checked once at the next start.
+- **Update badge.** When the installed branch (any branch on a dev checkout)
+  has a newer version, a **⬆ update** badge shows in the header and on the
+  card, and a WARNING is logged. The result is saved, so the badge survives a
+  WebUI restart, and it clears once the newer version is running.
+- **API:** `GET` / `PATCH /api/v1/updates/schedule`.
+- Scheduled checks run in a WebUI background thread that wakes every minute and
+  never writes an update request; applying still needs an operator.
+
 ## 0.43.0 — 2026-12-01
 
 Every list in the WebUI that can grow long is now paged the same way as the

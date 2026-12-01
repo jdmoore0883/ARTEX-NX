@@ -109,11 +109,15 @@ curl -s $AUTH -F 'payload={"all":true,"options":{"name":"Acme Corp"}}' \
 |---|---|
 | `GET /updates/status` | running/installed version, repo + installed branch, `can_apply`/`reason`, `status` of the root updater, `pending` request, cached `last_check` (no network) |
 | `POST /updates/check` | fetch every branch's `VERSION` from GitHub; each branch gets `compare` = newer / same / older / unknown |
+| `GET /updates/schedule` | automatic-check schedule: `schedule`, `time`, `day`, `last_check`, `next_check` |
+| `PATCH /updates/schedule` | `{"schedule": "off" \| "hourly" \| "daily" \| "weekly", "time": "03:00", "day": "mon"}` — scheduled runs only CHECK; nothing is applied automatically |
 | `POST /updates/apply` | `{"ref": "dev", "run_at": "now" \| Unix time \| ISO-8601, "force": false}` (202). 409 if an update is running, or tasks are active and `force` is false |
 | `DELETE /updates/pending` | cancel a pending/scheduled update |
 
 ```bash
 curl -s $AUTH -X POST $API/updates/check
+curl -s $AUTH -X PATCH -H 'Content-Type: application/json' \
+  -d '{"schedule":"daily","time":"03:00"}' $API/updates/schedule
 curl -s $AUTH -H 'Content-Type: application/json' \
   -d '{"ref":"main","run_at":"2026-12-01T02:00:00Z"}' $API/updates/apply
 ```

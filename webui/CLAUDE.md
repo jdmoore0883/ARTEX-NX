@@ -62,6 +62,11 @@ Flask UI: targets CRUD + tasks + findings + reports + playbooks + logs + Setting
   (`scripts/artexnx-updater.py`, run via `.path` + minutely `.timer`) applies it
   with `install.sh --update`. Page loads never hit GitHub (cached check only).
   Keep that split; never run anything as root from the run-user-writable prefix.
+  **Scheduled checks** (0.44.0): uisettings `update_check_schedule|time|day`,
+  `_update_check_loop` thread (started from `_ensure_watchdog`) calls
+  `svc_update_check(scheduled=True)` when `updater.check_due()`. CHECK ONLY —
+  it must never call `write_request`. The last result is saved
+  (`update_check_result`) for the header badge (`_update_available`).
 - **Settings → Backup & restore** (`_backup_card`, `svc_backup_*`, routes
   `backup_create|download|upload|restore|delete`, API `/api/v1/backups*`): logic in
   `harness/backup.py`. Restore holds `_QLOCK` and is refused while `RUN_STATE` has

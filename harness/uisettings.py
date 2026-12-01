@@ -47,7 +47,20 @@ DEFAULTS = {
     # output is returned), and an identical planner intent is not re-dispatched.
     # Older calls, other tasks, playbook rules and retests always run. 0 = off.
     "repeat_window_minutes": 30,
+    # ----- Automatic update CHECKS (never applied automatically) -----
+    # off | hourly | daily | weekly. Off by default: no outbound call to GitHub
+    # unless the operator turns it on (or clicks "Check for updates").
+    "update_check_schedule": "off",
+    "update_check_time": "03:00",         # HH:MM server local time (daily / weekly)
+    "update_check_day": "mon",            # weekly: mon..sun
+    "update_check_last": 0,               # epoch of the last check (manual or scheduled)
+    # Summary of the last check, so the "update available" badge survives a
+    # WebUI restart: {"checked_at", "error", "newer": [{"name", "version"}]}.
+    "update_check_result": {},
 }
+
+UPDATE_CHECK_SCHEDULES = ("off", "hourly", "daily", "weekly")
+UPDATE_CHECK_DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
 REPEAT_WINDOW_MAX = 10_080   # one week
 
@@ -103,6 +116,29 @@ def load_settings(cfg: dict) -> dict:
         s["repeat_window_minutes"] = max(0, min(REPEAT_WINDOW_MAX, int(s["repeat_window_minutes"])))
     except (TypeError, ValueError):
         s["repeat_window_minutes"] = 30
+    if s.get("update_check_schedule") not in UPDATE_CHECK_SCHEDULES:
+        s["update_check_schedule"] = "off"
+    t = str(s.get("update_check_time") or "")
+    hh, _, mm = t.partition(":")
+    if not (hh.isdigit() and mm.isdigit() and int(hh) < 24 and int(mm) < 60 and len(mm) == 2):
+        s["update_check_time"] = "03:00"
+    else:
+        s["update_check_time"] = f"{int(hh):02d}:{mm}"
+    if s.get("update_check_day") not in UPDATE_CHECK_DAYS:
+        s["update_check_day"] = "mon"
+    try:
+        s["update_check_last"] = max(0, int(s.get("update_check_last") or 0))
+    except (TypeError, ValueError):
+        s["update_check_last"] = 0
+    res = s.get("update_check_result")
+    if not isinstance(res, dict):
+        res = {}
+    newer = res.get("newer") if isinstance(res.get("newer"), list) else []
+    s["update_check_result"] = {
+        "checked_at": res.get("checked_at") if isinstance(res.get("checked_at"), int) else 0,
+        "error": str(res.get("error") or "")[:500],
+        "newer": [{"name": str(b.get("name", ""))[:100], "version": str(b.get("version", ""))[:40]}
+                  for b in newer[:20] if isinstance(b, dict)]}
     s = sanitize_pb(s)
     return s
 
