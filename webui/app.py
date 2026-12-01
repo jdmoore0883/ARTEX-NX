@@ -1351,7 +1351,8 @@ TIP = {
                 "assist = a matched rule runs the tool deterministically with NO "
                 "model turn (this is where tokens actually drop); the LLM handles "
                 "only what no rule covers. "
-                "auto = assist plus candidates self-promote within your thresholds."),
+                "auto = assist plus candidates self-promote within your thresholds. "
+                "Default: assist."),
     "pb_packs": ("Packs are shareable files of rules in the playbooks/ folder "
                  "(TOML or JSON). Leave all enabled to also pick up future packs; "
                  "uncheck one to disable it for matched engagements."),
@@ -1490,7 +1491,7 @@ parameterized endpoint…), <i>then</i> run one tool. The engine consults rules
         whole run. Nothing about the engagement changes — you just see what rules
         <i>would</i> do and accumulate candidates. The trust-building dry run.</td>
     <td>none yet — but it shows what you'd save</td></tr>
-<tr><td><b>assist</b></td>
+<tr><td><b>assist</b> <span class="muted">(default)</span></td>
     <td>A matched rule runs the tool deterministically with no model call; the LLM
         is consulted only for decisions no rule covers. This is where tokens
         actually drop.</td>
@@ -1502,7 +1503,9 @@ parameterized endpoint…), <i>then</i> run one tool. The engine consults rules
 </table>
 <p class="muted">The learner runs in suggest, assist and auto alike — it always
 watches the model's real choices and distils recurring ones into
-<b>candidates</b>. Only <b>off</b> disables everything.</p>
+<b>candidates</b>. Only <b>off</b> disables everything. Decisions that could never
+become a rule (not tied to a known asset, or a fixed target) are only counted for the
+statistics, not stored or listed.</p>
 <p><b>Candidates &amp; promotion.</b> A candidate is a decision the LLM kept making
 that no rule covered. On the Playbooks page you <b>promote</b> it (it becomes a rule
 in the editable <code>learned</code> pack) or <b>dismiss</b> it — the same
@@ -3891,7 +3894,7 @@ def _automation_fields(eff: dict, all_packs: list[str], show_packs: bool = True)
     form and the per-target override form)."""
     modes = [("off", "off — rules disabled (pure LLM)"),
              ("suggest", "suggest — shadow mode, observe only"),
-             ("assist", "assist — rules run, LLM fills gaps"),
+             ("assist", "assist — rules run, LLM fills gaps (default)"),
              ("auto", "auto — assist + self-promotion")]
     mode_opts = "".join(
         f"<option value='{m}'{' selected' if eff['pb_mode'] == m else ''}>{lbl}</option>"

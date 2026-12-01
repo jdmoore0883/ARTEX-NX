@@ -4,6 +4,28 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.42.0 — 2026-12-01
+
+Playbook candidates no longer pile up as rows that can never become a rule, and
+the default automation mode is now **assist**.
+
+- **Never-promotable LLM decisions are counted, not stored.** A decision that
+  `playbooks.promotable()` rejects (not tied to a known asset, a fixed target,
+  or a placeholder spliced into a larger name) is no longer written to
+  `rule_observations`. Only per-target, per-day counters are kept in the new
+  `rule_obs_rollup` table (decisions + tokens; no tool, args or target), so the
+  Playbooks KPIs (LLM decisions, handled-locally %) and the average-LLM-turn
+  estimate behind "tokens saved" stay exact. Such decisions stop appearing in
+  the candidate list. Decisions an existing rule covers are still stored (they
+  feed "would save").
+- **One-time migration.** On first start, existing never-promotable rows are
+  folded into the counters and deleted (guarded by the new `schema_marks`
+  table; runs once, retries if the DB was locked, stats unchanged). The DB file
+  only shrinks after a `VACUUM`; otherwise the freed space is reused.
+- **Default automation mode: assist** (was suggest) — matched rules run with no
+  model turn. Installs that already saved Settings keep their stored mode;
+  change it under Settings → Playbooks automation.
+
 ## 0.41.0 — 2026-11-30
 
 Plain Debian (12/13) and other non-Kali hosts are now supported end to end.

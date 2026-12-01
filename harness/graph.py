@@ -239,6 +239,25 @@ CREATE TABLE IF NOT EXISTS rule_observations (
     promoted    INTEGER DEFAULT 0     -- 1 once this (sig,tool,args_sig) is promoted/dismissed
 );
 
+-- LLM tool decisions that can never become a rule (playbooks.promotable() says
+-- no: not tied to an asset, fixed target, badly templated) are NOT stored as
+-- rule_observations rows (0.42.0). Only these per-company, per-UTC-day counters
+-- are kept, so the playbook KPIs and the avg-LLM-turn estimate stay exact.
+CREATE TABLE IF NOT EXISTS rule_obs_rollup (
+    company_id        TEXT NOT NULL DEFAULT '',  -- opaque, as in rule_observations
+    day               TEXT NOT NULL,             -- YYYY-MM-DD (UTC)
+    llm_decisions     INTEGER NOT NULL DEFAULT 0,
+    llm_tokens        INTEGER NOT NULL DEFAULT 0,
+    tokened_decisions INTEGER NOT NULL DEFAULT 0, -- decisions with tokens > 0 (for averages)
+    PRIMARY KEY (company_id, day)
+);
+
+-- One-shot data migrations that have run (name -> time). Checked per Graph().
+CREATE TABLE IF NOT EXISTS schema_marks (
+    name    TEXT PRIMARY KEY,
+    done_at REAL NOT NULL
+);
+
 -- Executed-command fingerprints per task, so chains and restart/continue never
 -- re-run an identical command.
 CREATE TABLE IF NOT EXISTS playbook_exec (
@@ -327,6 +346,73 @@ class Graph:
                 capped=self.migrated_capped,
                 note="budget-exhausted tasks left as 'wrapup'/'interrupted' by "
                      "older versions are now 'capped'"))
+        self._migrate_unpromotable()
+
+    _UNPROMOTABLE_MARK = "0.42.0-unpromotable-rollup"
+
+    def _migrate_unpromotable(self):
+        """One-time (0.42.0): fold existing LLM observations that can never be
+        promoted into rule_obs_rollup and delete them. Rows a rule covers
+        (rule_id set) are kept -- they feed would_save. Guarded by a
+        schema_marks row written in the same transaction, so it runs once even
+        with the WebUI and CLI opening the DB concurrently."""
+        mark = self._UNPROMOTABLE_MARK
+        if self._conn.execute("SELECT 1 FROM schema_marks WHERE name=?", (mark,)).fetchone():
+            return
+        import playbooks  # local: graph.py stays import-light; playbooks imports nothing of ours
+        self._conn.commit()
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            if self._conn.execute("SELECT 1 FROM schema_marks WHERE name=?",
+                                  (mark,)).fetchone():
+                self._conn.rollback()
+                return
+            groups = self._conn.execute(
+                "SELECT DISTINCT signature, tool, args_sig FROM rule_observations"
+                " WHERE source='llm' AND (rule_id='' OR rule_id IS NULL)").fetchall()
+            moved = 0
+            for g in groups:
+                if playbooks.promotable(g["signature"], g["args_sig"])[0]:
+                    continue
+                key = (g["signature"], g["tool"], g["args_sig"])
+                where = (" WHERE source='llm' AND (rule_id='' OR rule_id IS NULL)"
+                         " AND signature=? AND tool=? AND args_sig=?")
+                for r in self._conn.execute(
+                        "SELECT COALESCE(company_id,'') cid,"
+                        " strftime('%Y-%m-%d', created_at, 'unixepoch') day,"
+                        " COUNT(*) n, COALESCE(SUM(est_tokens),0) tok,"
+                        " SUM(CASE WHEN est_tokens>0 THEN 1 ELSE 0 END) tn"
+                        " FROM rule_observations" + where + " GROUP BY 1, 2", key).fetchall():
+                    self._rollup_add(self._conn, r["cid"], r["day"], r["n"], r["tok"], r["tn"])
+                moved += self._conn.execute(
+                    "DELETE FROM rule_observations" + where, key).rowcount or 0
+            self._conn.execute("INSERT INTO schema_marks(name, done_at) VALUES(?,?)",
+                               (mark, now()))
+            self._conn.commit()
+        except Exception as e:
+            self._conn.rollback()
+            import logkit
+            logkit.get_logger().error("unpromotable-observation migration failed — %s",
+                logkit.kv(error=str(e), hint="the DB is unchanged and the migration "
+                          "retries on next start; check the DB is writable and not locked"),
+                exc_info=True)
+            return
+        if moved:
+            import logkit
+            logkit.get_logger().warning("folded never-promotable LLM observations into "
+                "counters — %s", logkit.kv(rows=moved, note="stats unchanged; the file "
+                "shrinks only after VACUUM, freed pages are reused otherwise"))
+
+    @staticmethod
+    def _rollup_add(c, company_id, day, decisions, tokens, tokened):
+        c.execute(
+            "INSERT INTO rule_obs_rollup(company_id, day, llm_decisions, llm_tokens,"
+            " tokened_decisions) VALUES(?,?,?,?,?)"
+            " ON CONFLICT(company_id, day) DO UPDATE SET"
+            " llm_decisions=llm_decisions+excluded.llm_decisions,"
+            " llm_tokens=llm_tokens+excluded.llm_tokens,"
+            " tokened_decisions=tokened_decisions+excluded.tokened_decisions",
+            (company_id or "", day, int(decisions or 0), int(tokens or 0), int(tokened or 0)))
 
     # ------- low level -------
     @contextmanager
@@ -1087,6 +1173,14 @@ class Graph:
                  rule_id or "", int(est_tokens or 0), 1 if scope_block else 0, yielded))
         return oid
 
+    def count_unpromotable(self, company_id: str | None, est_tokens: int = 0) -> None:
+        """Count an LLM decision that can never become a rule, without storing
+        it (no signature/tool/args are kept; see rule_obs_rollup)."""
+        tok = int(est_tokens or 0)
+        day = time.strftime("%Y-%m-%d", time.gmtime())
+        with self.tx() as c:
+            self._rollup_add(c, company_id, day, 1, tok, 1 if tok > 0 else 0)
+
     def set_observation_yield(self, obs_id: str, yielded: str) -> None:
         if not obs_id:
             return
@@ -1103,10 +1197,13 @@ class Graph:
                          " WHERE source='llm' AND signature=? AND est_tokens>0", (signature,))
             if r and r["a"]:
                 return int(r["a"])
-        r = self.one("SELECT AVG(est_tokens) a FROM rule_observations"
+        r = self.one("SELECT COALESCE(SUM(est_tokens),0) t, COUNT(*) n FROM rule_observations"
                      " WHERE source='llm' AND est_tokens>0")
-        if r and r["a"]:
-            return int(r["a"])
+        u = self.one("SELECT COALESCE(SUM(llm_tokens),0) t,"
+                     " COALESCE(SUM(tokened_decisions),0) n FROM rule_obs_rollup")
+        n = r["n"] + u["n"]
+        if n:
+            return int((r["t"] + u["t"]) / n)
         return 1500
 
     def candidate_stats(self, min_recurrence: int = 1) -> list[dict]:
@@ -1145,7 +1242,9 @@ class Graph:
             return (r[0] if r and r[0] is not None else 0)
         tokens_saved = val("SELECT SUM(est_tokens) FROM rule_observations WHERE source='rule'")
         decisions_local = val("SELECT COUNT(*) FROM rule_observations WHERE source='rule'")
-        decisions_llm = val("SELECT COUNT(*) FROM rule_observations WHERE source='llm'")
+        # + never-promotable LLM decisions, kept only as counters (rule_obs_rollup)
+        decisions_llm = (val("SELECT COUNT(*) FROM rule_observations WHERE source='llm'")
+                         + val("SELECT SUM(llm_decisions) FROM rule_obs_rollup"))
         would_save = val("SELECT SUM(est_tokens) FROM rule_observations"
                          " WHERE source='llm' AND rule_id!='' AND rule_id IS NOT NULL")
         would_decisions = val("SELECT COUNT(*) FROM rule_observations"

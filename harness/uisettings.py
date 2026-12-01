@@ -21,7 +21,7 @@ DEFAULTS = {
     "auto_resume_tasks": True,
     # ----- Playbooks engine: GLOBAL automation defaults -----
     # A target inherits these unless it overrides them (playbook_settings table).
-    "pb_mode": "suggest",                 # off | suggest | assist | auto
+    "pb_mode": "assist",                  # off | suggest | assist | auto (default assist since 0.42.0)
     "pb_auto_require_allowlisted": True,  # auto-promote: only allowlisted-tool candidates
     "pb_auto_min_recurrence": 3,          # auto-promote: min times seen (N)
     "pb_auto_min_targets": 2,             # auto-promote: min distinct targets (M)
@@ -110,7 +110,7 @@ def load_settings(cfg: dict) -> dict:
 def sanitize_pb(s: dict) -> dict:
     """Clamp/normalize the playbook automation keys in-place and return s."""
     if s.get("pb_mode") not in PB_MODES:
-        s["pb_mode"] = "suggest"
+        s["pb_mode"] = "assist"
     s["pb_auto_require_allowlisted"] = bool(s.get("pb_auto_require_allowlisted", True))
     for k, lo, hi, dv in (("pb_auto_min_recurrence", 1, 10_000, 3),
                           ("pb_auto_min_targets", 1, 10_000, 2),

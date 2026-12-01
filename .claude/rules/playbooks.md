@@ -26,7 +26,7 @@ every invariant.
   only; the planner/retester still use the LLM.
 - **Modes** (`uisettings` global default, per-company override in
   `playbook_settings`, resolved by `uisettings.resolve_automation`): off / suggest
-  (shadow: rules observe only, LLM drives) / assist / auto. `pb_enabled_packs=[]`
+  (shadow: rules observe only, LLM drives) / assist (default) / auto. `pb_enabled_packs=[]`
   means all packs (and future ones).
 - **A "decision" for accounting/learning** = `(signature, tool, args_sig)`.
   `signature` = normalized asset key (e.g. `service|http`); `args_sig` =
@@ -48,6 +48,12 @@ every invariant.
   skips, and `learning.candidates()` (used by the UI/API list) annotates
   `promotable`/`blocked_reason`. Don't bypass it: a learned rule fires on every
   matching asset of every engagement. `dump_pack_toml` re-parses its own output.
+- **Never-promotable decisions aren't stored (0.42.0).** `run_worker` checks
+  `promotable()` right after `classify_llm_action`; an uncovered decision that
+  fails it goes to `Graph.count_unpromotable` (per company/UTC-day counters in
+  `rule_obs_rollup`), not `record_observation`. `playbook_kpis` and
+  `avg_llm_tokens` add the rollup in. `_migrate_unpromotable` folded pre-0.42
+  rows once (`schema_marks`). Default `pb_mode` is `assist`.
 - **Packs** live in `<db dir>/playbooks/` (NOT the source tree — RULE 0, and they
   survive upgrades). Default packs (web-recon, network-services, discovery) ship in
   `harness/playbooks_default/` and are seeded there as editable user packs on first

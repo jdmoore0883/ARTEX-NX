@@ -388,11 +388,21 @@ class Engine:
                         last_output = self._exec_tool(task_id, intent, act, dispatcher)
                         if mode != "off":
                             scope_block = 1 if "SCOPE DENIED" in last_output else 0
-                            last_obs_id = self.g.record_observation(
-                                cls["signature"], tool, cls["args_sig"], "llm",
-                                company_id=cid, task_id=task_id,
-                                rule_id=cls["covering_rule"], est_tokens=turn_tokens,
-                                scope_block=scope_block)
+                            if not cls["covering_rule"] and not playbooks.promotable(
+                                    cls["signature"], cls["args_sig"])[0]:
+                                # Can never become a rule: count it for the KPIs,
+                                # store nothing about it (0.42.0).
+                                self.g.count_unpromotable(cid, turn_tokens)
+                                last_obs_id = ""
+                                log.debug("unpromotable LLM decision counted, not stored — %s",
+                                          logkit.kv(task=task_id[:8], tool=tool,
+                                                    signature=cls["signature"]))
+                            else:
+                                last_obs_id = self.g.record_observation(
+                                    cls["signature"], tool, cls["args_sig"], "llm",
+                                    company_id=cid, task_id=task_id,
+                                    rule_id=cls["covering_rule"], est_tokens=turn_tokens,
+                                    scope_block=scope_block)
                     elif tp == "insert_assets":
                         # Model-proposed assets become future targets, so a
                         # network-looking value must be in scope. Out-of-scope
