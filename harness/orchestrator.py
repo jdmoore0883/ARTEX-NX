@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import evidence as evidence_mod
 import learning
 import logkit
 import playbooks
@@ -87,26 +88,6 @@ def _args_json(args, limit: int = 2000) -> str:
     except (TypeError, ValueError):
         s = repr(args)
     return s if len(s) <= limit else s[:limit] + "…(truncated)"
-
-
-def _evidence_run(evidence: str, runs: list[dict], outputs: dict[str, str]) -> dict | None:
-    """Newest run whose output contains the evidence quote: the whole quote
-    first, then any substantial line of it (case-insensitive), because models
-    quote loosely and stitch lines together. None when nothing matches."""
-    ev = (evidence or "").strip()
-    if len(ev) < 4:
-        return None
-    newest_first = list(reversed(runs))
-    for r in newest_first:
-        if ev in outputs.get(r["trace_id"], ""):
-            return r
-    lines = [ln.strip().strip("\"'`").strip() for ln in ev.splitlines()]
-    lines = [ln.lower() for ln in lines if len(ln) >= 8]
-    for r in newest_first:
-        out = outputs.get(r["trace_id"], "").lower()
-        if any(ln in out for ln in lines):
-            return r
-    return None
 
 
 @dataclass
@@ -639,7 +620,8 @@ class Engine:
         if not runs:
             return None, None
         outputs = self.g.trace_outputs([r["trace_id"] for r in runs])
-        pick = (_evidence_run(evidence, runs, outputs)
+        pick = (evidence_mod.pick(evidence, reversed(runs),
+                                  lambda r: outputs.get(r["trace_id"], ""))
                 or next((r for r in reversed(runs) if r["ok"]), None)
                 or runs[-1])
         return pick["trace_id"], pick["traffic_id"]

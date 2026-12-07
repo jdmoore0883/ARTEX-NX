@@ -106,8 +106,12 @@ def build_context(g, task_id: str, extra: dict | None = None,
     scope = g.list_scope(task["company_id"])
     assets = g.list_assets(task["company_id"])
     facts = g.list_facts(task_id)
-    findings = sorted(g.list_findings(task_id),
-                      key=lambda f: SEVERITY_ORDER.get(f["severity"], 9))
+    every = sorted(g.list_findings(task_id),
+                   key=lambda f: SEVERITY_ORDER.get(f["severity"], 9))
+    # False positives never reach the findings list or the counts (0.45.6); they
+    # are offered separately as `false_positives` for a template that wants them.
+    findings = [f for f in every if f["status"] != "false_positive"]
+    false_positives = [f for f in every if f["status"] == "false_positive"]
 
     sev_counts: dict[str, int] = {}
     for f in findings:
@@ -118,10 +122,9 @@ def build_context(g, task_id: str, extra: dict | None = None,
                     "(SELECT traffic_id FROM findings WHERE id=?)", (fid,))
         return dict(row) if row else None
 
-    findings_ctx = []
-    for i, f in enumerate(findings, 1):
+    def _finding_ctx(i, f):
         tr = _traffic(f["id"])
-        findings_ctx.append({
+        return {
             "index": i,
             "id": f["id"][:8],
             "title": f["title"],
@@ -134,7 +137,10 @@ def build_context(g, task_id: str, extra: dict | None = None,
             "has_evidence": bool(f["evidence"]),
             "traffic": tr,
             "has_traffic": bool(tr),
-        })
+        }
+
+    findings_ctx = [_finding_ctx(i, f) for i, f in enumerate(findings, 1)]
+    false_positives_ctx = [_finding_ctx(i, f) for i, f in enumerate(false_positives, 1)]
 
     # client branding + contacts + operator org branding
     try:
@@ -195,6 +201,9 @@ def build_context(g, task_id: str, extra: dict | None = None,
         "finding_count": len(findings),
         "findings": findings_ctx,
         "has_findings": bool(findings),
+        "false_positives": false_positives_ctx,
+        "false_positive_count": len(false_positives_ctx),
+        "has_false_positives": bool(false_positives_ctx),
         "counts": sev_counts,
         "count_critical": sev_counts.get("critical", 0),
         "count_high": sev_counts.get("high", 0),

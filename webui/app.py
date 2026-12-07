@@ -26,6 +26,7 @@ import html as _html
 import json
 import os
 import queue
+import re
 import sys
 import threading
 
@@ -53,6 +54,7 @@ sys.path.insert(0, os.path.join(ROOT, "harness"))
 import backup  # noqa: E402
 import branding  # noqa: E402
 import config  # noqa: E402
+import evidence  # noqa: E402
 import learning  # noqa: E402
 import logkit  # noqa: E402
 import playbooks  # noqa: E402
@@ -510,6 +512,119 @@ def svc_set_finding_status(fid: str, status: str) -> None:
         raise ServiceError(f"status must be one of: {', '.join(_FINDING_STATUSES)}.")
     db.set_finding_status(fid, status)
     LOG.info("finding status changed — %s", logkit.kv(finding=fid[:8], status=status))
+
+
+def _jload(s, default):
+    try:
+        return json.loads(s) if s else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _trace_out(tr: dict) -> dict:
+    """A traces row for the API: argv/args decoded, output kept."""
+    return {"id": tr["id"], "task_id": tr["task_id"], "intent_id": tr.get("intent_id"),
+            "role": tr["role"], "tool": tr["tool"], "argv": _jload(tr.get("argv"), []),
+            "args": _jload(tr.get("args"), {}), "exit_code": tr.get("exit_code"),
+            "duration_ms": tr.get("duration_ms"), "created_at": tr["created_at"],
+            **({"stdout": tr.get("stdout") or "", "stderr": tr.get("stderr") or ""}
+               if "stdout" in tr else {})}
+
+
+def _traffic_out(t: dict | None) -> dict | None:
+    if not t:
+        return None
+    return {"id": t["id"], "method": t["method"], "url": t["url"],
+            "status_code": t["status_code"],
+            "req_headers": _jload(t.get("req_headers"), {}), "req_body": t.get("req_body") or "",
+            "resp_headers": _jload(t.get("resp_headers"), {}),
+            "resp_body": t.get("resp_body") or "", "trace_id": t.get("trace_id")}
+
+
+def _ranges(ev: str, tr: dict | None) -> dict:
+    if not tr:
+        return {"stdout": [], "stderr": []}
+    return {"stdout": [list(r) for r in evidence.find_ranges(ev, tr.get("stdout") or "")],
+            "stderr": [list(r) for r in evidence.find_ranges(ev, tr.get("stderr") or "")]}
+
+
+def svc_get_finding(fid: str) -> dict:
+    """Everything about one finding: context, the command that produced it (or a
+    labelled best guess for findings recorded before 0.45.5), where the evidence
+    sits in its output, the intent's other commands, traffic and retests."""
+    db = g()
+    f = db.get_finding(fid)
+    if not f:
+        raise ServiceError("No such finding.", 404)
+    t = db.get_task(f["task_id"]) or {}
+    comp = db.get_company(t.get("company_id", "")) or {}
+    intent = db.get_intent(f["intent_id"]) if f.get("intent_id") else None
+
+    source, reason, tr = "none", None, None
+    if f.get("trace_id"):
+        tr = db.get_trace(f["trace_id"])
+        source = "recorded" if tr else "none"
+    elif intent:
+        # Best guess: only commands of this intent that ran before the finding.
+        before = [x for x in db.intent_traces(intent["id"], with_output=True)
+                  if x["created_at"] <= f["created_at"]]
+        if before:
+            newest = list(reversed(before))
+            tr = evidence.pick(f["evidence"], newest,
+                               lambda x: f"{x['stdout'] or ''}\n{x['stderr'] or ''}")
+            reason = "evidence_match" if tr else "last_before_finding"
+            tr = tr or newest[0]
+            source = "best_guess"
+
+    traffic = None
+    if source == "recorded" and f.get("traffic_id"):
+        traffic = db.get_traffic(f["traffic_id"])
+    elif tr:
+        tid = db.traffic_for_trace(tr["id"])
+        traffic = db.get_traffic(tid) if tid else None
+
+    others = db.intent_traces(intent["id"]) if intent else []
+    return {
+        **f,
+        "company_id": t.get("company_id"), "company_name": comp.get("name"),
+        "task_title": t.get("title"),
+        "intent": {"id": intent["id"], "summary": intent["summary"]} if intent else None,
+        "assets": [{"kind": a["kind"], "value": a["value"]} for a in db.finding_assets(fid)],
+        "command_source": source,
+        "best_guess_reason": reason,
+        "command": _trace_out(tr) if tr else None,
+        "evidence_ranges": _ranges(f["evidence"], tr),
+        "intent_commands": [{**_trace_out(x), "is_command": bool(tr and x["id"] == tr["id"])}
+                            for x in others],
+        "traffic": _traffic_out(traffic),
+        "retests": db.list_retests(fid),
+    }
+
+
+def svc_get_trace(trace_id: str, finding_id: str | None = None) -> dict:
+    """One command with its output. With finding_id, also where that finding's
+    evidence appears in it."""
+    db = g()
+    tr = db.get_trace(trace_id)
+    if not tr:
+        raise ServiceError("No such command.", 404)
+    out = _trace_out(tr)
+    if finding_id:
+        f = db.get_finding(finding_id)
+        if f:
+            out["evidence_ranges"] = _ranges(f["evidence"], tr)
+    return out
+
+
+def svc_trace_output(trace_id: str) -> tuple[bytes, str]:
+    """A command's stored output as a text file: (data, filename)."""
+    tr = svc_get_trace(trace_id)
+    argv = " ".join(str(a) for a in tr["argv"]) or tr["tool"] or ""
+    text = (f"$ {argv}\n(exit {tr['exit_code']}, {tr['duration_ms']} ms, "
+            f"{_fmt_ts(tr['created_at'])})\n\n--- stdout ---\n{tr['stdout']}\n"
+            f"--- stderr ---\n{tr['stderr']}\n")
+    tool = re.sub(r"[^A-Za-z0-9_-]", "", tr["tool"] or "tool") or "tool"
+    return text.encode("utf-8", "replace"), f"{tool}-{trace_id[:8]}-output.txt"
 
 
 def svc_candidates_action(action: str, items: list) -> dict:
@@ -1556,7 +1671,16 @@ the result and flips a no-longer-reproducing finding to <b>fixed</b> automatical
 or set <b>fixed</b> yourself.</p>
 <p class="muted">Automatic steps: creating findings (open) and the retester marking
 <b>fixed</b> when a re-test passes. Everything else — verifying, marking false
-positives, and deciding when to re-test — is your call.</p></div>
+positives, and deciding when to re-test — is your call.</p>
+<p><b>Finding details:</b> click a finding's title (Findings page or a task page) to
+open its details in a popup; ctrl/middle-click opens the full page in a new tab. It
+shows the command that produced the finding, that command's full output with the
+evidence highlighted (scrolled to the first match), the intent's other commands,
+the captured HTTP request/response, retest history, a <b>Download output</b> button,
+and a status dropdown. Findings recorded before 0.45.5 have no recorded command:
+the popup says so and shows a clearly labelled <b>best guess</b> (the newest earlier
+command whose output contains the evidence, else the intent's last command before
+the finding).</p></div>
 
 <div class="card"><h2>Severity &amp; proof</h2>
 <p>Findings carry a <b>severity</b> (info / low / medium / high / critical) and a
@@ -1754,6 +1878,28 @@ STRUCTURAL_CSS = """
    .pager .pinfo{margin-left:0;flex-basis:100%}
    .pgctl{float:none;display:block;margin-top:6px}
  }
+ /* ---- Finding details (popup + full page) ---- */
+ dialog#fd-modal{width:min(1100px,96vw);max-height:92vh;padding:0;border:1px solid var(--line);
+   border-radius:10px;background:var(--panel);color:var(--txt)}
+ dialog#fd-modal::backdrop{background:rgba(0,0,0,.6)}
+ #fd-modal-body{padding:16px;max-height:92vh;overflow:auto;box-sizing:border-box}
+ .fd-head{display:flex;gap:10px;align-items:flex-start;justify-content:space-between;flex-wrap:wrap;
+   margin:8px 0 10px}
+ .fd-actions{display:flex;gap:6px;flex-wrap:wrap}
+ .fd h3{margin:16px 0 6px;font-size:15px}
+ table.fd-meta th{text-align:left;width:110px;color:var(--muted);font-weight:400}
+ .fd-text{white-space:pre-wrap}
+ pre.fd-out,pre.fd-cmd{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--input-bg);
+   border:1px solid var(--line);border-radius:8px;padding:10px;font-size:12px;margin:6px 0}
+ pre.fd-out{max-height:420px;overflow:auto}
+ .fd mark{background:var(--warn);color:#000;border-radius:2px}
+ .fd-warn{border:1px solid var(--warn);border-radius:8px;padding:8px 10px;margin:6px 0}
+ details.fd-other{border:1px solid var(--line);border-radius:8px;padding:6px 10px;margin:6px 0}
+ details.fd-other summary{cursor:pointer}
+ @media (max-width:640px){
+   dialog#fd-modal{width:100vw;max-width:100vw;height:100vh;max-height:100vh;margin:0;border-radius:0}
+   #fd-modal-body{max-height:100vh;padding:12px}
+ }
  @media (hover:none),(pointer:coarse){
    .btn.sm{padding:7px 12px} .pager button{padding:6px 11px;min-width:36px}
    .hint{width:22px;height:22px;line-height:22px;font-size:12px}
@@ -1868,10 +2014,60 @@ BASE = """
    applyTheme(currentTheme());
  })();
 </script>
+<dialog id="fd-modal" aria-label="Finding details"><div id="fd-modal-body"></div></dialog>
 <script>
  // ---- Live updates: poll a JSON endpoint and patch the DOM in place ----
  var POLL = {{ poll_json|safe }};   // {type, id} or null
  function esc(s){var d=document.createElement('div');d.textContent=(s==null?'':s);return d.innerHTML;}
+ // ---- Finding details popup. The HTML comes from ONE server renderer
+ //      (/finding/<id>/view); the full page /finding/<id> shows the same HTML. ----
+ function fdLink(f){return '<a class="fd-link" data-fid="'+esc(f.id)+'" href="/finding/'
+   +encodeURIComponent(f.id)+'">'+esc(f.title)+'</a>';}
+ function fdScrollMarks(root){   // scroll each output box to its first highlight
+   root.querySelectorAll('pre.fd-out').forEach(function(pre){
+     var m=pre.querySelector('mark'); if(!m) return;
+     pre.scrollTop+=m.getBoundingClientRect().top-pre.getBoundingClientRect().top-30;});}
+ function openFinding(fid){
+   var dlg=document.getElementById('fd-modal'), body=document.getElementById('fd-modal-body');
+   if(!dlg||!dlg.showModal){ location.href='/finding/'+encodeURIComponent(fid); return; }
+   body.innerHTML='<div class="fd"><p class="muted">Loading…</p></div>';
+   if(!dlg.open) dlg.showModal();
+   fetch('/finding/'+encodeURIComponent(fid)+'/view',{headers:{'Accept':'text/html'}})
+     .then(function(r){return r.text();})
+     .then(function(h){body.innerHTML=h; fdScrollMarks(body);})
+     .catch(function(){body.innerHTML='<div class="fd"><p>Could not load the finding.</p></div>';});
+ }
+ function closeFinding(){var dlg=document.getElementById('fd-modal'); if(dlg&&dlg.open) dlg.close();}
+ function findingSetStatus(sel){
+   var fid=sel.getAttribute('data-fid'), note=sel.parentNode.querySelector('.fd-saved');
+   fetch('/api/v1/findings/'+encodeURIComponent(fid),{method:'PATCH',
+       headers:{'Content-Type':'application/json','Accept':'application/json'},
+       body:JSON.stringify({status:sel.value})})
+     .then(function(r){ if(!r.ok) throw 0;
+       if(note) note.textContent='saved';
+       // keep the page underneath in step (findings dropdowns, task page pills)
+       document.querySelectorAll('[data-fid-status="'+fid+'"]').forEach(function(el){
+         if(el.tagName==='SELECT') el.value=sel.value; else el.textContent=sel.value;});})
+     .catch(function(){ if(note) note.textContent='not saved'; });
+ }
+ function fdLoadTrace(det){
+   if(!det.open||det._loaded) return; det._loaded=true;
+   var box=det.querySelector('.fd-trace-body');
+   fetch('/trace/'+encodeURIComponent(det.getAttribute('data-trace'))+'/view?finding='
+         +encodeURIComponent(det.getAttribute('data-fid')),{headers:{'Accept':'text/html'}})
+     .then(function(r){return r.text();})
+     .then(function(h){box.className='fd-trace-body'; box.innerHTML=h; fdScrollMarks(box);})
+     .catch(function(){det._loaded=false; box.textContent='Could not load this command.';});
+ }
+ document.addEventListener('click',function(e){
+   var a=e.target.closest?e.target.closest('a.fd-link'):null;
+   if(a && e.button===0 && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey){
+     e.preventDefault(); openFinding(a.getAttribute('data-fid')); return; }
+   var dlg=document.getElementById('fd-modal');
+   if(dlg && e.target===dlg) dlg.close();   // click on the backdrop closes
+ });
+ document.addEventListener('DOMContentLoaded',function(){
+   var fd=document.querySelector('.card > .fd'); if(fd) fdScrollMarks(fd); });
  function pill(txt,cls){return '<span class="pill '+(cls||'')+'">'+esc(txt)+'</span>';}
  function setHTML(id,html){var el=document.getElementById(id); if(el) el.innerHTML=html;}
  function markLive(){var el=document.getElementById('live-dot');
@@ -1896,8 +2092,9 @@ BASE = """
      :'<tr><td colspan=2 class="muted">none yet</td></tr>');
    setHTML('intents-body','<tr><th>Summary</th><th>Status</th></tr>'+ir);
    var fr=(d.findings.length?d.findings.map(function(f){
-     return '<tr><td>'+pill(f.severity,'sev-'+f.severity)+'</td><td>'+esc(f.title)+'</td><td>'
-       +pill(f.status)+'</td><td class="muted">'+esc(f.evidence)+'</td></tr>';}).join('')
+     return '<tr><td>'+pill(f.severity,'sev-'+f.severity)+'</td><td>'+fdLink(f)+'</td><td>'
+       +'<span class="pill" data-fid-status="'+esc(f.id)+'">'+esc(f.status)+'</span></td>'
+       +'<td class="muted">'+esc(f.evidence)+'</td></tr>';}).join('')
      :'<tr><td colspan=4 class="muted">none yet</td></tr>');
    setHTML('findings-body','<tr><th>Sev</th><th>Title</th><th>Status</th><th>Evidence</th></tr>'+fr);
    var facts=(d.facts.length?d.facts.map(function(s){return '<li>'+esc(s)+'</li>';}).join('')
@@ -2191,8 +2388,9 @@ BASE = """
  }
  function renderFindings(list){
    var rows=list.map(function(f){
-     return '<tr><td>'+pill(f.severity,'sev-'+f.severity)+'</td><td>'+esc(f.title)+'</td><td>'
-       +pill(f.status)+'</td><td class="muted">'+esc(f.evidence)+'</td></tr>';}).join('');
+     return '<tr><td>'+pill(f.severity,'sev-'+f.severity)+'</td><td>'+fdLink(f)+'</td><td>'
+       +'<span class="pill" data-fid-status="'+esc(f.id)+'">'+esc(f.status)+'</span></td>'
+       +'<td class="muted">'+esc(f.evidence)+'</td></tr>';}).join('');
    setHTML('findings-body','<tr><th>Sev</th><th>Title</th><th>Status</th><th>Evidence</th></tr>'
      +(rows||'<tr><td colspan=4 class="muted">none</td></tr>'));
    markLive();
@@ -2886,7 +3084,8 @@ def task_view(tid):
         "<li class='muted'>none yet</li>"
     find_rows = "".join(
         f"<tr><td><span class='pill sev-{_html_escape(f['severity'])}'>{_html_escape(f['severity'])}</span></td>"
-        f"<td>{_html_escape(f['title'])}</td><td><span class='pill'>{_html_escape(f['status'])}</span></td>"
+        f"<td>{_finding_link(f)}</td><td><span class='pill' data-fid-status='{_html_escape(f['id'])}'>"
+        f"{_html_escape(f['status'])}</span></td>"
         f"<td class='muted'>{_html_escape((f['evidence'] or '')[:60])}</td></tr>" for f in findings) or \
         "<tr><td colspan=4 class='muted'>none yet</td></tr>"
 
@@ -4383,7 +4582,8 @@ def _status_select(fid: str, current: str) -> str:
         f"<option value='{s}'{' selected' if s == current else ''}>{s}</option>"
         for s in _FINDING_STATUSES)
     return (f"<form method='post' action='{url_for('finding_status', fid=fid)}' "
-            f"style='display:inline'><select name='status' onchange='this.form.submit()' "
+            f"style='display:inline'><select name='status' data-fid-status='{_html_escape(fid)}' "
+            f"onchange='this.form.submit()' "
             f"style='width:auto;padding:3px 6px'>{opts}</select></form>")
 
 
@@ -4417,7 +4617,7 @@ def findings_all():
             flist = sorted(flist, key=lambda f: _SEV_ORDER.get(f["severity"], 9))
             rows = "".join(
                 f"<tr><td><span class='pill sev-{_html_escape(f['severity'])}'>{_html_escape(f['severity'])}</span></td>"
-                f"<td>{_html_escape(f['title'])}</td>"
+                f"<td>{_finding_link(f)}</td>"
                 f"<td>{_status_select(f['id'], f['status'])}</td>"
                 f"<td class='muted'>{_html_escape(f['poe'])}</td>"
                 f"<td class='muted'>{_html_escape((f['evidence'] or '')[:80])}</td></tr>"
@@ -4451,6 +4651,185 @@ def finding_status(fid):
     return redirect(url_for("findings_all"))
 
 
+# ---- Finding details (popup + full page share ONE renderer) ------------------
+def _esc(v) -> str:
+    return _html_escape("" if v is None else str(v))
+
+
+def _highlight(text: str, ranges: list) -> str:
+    """Escaped text with <mark> around each (start, end) range. Escaping happens
+    per segment, so markup in tool output can never become HTML."""
+    out, pos = [], 0
+    for s, e in sorted((int(a), int(b)) for a, b in ranges):
+        if s < pos or e <= s:
+            continue
+        out.append(_esc(text[pos:s]))
+        out.append(f"<mark>{_esc(text[s:e])}</mark>")
+        pos = e
+    out.append(_esc(text[pos:]))
+    return "".join(out)
+
+
+def _argv_str(argv: list, tool: str = "") -> str:
+    import shlex
+    return " ".join(shlex.quote(str(a)) for a in argv) if argv else (tool or "")
+
+
+def _command_html(cmd: dict, ranges: dict | None) -> str:
+    """Command line, run facts, stdout (evidence highlighted), stderr, download."""
+    ranges = ranges or {}
+    argv = _argv_str(cmd.get("argv") or [], cmd.get("tool") or "")
+    args = json.dumps(cmd.get("args") or {}, sort_keys=True, ensure_ascii=False)
+    stdout, stderr = cmd.get("stdout") or "", cmd.get("stderr") or ""
+    hits = len(ranges.get("stdout") or []) + len(ranges.get("stderr") or [])
+    hit_note = (f" · evidence found {hits} time(s), highlighted" if hits else
+                " · evidence text not found in this output")
+    err_block = (f"<div class='muted' style='margin-top:8px'>stderr</div>"
+                 f"<pre class='fd-out'>{_highlight(stderr, ranges.get('stderr') or [])}</pre>"
+                 if stderr.strip() else "")
+    return (
+        f"<pre class='fd-cmd'>$ {_esc(argv)}</pre>"
+        f"<div class='muted'>{_esc(cmd.get('tool'))} · exit {_esc(cmd.get('exit_code'))} · "
+        f"{_esc(cmd.get('duration_ms'))} ms · {_esc(_fmt_ts(cmd.get('created_at')))} · "
+        f"role {_esc(cmd.get('role'))}{hit_note}</div>"
+        f"<div class='muted' style='margin-top:4px'>requested args: <code>{_esc(args)}</code></div>"
+        f"<div class='muted' style='margin-top:8px'>stdout "
+        f"<a class='btn ghost sm' href='{url_for('trace_output', trace_id=cmd['id'])}'>"
+        f"Download output</a></div>"
+        f"<pre class='fd-out'>{_highlight(stdout, ranges.get('stdout') or []) or '(no output)'}</pre>"
+        f"{err_block}")
+
+
+_GUESS_REASON = {
+    "evidence_match": "the newest command of this intent, run before the finding, "
+                      "whose output contains the evidence",
+    "last_before_finding": "the last command of this intent run before the finding "
+                           "(no command's output contains the evidence)",
+}
+
+
+def _finding_detail_html(d: dict, full_page: bool = False) -> str:
+    fid = d["id"]
+    sev = _esc(d["severity"])
+    opts = "".join(f"<option value='{s}'{' selected' if s == d['status'] else ''}>{s}</option>"
+                   for s in _FINDING_STATUSES)
+    status_sel = (f"<select data-fid='{_esc(fid)}' onchange='findingSetStatus(this)' "
+                  f"style='width:auto;padding:3px 6px'>{opts}</select> "
+                  f"<span class='muted fd-saved'></span>")
+    assets = ", ".join(f"{_esc(a['kind'])}: {_esc(a['value'])}" for a in d["assets"]) or "—"
+    intent = _esc(d["intent"]["summary"]) if d["intent"] else "—"
+    task = (f"<a href='{url_for('task_view', tid=d['task_id'])}'>{_esc(d['task_title'])}</a>"
+            if d.get("task_title") else "—")
+    newtab = ("" if full_page else
+              f"<a class='btn ghost sm' href='{url_for('finding_view', fid=fid)}' "
+              f"target='_blank' rel='noopener'>Open in new tab ↗</a> ")
+    close = ("" if full_page else
+             "<button type='button' class='btn ghost sm' onclick='closeFinding()'>Close</button>")
+    head = (f"<div class='fd-head'><h2 style='margin:0'><span class='pill sev-{sev}'>{sev}</span> "
+            f"{_esc(d['title'])}</h2><div class='fd-actions'>{newtab}{close}</div></div>"
+            f"<table class='fd-meta'>"
+            f"<tr><th>Status</th><td>{status_sel}</td></tr>"
+            f"<tr><th>PoE</th><td>{_esc(d['poe'])}</td></tr>"
+            f"<tr><th>Target</th><td>{_esc(d.get('company_name') or '—')}</td></tr>"
+            f"<tr><th>Task</th><td>{task}</td></tr>"
+            f"<tr><th>Intent</th><td>{intent}</td></tr>"
+            f"<tr><th>Assets</th><td>{assets}</td></tr>"
+            f"<tr><th>Recorded</th><td>{_esc(_fmt_ts(d['created_at']))} · id "
+            f"<code>{_esc(fid[:8])}</code></td></tr></table>")
+    desc = (f"<h3>Description</h3><div class='fd-text'>{_esc(d['description']) or '—'}</div>"
+            f"<h3>Evidence</h3><pre class='fd-cmd'>{_esc(d['evidence']) or '—'}</pre>")
+
+    src, cmd = d["command_source"], d["command"]
+    if src == "recorded":
+        cmd_html = "<h3>Command that produced it</h3>" + _command_html(cmd, d["evidence_ranges"])
+    elif src == "best_guess":
+        cmd_html = ("<h3>Command that produced it</h3>"
+                    "<div class='fd-warn'><b>⚠ No command was recorded for this finding.</b> "
+                    f"Best guess: {_esc(_GUESS_REASON.get(d['best_guess_reason'], ''))}.</div>"
+                    + _command_html(cmd, d["evidence_ranges"]))
+    else:
+        cmd_html = ("<h3>Command that produced it</h3><div class='fd-warn'><b>⚠ No command "
+                    "was recorded for this finding</b>, and no command of its intent ran "
+                    "before it, so there is no best guess.</div>")
+
+    others = [c for c in d["intent_commands"] if not c["is_command"]]
+    other_rows = "".join(
+        f"<details class='fd-other' data-trace='{_esc(c['id'])}' data-fid='{_esc(fid)}' "
+        f"ontoggle='fdLoadTrace(this)'><summary><code>{_esc(_argv_str(c['argv'], c['tool']))}"
+        f"</code> <span class='muted'>· exit {_esc(c['exit_code'])} · "
+        f"{_esc(_fmt_ts(c['created_at']))}</span></summary>"
+        f"<div class='fd-trace-body muted'>loading…</div></details>" for c in others)
+    others_html = (f"<h3>Other commands for this intent ({len(others)})</h3>{other_rows}"
+                   if others else "")
+
+    tr = d["traffic"]
+    traffic_html = ""
+    if tr:
+        def _hdrs(h):
+            return "\n".join(f"{k}: {v}" for k, v in (h or {}).items())
+        traffic_html = (
+            f"<h3>HTTP request / response</h3>"
+            f"<pre class='fd-out'>{_esc(tr['method'])} {_esc(tr['url'])}\n"
+            f"{_esc(_hdrs(tr['req_headers']))}\n\n{_esc(tr['req_body'])}</pre>"
+            f"<pre class='fd-out'>{_esc(tr['status_code'])}\n{_esc(_hdrs(tr['resp_headers']))}"
+            f"\n\n{_esc(tr['resp_body'])}</pre>")
+
+    rt_rows = "".join(f"<tr><td>{_esc(_fmt_ts(r['created_at']))}</td><td>{_esc(r['result'])}"
+                      f"</td><td>{_esc(r['note'])}</td></tr>" for r in d["retests"])
+    retests_html = (f"<h3>Retest history</h3><table><tr><th>When</th><th>Result</th>"
+                    f"<th>Note</th></tr>{rt_rows}</table>" if rt_rows else
+                    "<h3>Retest history</h3><div class='muted'>No retests yet.</div>")
+    return (f"<div class='fd' data-fid='{_esc(fid)}'>{head}{desc}{cmd_html}{others_html}"
+            f"{traffic_html}{retests_html}</div>")
+
+
+def _finding_link(f: dict) -> str:
+    """Finding title as a link: click opens the details popup, ctrl/middle-click
+    or no JS opens the full page."""
+    return (f"<a class='fd-link' data-fid='{_esc(f['id'])}' "
+            f"href='{url_for('finding_view', fid=f['id'])}'>{_esc(f['title'])}</a>")
+
+
+@app.route("/finding/<fid>")
+def finding_view(fid):
+    try:
+        d = svc_get_finding(fid)
+    except ServiceError as e:
+        flash(str(e)); return redirect(url_for("findings_all"))
+    return page(f"<div class='card'><a href='{url_for('findings_all')}'>← Findings</a>"
+                f"{_finding_detail_html(d, full_page=True)}</div>")
+
+
+@app.route("/finding/<fid>/view")
+def finding_fragment(fid):
+    """The details HTML alone: what the popup loads."""
+    try:
+        return _finding_detail_html(svc_get_finding(fid))
+    except ServiceError as e:
+        return Response(f"<div class='fd'><p>{_esc(e)}</p></div>", status=e.status,
+                        mimetype="text/html")
+
+
+@app.route("/trace/<trace_id>/view")
+def trace_view(trace_id):
+    """One command's output, for an expanded 'other command' row."""
+    try:
+        cmd = svc_get_trace(trace_id, request.args.get("finding") or None)
+    except ServiceError as e:
+        return Response(_esc(e), status=e.status, mimetype="text/html")
+    return _command_html(cmd, cmd.get("evidence_ranges"))
+
+
+@app.route("/trace/<trace_id>/output")
+def trace_output(trace_id):
+    try:
+        data, name = svc_trace_output(trace_id)
+    except ServiceError as e:
+        flash(str(e)); return redirect(url_for("findings_all"))
+    return Response(data, mimetype="text/plain; charset=utf-8",
+                    headers={"Content-Disposition": f"attachment; filename={name}"})
+
+
 # ---- JSON API for live updates (polled by the pages; no full reloads) --------
 @app.route("/api/task/<tid>")
 def api_task(tid):
@@ -4476,7 +4855,7 @@ def api_task(tid):
         "approvals_html": _approvals_html(tid, [_ser_approval(a) for a in
                                                 db.list_approvals(tid, limit=50)]),
         "approvals_pending": len(db.list_approvals(tid, status="pending")),
-        "findings": [{"severity": f["severity"], "title": f["title"],
+        "findings": [{"id": f["id"], "severity": f["severity"], "title": f["title"],
                       "status": f["status"], "evidence": (f["evidence"] or "")[:60]}
                      for f in db.list_findings(tid)],
     })
@@ -4506,8 +4885,8 @@ def api_queue_reorder():
 def api_findings():
     db = g()
     return jsonify([
-        {"severity": f["severity"], "title": f["title"], "status": f["status"],
-         "evidence": (f["evidence"] or "")[:80]}
+        {"id": f["id"], "severity": f["severity"], "title": f["title"],
+         "status": f["status"], "evidence": (f["evidence"] or "")[:80]}
         for f in db.list_findings()])
 
 

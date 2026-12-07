@@ -107,9 +107,12 @@ Example:
 
 | Variable | Type | Maps to / meaning |
 |----------|------|-------------------|
-| `finding_count` | int | Total findings for the task. |
-| `has_findings` | bool | True if there is at least one finding. |
-| `findings` | list | One entry per finding, sorted by severity (critical first). Fields below. |
+| `finding_count` | int | Findings for the task, excluding false positives. |
+| `has_findings` | bool | True if there is at least one finding (false positives don't count). |
+| `findings` | list | One entry per finding, sorted by severity (critical first). Excludes findings marked `false_positive`. Fields below. |
+| `false_positive_count` | int | Findings marked `false_positive`. |
+| `has_false_positives` | bool | True if at least one finding is marked `false_positive`. |
+| `false_positives` | list | Findings marked `false_positive`, same fields as `findings` (own `index` 1…N). No shipped template shows them. |
 
 Each item inside `{{# findings }} … {{/ findings }}`:
 
@@ -132,6 +135,8 @@ Each item inside `{{# findings }} … {{/ findings }}`:
 | `traffic.resp_body` | string | Response body (may be large). |
 
 ## Severity counts (for summary tables)
+
+Counts exclude false positives.
 
 | Variable | Type | Maps to / meaning |
 |----------|------|-------------------|

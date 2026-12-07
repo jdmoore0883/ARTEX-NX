@@ -750,6 +750,38 @@ class Graph:
         r = self.one("SELECT * FROM findings WHERE id=?", (finding_id,))
         return dict(r) if r else None
 
+    def finding_assets(self, finding_id: str) -> list[dict]:
+        """Assets anchored to a finding (kind, value), in value order."""
+        rows = self.q("SELECT a.id,a.kind,a.value FROM anchors n JOIN assets a"
+                      " ON a.id=n.asset_id WHERE n.node_kind='finding' AND n.node_id=?"
+                      " ORDER BY a.value", (finding_id,))
+        return [dict(r) for r in rows]
+
+    def list_retests(self, finding_id: str) -> list[dict]:
+        rows = self.q("SELECT * FROM retests WHERE finding_id=? ORDER BY created_at DESC",
+                      (finding_id,))
+        return [dict(r) for r in rows]
+
+    def get_trace(self, trace_id: str) -> dict | None:
+        r = self.one("SELECT * FROM traces WHERE id=?", (trace_id,))
+        return dict(r) if r else None
+
+    def intent_traces(self, intent_id: str, with_output: bool = False) -> list[dict]:
+        """An intent's commands, oldest first. Output columns only on request."""
+        cols = ("*" if with_output else
+                "id,task_id,intent_id,role,tool,argv,args,exit_code,duration_ms,created_at")
+        rows = self.q(f"SELECT {cols} FROM traces WHERE intent_id=? ORDER BY created_at",
+                      (intent_id,))
+        return [dict(r) for r in rows]
+
+    def get_traffic(self, traffic_id: str) -> dict | None:
+        r = self.one("SELECT * FROM traffic WHERE id=?", (traffic_id,))
+        return dict(r) if r else None
+
+    def get_intent(self, intent_id: str) -> dict | None:
+        r = self.one("SELECT * FROM intents WHERE id=?", (intent_id,))
+        return dict(r) if r else None
+
     def list_findings(self, task_id: str | None = None) -> list[dict]:
         if task_id:
             rows = self.q("SELECT * FROM findings WHERE task_id=? ORDER BY created_at DESC",

@@ -728,12 +728,33 @@ def list_findings():
     return ok(out)
 
 
-@op("GET", "/findings/{fid}", "Get a finding", "Findings", ui=["findings_all"])
+@op("GET", "/findings/{fid}", "Get a finding with its command, evidence and history",
+    "Findings", ui=["findings_all", "finding_view", "finding_fragment"])
 def get_finding(fid):
-    f = _db().get_finding(fid)
-    if not f:
-        raise ApiError("No such finding.", 404)
-    return ok(f)
+    """The finding row plus: `company_name`, `task_title`, `intent`, `assets`;
+    `command` (the trace that produced it: argv, args, exit code, stdout, stderr)
+    with `command_source` = `recorded` | `best_guess` | `none` and, for a guess,
+    `best_guess_reason` = `evidence_match` | `last_before_finding` (findings
+    recorded before 0.45.5 have no recorded command); `evidence_ranges`
+    (`stdout`/`stderr` lists of [start, end] offsets of the evidence in that
+    output); `intent_commands` (the intent's commands, no output; `is_command`
+    marks the one above); `traffic`; `retests`."""
+    return ok(M.svc_get_finding(fid))
+
+
+@op("GET", "/traces/{trace_id}", "Get one command (trace) with its output", "Findings",
+    ui=["trace_view"],
+    query=[{"name": "finding", "in": "query", "schema": STR,
+            "description": "A finding id: adds `evidence_ranges` for its evidence"}])
+def get_trace(trace_id):
+    return ok(M.svc_get_trace(trace_id, request.args.get("finding") or None))
+
+
+@op("GET", "/traces/{trace_id}/output", "Download a command's output as text", "Findings",
+    ui=["trace_output"], responses=binary("text/plain", "Command line, stdout and stderr"))
+def get_trace_output(trace_id):
+    data, name = M.svc_trace_output(trace_id)
+    return file_response(data, "text/plain; charset=utf-8", name)
 
 
 @op("PATCH", "/findings/{fid}", "Set a finding's status", "Findings",

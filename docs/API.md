@@ -70,9 +70,12 @@ curl -s $AUTH $API/tasks/$TID
 curl -s $AUTH "$API/findings?company_id=$CID&severity=high"
 curl -s $AUTH -o report.pdf "$API/tasks/$TID/report?template=technical&fmt=pdf"
 
-# triage a finding
+# triage a finding: its details (command, output, evidence offsets, traffic,
+# retests), then its status; download the producing command's output
+curl -s $AUTH $API/findings/$FID
 curl -s $AUTH -X PATCH -H 'Content-Type: application/json' \
   -d '{"status":"verified"}' $API/findings/$FID
+curl -s $AUTH -o output.txt $API/traces/$TRACE_ID/output
 
 # bounty import: list programs (background job), export two, create a target
 JOB=$(curl -s $AUTH -H 'Content-Type: application/json' -d '{}' \

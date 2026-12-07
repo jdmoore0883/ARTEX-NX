@@ -4,6 +4,43 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.46.0 — 2026-12-07
+
+- **Finding details popup.** Click a finding's title on the Findings page or a
+  task page to open its details in a popup (ctrl/middle-click, or "Open in new
+  tab", opens the full page `/finding/<id>`). It shows the severity, status, PoE,
+  target, task, intent and assets; the description and evidence; the command
+  that produced the finding, with its full output, the evidence highlighted and
+  the output scrolled to the first match; stderr; the intent's other commands
+  (output loads when expanded); the captured HTTP request/response; and retest
+  history. A **Download output** button saves a command's stored output as text,
+  and a status dropdown changes the finding's status in place. On phones the
+  popup fills the screen.
+- **Best guess for older findings.** Findings recorded before 0.45.5 have no
+  recorded command. The details say so clearly and show a labelled best guess:
+  the newest command of the intent, run before the finding, whose output
+  contains the evidence, else the intent's last command before the finding.
+- **API.** `GET /api/v1/findings/{id}` now returns the details too
+  (`command`, `command_source`, `best_guess_reason`, `evidence_ranges`,
+  `intent_commands`, `traffic`, `assets`, `retests`, ...; the existing fields are
+  unchanged). New: `GET /api/v1/traces/{id}` (one command with output; add
+  `?finding=<id>` for evidence offsets) and `GET /api/v1/traces/{id}/output`
+  (download). The task and findings poll JSON gain finding ids.
+- Evidence matching moved to `harness/evidence.py`, shared by the engine's
+  finding links (0.45.5) and the WebUI highlights. Tests:
+  `tests/test_finding_details.py`.
+
+## 0.45.6 — 2026-12-07
+
+- **Reports leave out false positives.** Findings marked `false_positive` were
+  still in generated reports: in the finding list and its numbering, "Total
+  findings" and the severity counts. `reports.build_context()` now excludes
+  them from `findings`, `finding_count`, `has_findings` and the counts, so all
+  templates are correct with no template changes. Fixed findings are still
+  reported. False positives are available separately as `false_positives`,
+  `false_positive_count` and `has_false_positives`; no shipped template shows
+  them. Tests: `tests/test_report_false_positives.py`.
+
 ## 0.45.5 — 2026-12-07
 
 - **Findings link to the command and traffic that produced them.** Before this,

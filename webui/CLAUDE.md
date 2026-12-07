@@ -44,6 +44,15 @@ Flask UI: targets CRUD + tasks + findings + reports + playbooks + logs + Setting
 - **Findings** groups by company → task; `finding_status` route sets status.
   Lifecycle (Help #findings): `open` auto on creation; `verified` / `false_positive`
   manual; `fixed` via retester (auto) or manual.
+  **Finding details** (0.46.0): ONE server renderer `_finding_detail_html()` over
+  `svc_get_finding()` (command / labelled best guess / none, evidence ranges via
+  harness/evidence.py, intent commands, traffic, retests). Popup = `<dialog
+  id="fd-modal">` in `BASE` filled from `/finding/<fid>/view`; full page
+  `/finding/<fid>`; other commands lazy-load from `/trace/<id>/view`; output
+  download `/trace/<id>/output`. Titles are `_finding_link()` / JS `fdLink()`
+  (`a.fd-link`, click delegated in `BASE`). Status dropdown PATCHes the API and
+  syncs `[data-fid-status]` elements. All tool/model text goes through `_esc` /
+  `_highlight` (escape per segment, then `<mark>`).
 - **Reports** tab lists saved reports grouped by target → task (`report_file` route
   serves them, path-guarded). Report HTML/PDF open in a new tab (`target=_blank`);
   PDF/MD download. Renderer/template details: `.claude/rules/reports.md`.

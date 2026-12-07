@@ -30,6 +30,8 @@ playbooks.py      Pack engine (load/parse/write packs, normalization, rule match
                   arg templating, fingerprint, seeding, promotion).
 learning.py       Candidate promotion/dismiss + guardrailed auto-promotion (auto mode).
 playbooks_default/  Shipped default packs, SEEDED into the data-dir playbooks/.
+evidence.py       Locate a finding's evidence quote in tool output (whole quote, then
+                  per line, case-insensitive): engine finding links + WebUI highlights.
 orchestrator.py   Engine: the loop. run_task / run_worker / run_retester. The only
                   place that mutates the graph from model decisions. frame_untrusted() here.
                   run_worker consults the RuleDriver first (assist/auto) before the LLM.
