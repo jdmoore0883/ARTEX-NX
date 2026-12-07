@@ -4,6 +4,16 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.45.3 — 2026-12-07
+
+- **nmap accepts `host:port` and URL targets.** Local models often send nmap a
+  target like `127.0.0.1:8000` or `http://app.acme.test/login`, which nmap
+  rejects. The tool agent's `build_argv` now scans the host alone and adds
+  `-p <port>` (80/443 implied by an `http`/`https` URL). If the flags already
+  choose ports (`-p`, `--top-ports`, `--port-ratio`, `-F`), those win. Hosts, IPs,
+  CIDRs and bare IPv6 are unchanged. The scanned host is always the one the scope
+  gate checked; a test pins that, including `user@host` URLs.
+
 ## 0.45.2 — 2026-12-07
 
 - **Worker prompt: no example values to copy.** In the first real local-model

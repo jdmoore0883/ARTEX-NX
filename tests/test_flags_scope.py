@@ -130,6 +130,50 @@ class AgentDefenceInDepth(unittest.TestCase):
         self.assertEqual(argv[-1], "app.acme.test")
 
 
+class NmapTargetNormalization(unittest.TestCase):
+    """nmap rejects host:port and URLs (local models send both)."""
+
+    def _argv(self, target, flags=""):
+        return agent_server.build_argv("nmap", {"target": target, "flags": flags})[0]
+
+    def test_host_port_becomes_dash_p(self):
+        self.assertEqual(self._argv("127.0.0.1:8000"),
+                         ["nmap", "-Pn", "-T3", "-p", "8000", "127.0.0.1"])
+        self.assertEqual(self._argv("app.acme.test:8443")[-3:],
+                         ["-p", "8443", "app.acme.test"])
+
+    def test_urls(self):
+        self.assertEqual(self._argv("http://127.0.0.1:8000/login")[-3:],
+                         ["-p", "8000", "127.0.0.1"])
+        self.assertEqual(self._argv("https://app.acme.test/")[-3:],
+                         ["-p", "443", "app.acme.test"])
+        self.assertEqual(self._argv("http://app.acme.test")[-3:],
+                         ["-p", "80", "app.acme.test"])
+        self.assertEqual(self._argv("http://[2001:db8::1]:8080/")[-3:],
+                         ["-p", "8080", "2001:db8::1"])
+
+    def test_flags_that_choose_ports_win(self):
+        for flags in ("-p 22,80", "-p80", "--top-ports 100", "--top-ports=100", "-F"):
+            argv = self._argv("127.0.0.1:8000", flags)
+            self.assertEqual(argv[-1], "127.0.0.1", flags)
+            self.assertNotIn("8000", argv, flags)
+
+    def test_untouched_shapes(self):
+        for t in ("app.acme.test", "192.0.2.10", "192.0.2.0/24", "2001:db8::1",
+                  "app.acme.test:99999"):
+            argv = self._argv(t)
+            self.assertNotIn("-p", argv, t)
+        self.assertEqual(self._argv("192.0.2.0/24")[-1], "192.0.2.0/24")
+
+    def test_host_matches_what_scope_checked(self):
+        # the agent must never scan a different host than ScopeGate approved
+        gate = scope.ScopeGate(["*.acme.test"], [])
+        for t in ("http://app.acme.test@evil.test:8000/", "evil.test:80",
+                  "app.acme.test:80"):
+            host = self._argv(t)[-1]
+            self.assertEqual(gate.check(t).allowed, gate.check(host).allowed, t)
+
+
 class InsertAssetsScope(unittest.TestCase):
     def tearDown(self):
         os.environ.pop("STUB_WORKER_ACTIONS", None)

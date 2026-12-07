@@ -146,6 +146,39 @@ def _norm_headers(h) -> dict:
     return out
 
 
+_NMAP_PORT_OPTS = ("-p", "--top-ports", "--port-ratio", "-F")
+
+
+def _nmap_target(target: str, flags: list[str]) -> tuple[str, list[str]]:
+    """nmap takes hosts, IPs and CIDRs only. Models often pass `host:port` or a
+    URL; nmap rejects both. Return (host, extra_flags): the host alone, plus
+    `-p <port>` when a port was given (or implied by an http/https URL) and the
+    flags don't already choose ports. CIDRs and bare IPv6 pass through."""
+    t = target.strip()
+    port = ""
+    if "://" in t:
+        u = urlsplit(t)
+        host = u.hostname or ""
+        try:
+            port = str(u.port or "")
+        except ValueError:          # bad port in the URL: let nmap see the host only
+            port = ""
+        if not port and u.scheme in ("http", "https"):
+            port = "80" if u.scheme == "http" else "443"
+        t = host or t               # urlsplit strips IPv6 brackets, as nmap wants
+    else:
+        m = re.fullmatch(r"\[([0-9A-Fa-f:.]+)\]:(\d{1,5})", t) or \
+            re.fullmatch(r"([^:/\s]+):(\d{1,5})", t)          # host:port, one colon
+        if m:
+            t, port = m.group(1), m.group(2)
+    if port and not (1 <= int(port) <= 65535):
+        port = ""
+    # -p80 / -p 80 / --top-ports 100 / --top-ports=100 / -F: the flags choose ports
+    has_ports = any(f.startswith("-p") or f.split("=", 1)[0] in _NMAP_PORT_OPTS
+                    for f in flags)
+    return t, (["-p", port] if port and not has_ports else [])
+
+
 def build_argv(tool: str, args: dict) -> tuple[list[str], dict | None]:
     """Return (argv, traffic_spec). traffic_spec is set for HTTP tools."""
     target = str(args.get("target", "")).strip()
@@ -157,7 +190,8 @@ def build_argv(tool: str, args: dict) -> tuple[list[str], dict | None]:
 
     if tool == "nmap":
         ex = ["--exclude", ",".join(excl)] if excl else []
-        return (["nmap", "-Pn", "-T3", *ex, *f, target], None)
+        host, ports = _nmap_target(target, f)
+        return (["nmap", "-Pn", "-T3", *ex, *ports, *f, host], None)
     if tool == "httpx":
         return (["httpx", "-silent", "-title", "-tech-detect", "-status-code",
                  "-u", target, *f], None)
