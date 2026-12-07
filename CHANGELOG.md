@@ -4,6 +4,17 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.45.2 — 2026-12-07
+
+- **Worker prompt: no example values to copy.** In the first real local-model
+  task, Bimo-7B copied the example's `https://api.acme.test` and `/login` as
+  real targets. The scope gate blocked them, but those turns were wasted. A
+  placeholder version was then copied literally too (`"<URL seen in tool
+  output>"`). The Output section now lists each action type and its fields with
+  no example values, plus two rules: take targets only from scope, known assets
+  or tool output (with the service's real `http`/`https` scheme), and record
+  only what tool output actually shows; with no output yet, just run a tool.
+
 ## 0.45.1 — 2026-12-07
 
 Fixes from the first real task on the local Bimo-7B reasoner, where one planner

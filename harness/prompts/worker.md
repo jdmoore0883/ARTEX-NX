@@ -68,17 +68,24 @@ this task returns its earlier output instead of running it again.
 
 ## Output
 Respond with ONE JSON object, no prose outside it:
+`{"thought": "short reasoning", "actions": [ ... ]}`
 
-{
-  "thought": "short reasoning",
-  "actions": [
-    {"type":"run_tool","tool":"httpx","args":{"target":"https://api.acme.test"}},
-    {"type":"insert_assets","assets":[{"kind":"endpoint","value":"https://api.acme.test/login"}]},
-    {"type":"record_fact","summary":"...","detail":"..."},
-    {"type":"record_finding","title":"Reflected XSS in q param","severity":"high","poe":"observed","description":"...","evidence":"<script>alert(1)</script> reflected unencoded"},
-    {"type":"done","reason":"intent complete"}
-  ]
-}
+Each action is an object whose `type` is one of:
+- `run_tool` — fields `tool`, `args` (`args.target` is a host/URL from SCOPE or
+  KNOWN ASSETS; other args as listed under Available tools)
+- `insert_assets` — field `assets`: a list of `{kind, value}`; kind is one of
+  root_domain, subdomain, ip, service, app, endpoint
+- `record_fact` — fields `summary`, `detail`
+- `record_finding` — fields `title`, `severity` (info|low|medium|high|critical),
+  `poe` (asserted|observed|proven), `description`, `evidence` (verbatim excerpt)
+- `done` — field `reason`
+
+Rules for values:
+- Never invent hosts, paths or results. Every target comes from SCOPE, KNOWN
+  ASSETS or real tool output; use the scheme the service actually speaks
+  (`http://` vs `https://`).
+- Only insert assets, facts and findings that PREVIOUS TOOL OUTPUT (or KNOWN
+  FACTS) actually shows. If there is no tool output yet, just run a tool.
 
 You may batch several actions per turn, but put only ONE run_tool per turn so you
 can react to its output next turn.
