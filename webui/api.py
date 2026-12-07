@@ -701,31 +701,47 @@ def reorder_queue():
 # --------------------------------------------------------------------------- #
 #  Findings
 # --------------------------------------------------------------------------- #
-@op("GET", "/findings", "List findings", "Findings", ui=["findings_all", "api_findings"],
-    query=[{"name": n, "in": "query", "schema": STR} for n in
-           ("company_id", "task_id", "status", "severity")])
+_FINDING_QUERY = (
+    [{"name": n, "in": "query", "schema": {"type": "array", "items": STR},
+      "style": "form", "explode": True,
+      "description": d} for n, d in (
+        ("severity", "info / low / medium / high / critical (repeat for several)"),
+        ("status", "open / verified / fixed / false_positive"),
+        ("company_id", "target id"), ("task_id", "task id"),
+        ("tool", "tool of the producing command; `-` = no recorded command"),
+        ("poe", "asserted / observed / proven"),
+        ("retest", "latest retest result; `-` = never retested"))]
+    + [{"name": n, "in": "query", "schema": STR, "description": d} for n, d in (
+        ("q", "text search over title, description and evidence"),
+        ("title", "title contains"), ("asset", "a linked asset's value contains"),
+        ("from", "created on/after this date (YYYY-MM-DD)"),
+        ("to", "created on/before this date (YYYY-MM-DD)"),
+        ("sort", "severity | title | status | target | task | tool | poe | found | retest | asset"),
+        ("dir", "asc | desc"))]
+    + [{"name": "page", "in": "query", "schema": {"type": "integer", "default": 1}},
+       {"name": "per_page", "in": "query",
+        "schema": {"type": "integer", "enum": [10, 25, 50, 100, 250, 500], "default": 25}}])
+
+
+@op("GET", "/findings", "List findings (filter, sort, page)", "Findings",
+    ui=["findings_all", "api_findings", "findings_table_view"], query=_FINDING_QUERY)
 def list_findings():
-    """Every finding with its target and task, sorted by severity. Filter with
-    the optional query parameters."""
-    db = _db()
-    tasks = {t["id"]: t for t in db.list_tasks()}
-    companies = {c["id"]: c["name"] for c in db.list_companies()}
-    a = request.args
-    out = []
-    for f in db.list_findings(a.get("task_id") or None):
-        t = tasks.get(f["task_id"], {})
-        row = {**f, "company_id": t.get("company_id"),
-               "company_name": companies.get(t.get("company_id")),
-               "task_title": t.get("title")}
-        if a.get("company_id") and row["company_id"] != a["company_id"]:
-            continue
-        if a.get("status") and f["status"] != a["status"]:
-            continue
-        if a.get("severity") and f["severity"] != a["severity"]:
-            continue
-        out.append(row)
-    out.sort(key=lambda f: M._SEV_ORDER.get(f["severity"], 9))
-    return ok(out)
+    """One page of findings, filtered and sorted on the server: `{items, total,
+    page, per_page, pages, sort, dir}`. Several values of one filter combine with
+    OR; different filters combine with AND. Each item carries `company_name`,
+    `task_title`, `tool` and `retest` (null when none), `asset` (first linked
+    asset) and `asset_count`."""
+    return ok(M.svc_list_findings(M._ft_state(request.args)))
+
+
+@op("GET", "/findings/facets", "Filter values with counts for the findings table",
+    "Findings", query=_FINDING_QUERY)
+def finding_facets():
+    """For each filter column (severity, status, company_id, task_id, tool, poe,
+    retest): `[{value, label, count}]` under all the OTHER filters given, so a
+    column's own filter never hides its other values. Selected values with no
+    matches are listed with count 0."""
+    return ok(M.svc_finding_facets(M._ft_state(request.args)))
 
 
 @op("GET", "/findings/{fid}", "Get a finding with its command, evidence and history",

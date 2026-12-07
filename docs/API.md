@@ -67,7 +67,8 @@ curl -s $AUTH -H 'Content-Type: application/json' \
 
 # watch it, then pull findings and a PDF report
 curl -s $AUTH $API/tasks/$TID
-curl -s $AUTH "$API/findings?company_id=$CID&severity=high"
+curl -s $AUTH "$API/findings?company_id=$CID&severity=high&severity=critical&per_page=50"
+curl -s $AUTH "$API/findings/facets?company_id=$CID"   # filter values with counts
 curl -s $AUTH -o report.pdf "$API/tasks/$TID/report?template=technical&fmt=pdf"
 
 # triage a finding: its details (command, output, evidence offsets, traffic,

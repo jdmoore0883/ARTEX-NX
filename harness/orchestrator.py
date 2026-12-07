@@ -573,10 +573,12 @@ class Engine:
         traffic_id = None
         # Per-task scan file + commands log (AutoRecon-style, segregated on disk).
         if cid:
-            storage.save_scan(scfg, cid, task_id, tool, str(args.get("target", "")),
-                              result.argv, result.stdout, result.stderr,
-                              result.exit_code, result.duration_ms, error=result.error,
-                              args=args)
+            scan_file = storage.save_scan(
+                scfg, cid, task_id, tool, str(args.get("target", "")),
+                result.argv, result.stdout, result.stderr, result.exit_code,
+                result.duration_ms, error=result.error, args=args)
+            if scan_file:
+                self.g.set_trace_scan_file(trace_id, scan_file)
         ctx = logkit.kv(task=task_id[:8], tool=tool, exit=result.exit_code,
                         ms=result.duration_ms, argv=" ".join(result.argv))
         if not result.ok:

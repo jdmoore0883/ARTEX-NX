@@ -23,7 +23,7 @@ import time
 import uuid
 from collections.abc import Iterable
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, ClassVar
 
 SCHEMA = r"""
 PRAGMA journal_mode=WAL;
@@ -166,6 +166,7 @@ CREATE TABLE IF NOT EXISTS traces (
     tool        TEXT,
     argv        TEXT DEFAULT '[]',
     args        TEXT DEFAULT '{}', -- requested tool args (kept even if never executed)
+    scan_file   TEXT DEFAULT '',   -- output file in the task's scans/ (0.47.0; full copy)
     stdout      TEXT DEFAULT '',
     stderr      TEXT DEFAULT '',
     exit_code   INTEGER,
@@ -322,6 +323,8 @@ class Graph:
         tcols = {r["name"] for r in self._conn.execute("PRAGMA table_info(traces)")}
         if "args" not in tcols:
             self._conn.execute("ALTER TABLE traces ADD COLUMN args TEXT DEFAULT '{}'")
+        if "scan_file" not in tcols:   # 0.47.0
+            self._conn.execute("ALTER TABLE traces ADD COLUMN scan_file TEXT DEFAULT ''")
         # Which reasoner served each LLM call (0.35.0: claude | local | fallback).
         lcols = {r["name"] for r in self._conn.execute("PRAGMA table_info(llm_calls)")}
         if "backend" not in lcols:
@@ -750,6 +753,100 @@ class Graph:
         r = self.one("SELECT * FROM findings WHERE id=?", (finding_id,))
         return dict(r) if r else None
 
+    # ---- findings table: server-side filter / sort / page / facets (0.47.0) ----
+    # One row per finding with the columns the table shows. `tool` / `retest`
+    # are '-' when there is no recorded command / no retest yet.
+    _FINDINGS_BASE = """
+        SELECT f.id, f.title, f.severity, f.status, f.poe, f.created_at, f.evidence,
+               f.description, f.task_id, f.intent_id, f.trace_id, f.traffic_id,
+               t.title AS task_title, t.company_id, c.name AS company_name,
+               COALESCE(tr.tool, '-') AS tool,
+               COALESCE((SELECT r.result FROM retests r WHERE r.finding_id=f.id
+                         ORDER BY r.created_at DESC LIMIT 1), '-') AS retest,
+               (SELECT a.value FROM anchors n JOIN assets a ON a.id=n.asset_id
+                 WHERE n.node_kind='finding' AND n.node_id=f.id
+                 ORDER BY a.value LIMIT 1) AS asset,
+               (SELECT COUNT(*) FROM anchors n JOIN assets a ON a.id=n.asset_id
+                 WHERE n.node_kind='finding' AND n.node_id=f.id) AS asset_count
+          FROM findings f
+          JOIN tasks t ON t.id=f.task_id
+          JOIN companies c ON c.id=t.company_id
+          LEFT JOIN traces tr ON tr.id=f.trace_id"""
+    # multi-value equality filters: request key -> column of the base row
+    FINDING_FACETS: ClassVar[dict[str, str]] = {"severity": "severity", "status": "status", "company_id": "company_id",
+                      "task_id": "task_id", "tool": "tool", "poe": "poe", "retest": "retest"}
+    _SEV_SQL = ("CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' "
+                "THEN 2 WHEN 'low' THEN 3 WHEN 'info' THEN 4 ELSE 9 END")
+    FINDING_SORTS: ClassVar[dict[str, str]] = {"severity": _SEV_SQL, "title": "title COLLATE NOCASE",
+                     "status": "status", "target": "company_name COLLATE NOCASE",
+                     "task": "task_title COLLATE NOCASE", "tool": "tool", "poe": "poe",
+                     "found": "created_at", "retest": "retest",
+                     "asset": "asset COLLATE NOCASE"}
+
+    @staticmethod
+    def _like(s: str) -> str:
+        return "%" + s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+    def _findings_where(self, flt: dict, skip: str | None = None) -> tuple[str, list]:
+        """WHERE clause for the findings base. `skip` leaves one facet out (its
+        own counts ignore its own filter, like a spreadsheet filter list)."""
+        conds, args = [], []
+        for key, col in self.FINDING_FACETS.items():
+            vals = [v for v in (flt.get(key) or []) if v is not None]
+            if key == skip or not vals:
+                continue
+            conds.append(f"{col} IN ({','.join('?' * len(vals))})")
+            args.extend(vals)
+        if flt.get("q"):
+            conds.append("(title LIKE ? ESCAPE '\\' OR description LIKE ? ESCAPE '\\'"
+                         " OR evidence LIKE ? ESCAPE '\\')")
+            args.extend([self._like(flt["q"])] * 3)
+        if flt.get("title"):
+            conds.append("title LIKE ? ESCAPE '\\'")
+            args.append(self._like(flt["title"]))
+        if flt.get("asset"):
+            conds.append("EXISTS (SELECT 1 FROM anchors n JOIN assets a ON a.id=n.asset_id"
+                         " WHERE n.node_kind='finding' AND n.node_id=x.id"
+                         " AND a.value LIKE ? ESCAPE '\\')")
+            args.append(self._like(flt["asset"]))
+        if flt.get("from") is not None:
+            conds.append("created_at >= ?")
+            args.append(flt["from"])
+        if flt.get("to") is not None:
+            conds.append("created_at < ?")
+            args.append(flt["to"])
+        return (" WHERE " + " AND ".join(conds)) if conds else "", args
+
+    def query_findings(self, flt: dict, sort: str = "severity", desc: bool = False,
+                       limit: int = 25, offset: int = 0) -> tuple[list[dict], int]:
+        """(rows, total) for the findings table. `sort` is a FINDING_SORTS key;
+        ties fall back to newest first."""
+        where, args = self._findings_where(flt)
+        base = f"SELECT * FROM ({self._FINDINGS_BASE}) x{where}"
+        total = self.one(f"SELECT COUNT(*) n FROM ({base})", args)["n"]
+        order = self.FINDING_SORTS.get(sort, self._SEV_SQL) + (" DESC" if desc else "")
+        rows = self.q(f"{base} ORDER BY {order}, created_at DESC, id LIMIT ? OFFSET ?",
+                      [*args, int(limit), int(offset)])
+        return [dict(r) for r in rows], total
+
+    def finding_facets(self, flt: dict) -> dict[str, list[dict]]:
+        """Per facet column: [{value, label, count}] under every OTHER filter.
+        Values the filter currently selects stay listed (count 0) so they can
+        be unticked."""
+        labels = {"company_id": "company_name", "task_id": "task_title"}
+        out = {}
+        for key, col in self.FINDING_FACETS.items():
+            where, args = self._findings_where(flt, skip=key)
+            lab = labels.get(key, col)
+            rows = self.q(f"SELECT {col} v, MAX({lab}) l, COUNT(*) n FROM "
+                          f"({self._FINDINGS_BASE}) x{where} GROUP BY {col}", args)
+            items = [{"value": r["v"], "label": r["l"], "count": r["n"]} for r in rows]
+            have = {i["value"] for i in items}
+            items += [{"value": v, "label": v, "count": 0}
+                      for v in (flt.get(key) or []) if v not in have]
+            out[key] = items
+        return out
+
     def finding_assets(self, finding_id: str) -> list[dict]:
         """Assets anchored to a finding (kind, value), in value order."""
         rows = self.q("SELECT a.id,a.kind,a.value FROM anchors n JOIN assets a"
@@ -841,6 +938,11 @@ class Graph:
                       (tid, task_id, method, url, json.dumps(req_headers), req_body,
                        status_code, json.dumps(resp_headers), resp_body, trace_id, now()))
         return tid
+
+    def set_trace_scan_file(self, trace_id: str, name: str) -> None:
+        """Remember which scans/ file holds this command's full output."""
+        with self.tx() as c:
+            c.execute("UPDATE traces SET scan_file=? WHERE id=?", (name or "", trace_id))
 
     def traffic_for_trace(self, trace_id: str) -> str | None:
         """Id of the traffic row a command (trace) produced, if any."""
@@ -1125,13 +1227,14 @@ class Graph:
                            f["summary"], f.get("detail", ""), f.get("created_at", now())))
             for tr in data.get("traces", []):
                 c.execute("INSERT INTO traces(id,task_id,intent_id,role,tool,argv,args,stdout,"
-                          "stderr,exit_code,duration_ms,created_at)"
-                          " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                          "stderr,exit_code,duration_ms,scan_file,created_at)"
+                          " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                           (nid(tr["id"]), nid(tr["task_id"]), nid(tr.get("intent_id")),
                            tr.get("role", "worker"), tr.get("tool"), tr.get("argv", "[]"),
                            tr.get("args") or "{}",   # absent in pre-0.26.1 bundles
                            tr.get("stdout", ""), tr.get("stderr", ""), tr.get("exit_code"),
-                           tr.get("duration_ms"), tr.get("created_at", now())))
+                           tr.get("duration_ms"), tr.get("scan_file") or "",
+                           tr.get("created_at", now())))
             for tr in data.get("traffic", []):
                 c.execute("INSERT INTO traffic(id,task_id,method,url,req_headers,req_body,"
                           "status_code,resp_headers,resp_body,trace_id,created_at)"

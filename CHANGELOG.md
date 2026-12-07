@@ -4,6 +4,34 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.47.0 — 2026-12-07
+
+- **Findings table with spreadsheet-style filters.** The Findings page, every
+  task page and every target page (new findings card) show findings in one
+  table: Sev, Title, Status, Target, Asset, Task, Tool, PoE, Found, Retest
+  (the task page hides Task and Target; the target page hides Target). The ▾ on
+  each header opens a filter: checkbox lists with counts (severity, status,
+  target, task, tool, PoE, retest), "contains" text (title, asset) or a date
+  range (found), plus sort up/down. Filtering, sorting and paging happen on the
+  server (10/25/50/100/250/500 per page, default 25, remembered), so they cover
+  every finding. Filters live in the page URL, so a view can be bookmarked. The
+  table refreshes itself (every 10 s; 3 s on a task page), pausing while a
+  filter or the details popup is open. Status changes save in place without a
+  page reload. This replaces the old per-task grouping.
+- **API.** `GET /api/v1/findings` now takes multi-value filters (`severity`,
+  `status`, `company_id`, `task_id`, `tool`, `poe`, `retest`; `-` = none), text
+  (`q`, `title`, `asset`), dates (`from`, `to`), `sort`/`dir` and
+  `page`/`per_page`, and returns `{items, total, page, per_page, pages, sort,
+  dir}` instead of a bare list. New `GET /api/v1/findings/facets` returns the
+  filter values with counts.
+- **Full command output.** Each command now records which `scans/` file holds
+  its output. **Download output** serves that file, the full copy (up to the
+  tool agent's 400 KB), and the details say so when the database copy was
+  truncated at 200 KB.
+- **Jump to evidence.** The finding details have a "Jump to evidence ↓" link
+  that scrolls to the first highlight.
+- Tests: `tests/test_findings_table.py`.
+
 ## 0.46.0 — 2026-12-07
 
 - **Finding details popup.** Click a finding's title on the Findings page or a

@@ -527,7 +527,10 @@ def _trace_out(tr: dict) -> dict:
             "role": tr["role"], "tool": tr["tool"], "argv": _jload(tr.get("argv"), []),
             "args": _jload(tr.get("args"), {}), "exit_code": tr.get("exit_code"),
             "duration_ms": tr.get("duration_ms"), "created_at": tr["created_at"],
-            **({"stdout": tr.get("stdout") or "", "stderr": tr.get("stderr") or ""}
+            "has_scan_file": bool(tr.get("scan_file")),
+            **({"stdout": tr.get("stdout") or "", "stderr": tr.get("stderr") or "",
+                # the DB keeps 200 KB (graph.add_trace); the scans/ file keeps more
+                "stdout_truncated": len(tr.get("stdout") or "") >= 200_000}
                if "stdout" in tr else {})}
 
 
@@ -616,8 +619,115 @@ def svc_get_trace(trace_id: str, finding_id: str | None = None) -> dict:
     return out
 
 
+FT_PAGE_SIZES = (10, 25, 50, 100, 250, 500)
+FT_FACETS = tuple(Graph.FINDING_FACETS)          # multi-value filters
+FT_TEXT = ("q", "title", "asset")                # "contains" filters
+_FT_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _ft_state(args, fixed: dict | None = None) -> dict:
+    """Normalised findings-table state from request args (a MultiDict or dict).
+    Raises ServiceError(400) on a bad sort, direction, page or date."""
+    def many(k):
+        v = args.getlist(k) if hasattr(args, "getlist") else args.get(k) or []
+        return [str(x) for x in ([v] if isinstance(v, str) else v) if str(x) != ""]
+
+    def one(k):
+        v = args.get(k)
+        return "" if v is None else str(v).strip()
+
+    st: dict = {k: many(k) for k in FT_FACETS}
+    for k in FT_TEXT:
+        st[k] = one(k)[:200]
+    for k in ("from", "to"):
+        v = one(k)
+        if v and not _FT_DATE.match(v):
+            raise ServiceError(f"{k} must be a date like 2026-12-31.")
+        st[k] = v
+    st["sort"] = one("sort") or "severity"
+    if st["sort"] not in Graph.FINDING_SORTS:
+        raise ServiceError(f"sort must be one of: {', '.join(Graph.FINDING_SORTS)}.")
+    st["dir"] = one("dir") or ("desc" if st["sort"] == "found" else "asc")
+    if st["dir"] not in ("asc", "desc"):
+        raise ServiceError("dir must be asc or desc.")
+    try:
+        st["page"] = max(1, int(one("page") or 1))
+        st["per_page"] = int(one("per_page") or 25)
+    except ValueError:
+        raise ServiceError("page and per_page must be numbers.") from None
+    if st["per_page"] not in FT_PAGE_SIZES:
+        raise ServiceError(f"per_page must be one of: {', '.join(map(str, FT_PAGE_SIZES))}.")
+    for k, v in (fixed or {}).items():       # page context (task / target) always wins
+        st[k] = list(v)
+    return st
+
+
+def _ft_filters(st: dict) -> dict:
+    """Table state -> Graph filter dict (dates become local-midnight epochs)."""
+    import datetime as _d
+    flt = {k: st[k] for k in FT_FACETS if st.get(k)}
+    for k in FT_TEXT:
+        if st.get(k):
+            flt[k] = st[k]
+    if st.get("from"):
+        flt["from"] = _d.datetime.strptime(st["from"], "%Y-%m-%d").timestamp()
+    if st.get("to"):   # inclusive: up to the end of that day
+        flt["to"] = (_d.datetime.strptime(st["to"], "%Y-%m-%d")
+                     + _d.timedelta(days=1)).timestamp()
+    return flt
+
+
+def svc_list_findings(st: dict) -> dict:
+    """One page of findings for the table / API, filtered and sorted on the
+    server. `tool` / `retest` are None when there is no recorded command / no
+    retest (filter for those with the value '-')."""
+    rows, total = g().query_findings(_ft_filters(st), st["sort"], st["dir"] == "desc",
+                                     st["per_page"], (st["page"] - 1) * st["per_page"])
+    pages = max(1, -(-total // st["per_page"]))
+    for r in rows:
+        r["tool"] = None if r["tool"] == "-" else r["tool"]
+        r["retest"] = None if r["retest"] == "-" else r["retest"]
+    return {"items": rows, "total": total, "page": st["page"], "per_page": st["per_page"],
+            "pages": pages, "sort": st["sort"], "dir": st["dir"]}
+
+
+def svc_finding_facets(st: dict) -> dict:
+    """Per filter column, the values with counts under the other filters."""
+    db = g()
+    facets = db.finding_facets(_ft_filters(st))
+    names = {"company_id": {c["id"]: c["name"] for c in db.list_companies()},
+             "task_id": {t["id"]: t["title"] for t in db.list_tasks()}}
+    special = {"tool": "(not recorded)", "retest": "(none)"}
+    for key, items in facets.items():
+        for i in items:
+            if i["value"] == "-" and key in special:
+                i["label"] = special[key]
+            elif key in names:
+                i["label"] = names[key].get(i["value"], i["label"] or i["value"])
+        order = ({s: n for n, s in enumerate(_SEV_ORDER)} if key == "severity" else
+                 {s: n for n, s in enumerate(_FINDING_STATUSES)} if key == "status" else None)
+        if order:
+            items.sort(key=lambda i, o=order: o.get(i["value"], 99))
+        else:
+            items.sort(key=lambda i: (i["value"] == "-", str(i["label"] or "").lower()))
+    return facets
+
+
 def svc_trace_output(trace_id: str) -> tuple[bytes, str]:
-    """A command's stored output as a text file: (data, filename)."""
+    """A command's output as a text file: (data, filename). Serves the task's
+    scans/ file when it exists (the full copy, up to the agent's 400 KB);
+    otherwise the copy in the database (first 200 KB)."""
+    db = g()
+    raw = db.get_trace(trace_id)
+    sf = (raw or {}).get("scan_file") or ""
+    if raw and sf and os.path.basename(sf) == sf:
+        import storage
+        t = db.get_task(raw["task_id"]) or {}
+        if t.get("company_id"):
+            path = os.path.join(storage.scans_dir(CFG, t["company_id"], raw["task_id"]), sf)
+            if os.path.isfile(path):
+                with open(path, "rb") as fh:
+                    return fh.read(), sf
     tr = svc_get_trace(trace_id)
     argv = " ".join(str(a) for a in tr["argv"]) or tr["tool"] or ""
     text = (f"$ {argv}\n(exit {tr['exit_code']}, {tr['duration_ms']} ms, "
@@ -1672,6 +1782,14 @@ or set <b>fixed</b> yourself.</p>
 <p class="muted">Automatic steps: creating findings (open) and the retester marking
 <b>fixed</b> when a re-test passes. Everything else — verifying, marking false
 positives, and deciding when to re-test — is your call.</p>
+<p><b>Findings table:</b> the Findings page, each task page and each target page
+show findings in one table. Use the <b>▾</b> on a column header to filter (tick
+values, or type "contains…" text, or pick a date range) and to sort, like a
+spreadsheet; a highlighted ▾ marks an active filter and <b>Clear filters</b> resets
+them. Several ticked values in one column match any of them; filters in different
+columns must all match. Filters, sort and page are kept in the page URL, so a view
+can be bookmarked. The table refreshes itself (paused while a filter or a finding
+is open). "(not recorded)" in the Tool filter means findings from before 0.45.5.</p>
 <p><b>Finding details:</b> click a finding's title (Findings page or a task page) to
 open its details in a popup; ctrl/middle-click opens the full page in a new tab. It
 shows the command that produced the finding, that command's full output with the
@@ -1896,8 +2014,28 @@ STRUCTURAL_CSS = """
  .fd-warn{border:1px solid var(--warn);border-radius:8px;padding:8px 10px;margin:6px 0}
  details.fd-other{border:1px solid var(--line);border-radius:8px;padding:6px 10px;margin:6px 0}
  details.fd-other summary{cursor:pointer}
+ .fd-jump{font-size:12px;font-weight:400;margin-left:8px}
+ /* ---- Findings table (0.47.0) ---- */
+ .ft-bar{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:8px 0}
+ .ft-bar .pgctl{margin-left:auto;float:none}
+ .ft-table th{white-space:nowrap}
+ .ft-btn{background:none;border:1px solid transparent;color:var(--muted);cursor:pointer;
+   padding:0 4px;margin-left:2px;border-radius:4px;font-size:12px}
+ .ft-btn:hover{border-color:var(--line)} .ft-btn.on{color:var(--accent-txt);background:var(--accent)}
+ .ft-pop{position:fixed;z-index:50;background:var(--panel);border:1px solid var(--line);
+   border-radius:8px;padding:10px;min-width:220px;max-width:340px;overflow:auto;
+   box-shadow:0 6px 24px rgba(0,0,0,.35)}
+ .ft-sorts,.ft-popbtns{display:flex;gap:6px;margin:4px 0 8px}
+ .ft-popbtns{margin:10px 0 0}
+ .ft-opts{max-height:260px;overflow:auto}
+ .ft-opt{display:block;padding:3px 0;font-weight:400;white-space:normal}
+ .ft-opt input{width:auto;margin-right:6px}
+ .ft-allnone{font-size:12px;margin-top:6px}
+ .ft-pop label{display:block;margin:4px 0}
  @media (max-width:640px){
    dialog#fd-modal{width:100vw;max-width:100vw;height:100vh;max-height:100vh;margin:0;border-radius:0}
+   .ft-pop{left:0!important;right:0;bottom:0;top:auto!important;max-width:none;
+     max-height:70vh!important;border-radius:12px 12px 0 0}
    #fd-modal-body{max-height:100vh;padding:12px}
  }
  @media (hover:none),(pointer:coarse){
@@ -2068,6 +2206,112 @@ BASE = """
  });
  document.addEventListener('DOMContentLoaded',function(){
    var fd=document.querySelector('.card > .fd'); if(fd) fdScrollMarks(fd); });
+ function fdJump(a){   // scroll the details to the first highlighted evidence
+   var m=a.closest('.fd').querySelector('pre.fd-out mark');
+   if(m) m.scrollIntoView({block:'center',behavior:'smooth'}); return false; }
+ // ---- Findings table (0.47.0): the server renders the whole block; this only
+ //      collects the filter state, fetches /findings/table and swaps it in. ----
+ function ftState(ft){ var i=ft.querySelector('.ft-in');
+   try{ return JSON.parse(i.getAttribute('data-state')); }catch(e){ return {}; } }
+ function ftQuery(ft, st){
+   var q=new URLSearchParams(), fx={};
+   try{ fx=JSON.parse(ft.getAttribute('data-fixed')||'{}'); }catch(e){}
+   Object.keys(fx).forEach(function(k){ (fx[k]||[]).forEach(function(v){ q.append('fx_'+k,v); }); });
+   if(ft.getAttribute('data-hide')) q.set('hide', ft.getAttribute('data-hide'));
+   return [q, ftStateQuery(st)];
+ }
+ function ftStateQuery(st){
+   var q=new URLSearchParams();
+   Object.keys(st).forEach(function(k){ var v=st[k];
+     if(Array.isArray(v)) v.forEach(function(x){ q.append(k,x); });
+     else if(v!==''&&v!=null&&!(k==='page'&&+v===1)&&!(k==='per_page'&&+v===25)
+             &&!(k==='sort'&&v==='severity')&&!(k==='dir'&&v==='asc'&&st.sort!=='found')
+             &&!(k==='dir'&&v==='desc'&&st.sort==='found')) q.set(k,v); });
+   return q;
+ }
+ function ftLoad(ft, st){
+   var parts=ftQuery(ft, st), q=parts[0];
+   parts[1].forEach(function(v,k){ q.append(k,v); });
+   ft._busy=true;
+   return fetch('/findings/table?'+q.toString(),{headers:{'Accept':'text/html'}})
+     .then(function(r){ if(!r.ok) throw 0; return r.text(); })
+     .then(function(h){ ft.innerHTML=h;
+       if(ft.getAttribute('data-url')==='1'){ var s=parts[1].toString();
+         history.replaceState(null,'',location.pathname+(s?'?'+s:'')+location.hash); } })
+     .catch(function(){}).then(function(){ ft._busy=false; });
+ }
+ function ftClosePops(except){ document.querySelectorAll('.ft-pop').forEach(function(p){
+   if(p!==except) p.hidden=true; }); }
+ function ftOpenPop(btn){
+   var ft=btn.closest('.ft'), pop=ft.querySelector('.ft-pop[data-col="'+btn.getAttribute('data-col')+'"]');
+   if(!pop) return;
+   if(!pop.hidden){ pop.hidden=true; return; }
+   ftClosePops(pop); pop.hidden=false;
+   if(window.innerWidth>640){   // fixed position: never clipped by the table's scroll box
+     var r=btn.getBoundingClientRect(), w=pop.offsetWidth, vw=document.documentElement.clientWidth;
+     pop.style.left=Math.max(8,Math.min(r.left,vw-w-8))+'px'; pop.style.top=(r.bottom+4)+'px';
+     pop.style.maxHeight=Math.max(160,window.innerHeight-r.bottom-16)+'px';
+   } else { pop.style.left=''; pop.style.top=''; pop.style.maxHeight=''; }
+   var t=pop.querySelector('input[type=search]'); if(t) t.focus();
+ }
+ function ftApply(pop, st){   // read one popup's inputs into the state
+   var kind=pop.getAttribute('data-kind'), key=pop.getAttribute('data-key');
+   if(kind==='facet') st[key]=[].map.call(pop.querySelectorAll('input[type=checkbox]:checked'),
+                                          function(c){ return c.value; });
+   else if(kind==='text') st[key]=pop.querySelector('.ft-text').value.trim();
+   else { st.from=pop.querySelector('.ft-from').value; st.to=pop.querySelector('.ft-to').value; }
+   st.page=1;
+ }
+ document.addEventListener('click',function(e){
+   var t=e.target;
+   if(t.closest&&t.closest('.ft-btn')){ e.preventDefault(); ftOpenPop(t.closest('.ft-btn')); return; }
+   var act=t.closest?t.closest('[data-ft]'):null;
+   if(!act){ if(!(t.closest&&t.closest('.ft-pop'))) ftClosePops(); return; }
+   var ft=act.closest('.ft'); if(!ft) return;
+   e.preventDefault();
+   var st=ftState(ft), pop=act.closest('.ft-pop'), a=act.getAttribute('data-ft');
+   if(a==='all'||a==='none'){ pop.querySelectorAll('input[type=checkbox]').forEach(function(c){
+       c.checked=(a==='all'); }); return; }
+   if(a==='apply'){ ftApply(pop, st); }
+   else if(a==='clearcol'){ var k=pop.getAttribute('data-kind');
+     if(k==='facet') st[pop.getAttribute('data-key')]=[];
+     else if(k==='text') st[pop.getAttribute('data-key')]='';
+     else { st.from=''; st.to=''; } st.page=1; }
+   else if(a==='sort'){ ftApply(pop, st); st.sort=pop.getAttribute('data-sort');
+     st.dir=act.getAttribute('data-dir'); }
+   else if(a==='page'){ st.page=+act.getAttribute('data-page'); }
+   else if(a==='clearall'){ Object.keys(st).forEach(function(k){
+       if(Array.isArray(st[k])) st[k]=[]; else if(['q','title','asset','from','to'].indexOf(k)>=0) st[k]='';});
+     st.page=1; }
+   ftLoad(ft, st);
+ });
+ document.addEventListener('change',function(e){
+   if(!e.target.classList||!e.target.classList.contains('ft-size')) return;
+   var ft=e.target.closest('.ft'), st=ftState(ft);
+   st.per_page=+e.target.value; st.page=1;
+   try{ localStorage.setItem('ft-per-page', String(st.per_page)); }catch(x){}
+   ftLoad(ft, st);
+ });
+ document.addEventListener('keydown',function(e){
+   if(e.key==='Escape') ftClosePops();
+   if(e.key==='Enter'&&e.target.closest&&e.target.closest('.ft-pop')){
+     var b=e.target.closest('.ft-pop').querySelector('[data-ft=apply]'); if(b){ e.preventDefault(); b.click(); } }
+ });
+ document.querySelectorAll('.ft').forEach(function(ft){
+   // remembered page size, unless the URL already chose one
+   try{ var n=+localStorage.getItem('ft-per-page'), st=ftState(ft);
+     if(n && n!==+st.per_page && !/[?&]per_page=/.test(location.search)){ st.per_page=n; ftLoad(ft, st); }
+   }catch(x){}
+   var ms=+ft.getAttribute('data-refresh')||0;
+   if(ms) setInterval(function(){   // live refresh, paused while you interact
+     var dlg=document.getElementById('fd-modal');
+     if(ft._busy||document.hidden||(dlg&&dlg.open)) return;
+     if(ft.querySelector('.ft-pop:not([hidden])')) return;
+     if(document.activeElement&&ft.contains(document.activeElement)
+        &&document.activeElement.tagName==='SELECT') return;
+     ftLoad(ft, ftState(ft));
+   }, ms);
+ });
  function pill(txt,cls){return '<span class="pill '+(cls||'')+'">'+esc(txt)+'</span>';}
  function setHTML(id,html){var el=document.getElementById(id); if(el) el.innerHTML=html;}
  function markLive(){var el=document.getElementById('live-dot');
@@ -2091,12 +2335,7 @@ BASE = """
      return '<tr><td>'+esc(i.summary)+'</td><td>'+pill(i.status)+'</td></tr>';}).join('')
      :'<tr><td colspan=2 class="muted">none yet</td></tr>');
    setHTML('intents-body','<tr><th>Summary</th><th>Status</th></tr>'+ir);
-   var fr=(d.findings.length?d.findings.map(function(f){
-     return '<tr><td>'+pill(f.severity,'sev-'+f.severity)+'</td><td>'+fdLink(f)+'</td><td>'
-       +'<span class="pill" data-fid-status="'+esc(f.id)+'">'+esc(f.status)+'</span></td>'
-       +'<td class="muted">'+esc(f.evidence)+'</td></tr>';}).join('')
-     :'<tr><td colspan=4 class="muted">none yet</td></tr>');
-   setHTML('findings-body','<tr><th>Sev</th><th>Title</th><th>Status</th><th>Evidence</th></tr>'+fr);
+   // findings: the findings table component refreshes itself (0.47.0)
    var facts=(d.facts.length?d.facts.map(function(s){return '<li>'+esc(s)+'</li>';}).join('')
      :'<li class="muted">none yet</li>');
    setHTML('facts-list',facts);
@@ -2761,6 +3000,8 @@ def target(cid):
       </form>
     </div>
 
+    <div class="card"><h2>Findings <span class="hint" title="{TIP['findings']}">?</span></h2>
+      {findings_table(request.args, fixed={"company_id": [cid]}, hide=("target",))}</div>
     <div class="card"><h2>Tasks
       <span class="hint" title="{TIP['status']}">?</span>
       <span id="live-dot" class="live" style="margin-left:10px"></span> {_pg_ctl('target-tasks')}</h2>
@@ -3075,19 +3316,12 @@ def task_view(tid):
     state = _task_state(t)
     intents = db.list_intents(tid)
     facts = db.list_facts(tid)
-    findings = db.list_findings(tid)
 
     intent_rows = "".join(
         f"<tr><td>{_html_escape(i['summary'])}</td><td><span class='pill'>{_html_escape(i['status'])}</span></td></tr>"
         for i in intents) or "<tr><td colspan=2 class='muted'>none yet</td></tr>"
     fact_rows = "".join(f"<li>{_html_escape(f['summary'])}</li>" for f in facts[-30:]) or \
         "<li class='muted'>none yet</li>"
-    find_rows = "".join(
-        f"<tr><td><span class='pill sev-{_html_escape(f['severity'])}'>{_html_escape(f['severity'])}</span></td>"
-        f"<td>{_finding_link(f)}</td><td><span class='pill' data-fid-status='{_html_escape(f['id'])}'>"
-        f"{_html_escape(f['status'])}</span></td>"
-        f"<td class='muted'>{_html_escape((f['evidence'] or '')[:60])}</td></tr>" for f in findings) or \
-        "<tr><td colspan=4 class='muted'>none yet</td></tr>"
 
     health = _task_health(t)
     has_progress = (t["status"] in ("done", "capped", "failed", "interrupted", "wrapup")
@@ -3158,8 +3392,8 @@ def task_view(tid):
     <div class="card"><h2>Intents <span class="muted" style="font-weight:400">(exploration frontier)</span>
       <span class="hint" title="{TIP['intents']}">?</span> {_pg_ctl('intents')}</h2>
       <table id="intents-body"{_pg('intents', 'intent')}><tr><th>Summary</th><th>Status</th></tr>{intent_rows}</table></div>
-    <div class="card"><h2>Findings <span class="hint" title="{TIP['findings']}">?</span> {_pg_ctl('task-findings')}</h2>
-      <table id="findings-body"{_pg('task-findings', 'finding')}><tr><th>Sev</th><th>Title</th><th>Status</th><th>Evidence</th></tr>{find_rows}</table></div>
+    <div class="card"><h2>Findings <span class="hint" title="{TIP['findings']}">?</span></h2>
+      {findings_table(request.args, fixed={"task_id": [tid]}, hide=("task", "target"), refresh_ms=3000)}</div>
     {report_card}
     <div class="card"><h2>Facts <span class="hint" title="{TIP['facts']}">?</span> {_pg_ctl('facts')}</h2>
       <ul id="facts-list"{_pg('facts', 'fact')}>{fact_rows}</ul></div>
@@ -4577,67 +4811,16 @@ _FINDING_STATUSES = ["open", "verified", "fixed", "false_positive"]
 _SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
 
-def _status_select(fid: str, current: str) -> str:
-    opts = "".join(
-        f"<option value='{s}'{' selected' if s == current else ''}>{s}</option>"
-        for s in _FINDING_STATUSES)
-    return (f"<form method='post' action='{url_for('finding_status', fid=fid)}' "
-            f"style='display:inline'><select name='status' data-fid-status='{_html_escape(fid)}' "
-            f"onchange='this.form.submit()' "
-            f"style='width:auto;padding:3px 6px'>{opts}</select></form>")
-
-
 @app.route("/findings")
 def findings_all():
-    db = g()
-    companies = {c["id"]: c["name"] for c in db.list_companies()}
-    tasks = {t["id"]: t for t in db.list_tasks()}
-    all_findings = db.list_findings()
-
-    # group by company -> task
-    by_company: dict[str, dict[str, list]] = {}
-    for f in all_findings:
-        t = tasks.get(f["task_id"])
-        comp_id = t["company_id"] if t else "?"
-        by_company.setdefault(comp_id, {}).setdefault(f["task_id"], []).append(f)
-
-    if not all_findings:
-        return page("<div class='card'><h2>Findings "
-                    f"<span class='hint' title=\"{TIP['findings']}\">?</span></h2>"
-                    "<div class='muted'>No findings yet.</div></div>")
-
-    cards = ""
-    for comp_id, tasks_map in sorted(by_company.items(),
-                                     key=lambda kv: companies.get(kv[0], "~")):
-        cname = companies.get(comp_id, "(unknown target)")
-        total = sum(len(v) for v in tasks_map.values())
-        task_sections = ""
-        for tid, flist in tasks_map.items():
-            t = tasks.get(tid, {})
-            flist = sorted(flist, key=lambda f: _SEV_ORDER.get(f["severity"], 9))
-            rows = "".join(
-                f"<tr><td><span class='pill sev-{_html_escape(f['severity'])}'>{_html_escape(f['severity'])}</span></td>"
-                f"<td>{_finding_link(f)}</td>"
-                f"<td>{_status_select(f['id'], f['status'])}</td>"
-                f"<td class='muted'>{_html_escape(f['poe'])}</td>"
-                f"<td class='muted'>{_html_escape((f['evidence'] or '')[:80])}</td></tr>"
-                for f in flist)
-            task_sections += (
-                f"<h3 style='margin-top:12px'>"
-                f"<a href='{url_for('task_view', tid=tid)}'>{_html_escape(t.get('title','task'))}</a>"
-                f" <span class='muted'>· {len(flist)} finding(s)</span></h3>"
-                f"<table{_pg('findings', 'finding')}><tr><th>Sev</th><th>Title</th><th>Status</th><th>PoE</th>"
-                f"<th>Evidence</th></tr>{rows}</table>")
-        cards += (f"<div class='card'><h2>{_html_escape(cname)} "
-                  f"<span class='muted' style='font-weight:400'>· {total} finding(s)</span></h2>"
-                  f"{task_sections}</div>")
-
-    header = ("<div class='card'><h2>Findings "
-              f"<span class='hint' title=\"{TIP['findings']}\">?</span> {_pg_ctl('findings')}</h2>"
-              "<div class='muted'>Grouped by target, then task. Change a finding's "
-              "status from the dropdown — see <a href='" + url_for('help_page') +
-              "#findings'>Help</a> for the open → verified → fixed workflow.</div></div>")
-    return page(header + cards)
+    header = (f"<div class='card'><h2>Findings "
+              f"<span class='hint' title=\"{TIP['findings']}\">?</span></h2>"
+              "<div class='muted'>Filter and sort with the ▾ on each column header, "
+              "like a spreadsheet. Click a title for its details; change status from the "
+              "dropdown — see <a href='" + url_for('help_page') +
+              "#findings'>Help</a> for the open → verified → fixed workflow.</div>"
+              f"{findings_table(request.args)}</div>")
+    return page(header)
 
 
 @app.route("/finding/<fid>/status", methods=["POST"])
@@ -4684,6 +4867,10 @@ def _command_html(cmd: dict, ranges: dict | None) -> str:
     hits = len(ranges.get("stdout") or []) + len(ranges.get("stderr") or [])
     hit_note = (f" · evidence found {hits} time(s), highlighted" if hits else
                 " · evidence text not found in this output")
+    trunc = ("" if not cmd.get("stdout_truncated") else
+             "<div class='fd-warn'>Output truncated at 200 KB in the database. "
+             + ("<b>Download output</b> for the full copy.</div>" if cmd.get("has_scan_file")
+                else "No fuller copy was saved for this command.</div>"))
     err_block = (f"<div class='muted' style='margin-top:8px'>stderr</div>"
                  f"<pre class='fd-out'>{_highlight(stderr, ranges.get('stderr') or [])}</pre>"
                  if stderr.strip() else "")
@@ -4696,7 +4883,7 @@ def _command_html(cmd: dict, ranges: dict | None) -> str:
         f"<div class='muted' style='margin-top:8px'>stdout "
         f"<a class='btn ghost sm' href='{url_for('trace_output', trace_id=cmd['id'])}'>"
         f"Download output</a></div>"
-        f"<pre class='fd-out'>{_highlight(stdout, ranges.get('stdout') or []) or '(no output)'}</pre>"
+        f"{trunc}<pre class='fd-out'>{_highlight(stdout, ranges.get('stdout') or []) or '(no output)'}</pre>"
         f"{err_block}")
 
 
@@ -4736,8 +4923,11 @@ def _finding_detail_html(d: dict, full_page: bool = False) -> str:
             f"<tr><th>Assets</th><td>{assets}</td></tr>"
             f"<tr><th>Recorded</th><td>{_esc(_fmt_ts(d['created_at']))} · id "
             f"<code>{_esc(fid[:8])}</code></td></tr></table>")
+    er = d.get("evidence_ranges") or {}
+    jump = (" <a href='#' class='fd-jump' onclick='return fdJump(this)'>Jump to evidence ↓</a>"
+            if (er.get("stdout") or er.get("stderr")) else "")
     desc = (f"<h3>Description</h3><div class='fd-text'>{_esc(d['description']) or '—'}</div>"
-            f"<h3>Evidence</h3><pre class='fd-cmd'>{_esc(d['evidence']) or '—'}</pre>")
+            f"<h3>Evidence{jump}</h3><pre class='fd-cmd'>{_esc(d['evidence']) or '—'}</pre>")
 
     src, cmd = d["command_source"], d["command"]
     if src == "recorded":
@@ -4788,6 +4978,173 @@ def _finding_link(f: dict) -> str:
     or no JS opens the full page."""
     return (f"<a class='fd-link' data-fid='{_esc(f['id'])}' "
             f"href='{url_for('finding_view', fid=f['id'])}'>{_esc(f['title'])}</a>")
+
+
+# ---- Findings table: spreadsheet-style filters, server-side paging (0.47.0) ----
+# (key, header, filter kind, state key, sort key). kind: facet | text | date.
+FT_COLS = (
+    ("sev", "Sev", "facet", "severity", "severity"),
+    ("title", "Title", "text", "title", "title"),
+    ("status", "Status", "facet", "status", "status"),
+    ("target", "Target", "facet", "company_id", "target"),
+    ("asset", "Asset", "text", "asset", "asset"),
+    ("task", "Task", "facet", "task_id", "task"),
+    ("tool", "Tool", "facet", "tool", "tool"),
+    ("poe", "PoE", "facet", "poe", "poe"),
+    ("found", "Found", "date", None, "found"),
+    ("retest", "Retest", "facet", "retest", "retest"),
+)
+
+
+def _ft_active(st: dict, fixed: dict) -> bool:
+    return any(st.get(k) for k in FT_FACETS if k not in fixed) or \
+        any(st.get(k) for k in (*FT_TEXT, "from", "to"))
+
+
+def _ft_cell(key: str, r: dict) -> str:
+    if key == "sev":
+        sev = _esc(r["severity"])
+        return f"<span class='pill sev-{sev}'>{sev}</span>"
+    if key == "title":
+        return _finding_link(r)
+    if key == "status":
+        opts = "".join(f"<option value='{s}'{' selected' if s == r['status'] else ''}>{s}</option>"
+                       for s in _FINDING_STATUSES)
+        return (f"<select data-fid='{_esc(r['id'])}' data-fid-status='{_esc(r['id'])}' "
+                f"onchange='findingSetStatus(this)' style='width:auto;padding:3px 6px'>"
+                f"{opts}</select>")
+    if key == "target":
+        return _esc(r["company_name"])
+    if key == "asset":
+        more = f" <span class='muted'>+{r['asset_count'] - 1}</span>" if r["asset_count"] > 1 else ""
+        return (_esc(r["asset"]) + more) if r["asset"] else "<span class='muted'>—</span>"
+    if key == "task":
+        return f"<a href='{url_for('task_view', tid=r['task_id'])}'>{_esc(r['task_title'])}</a>"
+    if key == "tool":
+        return _esc(r["tool"]) if r["tool"] else "<span class='muted'>—</span>"
+    if key == "poe":
+        return f"<span class='muted'>{_esc(r['poe'])}</span>"
+    if key == "found":
+        return f"<span class='muted'>{_esc(_fmt_ts(r['created_at'])[:16])}</span>"
+    if key == "retest":
+        return _esc(r["retest"]) if r["retest"] else "<span class='muted'>—</span>"
+    return ""
+
+
+def _ft_pop(col, st: dict, facets: dict) -> str:
+    """The filter popup for one column (positioned by JS, outside the table so
+    the scroll wrapper never clips it)."""
+    key, _label, kind, skey, sort = col
+    if kind == "facet":
+        chosen = set(st.get(skey) or [])
+        items = facets.get(skey) or []
+        boxes = "".join(
+            f"<label class='ft-opt'><input type='checkbox' value='{_esc(i['value'])}'"
+            f"{' checked' if i['value'] in chosen else ''}> {_esc(i['label'])} "
+            f"<span class='muted'>({i['count']})</span></label>" for i in items) or \
+            "<div class='muted'>No values.</div>"
+        body = (f"<div class='ft-opts'>{boxes}</div><div class='ft-allnone'>"
+                f"<a href='#' data-ft='all'>Select all</a> · <a href='#' data-ft='none'>None</a></div>")
+    elif kind == "text":
+        body = (f"<input type='search' class='ft-text' placeholder='contains…' "
+                f"value='{_esc(st.get(skey) or '')}'>")
+    else:
+        body = (f"<label>From <input type='date' class='ft-from' value='{_esc(st.get('from'))}'>"
+                f"</label><label>To <input type='date' class='ft-to' value='{_esc(st.get('to'))}'>"
+                f"</label>")
+    return (f"<div class='ft-pop' hidden data-col='{key}' data-kind='{kind}' "
+            f"data-key='{skey or ''}' data-sort='{sort}'>"
+            f"<div class='ft-sorts'><button type='button' class='btn ghost sm' data-ft='sort' "
+            f"data-dir='asc'>Sort ↑</button><button type='button' class='btn ghost sm' "
+            f"data-ft='sort' data-dir='desc'>Sort ↓</button></div>{body}"
+            f"<div class='ft-popbtns'><button type='button' class='btn sm' data-ft='apply'>"
+            f"Apply</button><button type='button' class='btn ghost sm' data-ft='clearcol'>"
+            f"Clear</button></div></div>")
+
+
+def _findings_table_inner(st: dict, fixed: dict, hide: set) -> str:
+    """Toolbar + table + pager + filter popups. The JS swaps this whole block
+    when a filter, sort or page changes, and on each live refresh."""
+    data = svc_list_findings(st)
+    facets = svc_finding_facets(st)
+    cols = [c for c in FT_COLS if c[0] not in hide]
+    active = _ft_active(st, fixed)
+
+    def th(c):
+        key, label, kind, skey, sort = c
+        on = ((skey and st.get(skey) and skey not in fixed) or
+              (kind == "text" and st.get(skey)) or
+              (kind == "date" and (st.get("from") or st.get("to"))))
+        arrow = (" ↑" if st["dir"] == "asc" else " ↓") if st["sort"] == sort else ""
+        return (f"<th><span class='ft-h'>{label}{arrow}</span><button type='button' "
+                f"class='ft-btn{' on' if on else ''}' data-col='{key}' "
+                f"aria-label='Filter and sort {label}'>▾</button></th>")
+
+    rows = "".join("<tr>" + "".join(f"<td>{_ft_cell(c[0], r)}</td>" for c in cols) + "</tr>"
+                   for r in data["items"])
+    if not rows:
+        msg = "No findings match these filters." if active else "No findings yet."
+        rows = f"<tr><td colspan='{len(cols)}' class='muted'>{msg}</td></tr>"
+    total, page, per = data["total"], data["page"], data["per_page"]
+    first = (page - 1) * per + 1 if total else 0
+    last = min(total, page * per)
+    sizes = "".join(f"<option value='{n}'{' selected' if n == per else ''}>{n}</option>"
+                    for n in FT_PAGE_SIZES)
+    tools = (f"<div class='ft-bar'><span class='muted'>{total} finding(s)</span>"
+             + (" <a href='#' data-ft='clearall'>Clear filters</a>" if active else "")
+             + f"<span class='pgctl'>Show <select class='ft-size'>{sizes}</select> per page"
+             f"</span></div>")
+    pager = ""
+    if data["pages"] > 1:
+        nums = sorted({1, data["pages"], *range(max(1, page - 2), min(data["pages"], page + 2) + 1)})
+        btns, prev = [], 0
+        for n in nums:
+            if n - prev > 1:
+                btns.append("<span class='muted'>…</span>")
+            btns.append(f"<button type='button' data-ft='page' data-page='{n}'"
+                        f"{' class=cur' if n == page else ''}>{n}</button>")
+            prev = n
+        pager = (f"<div class='pager'><button type='button' data-ft='page' "
+                 f"data-page='{max(1, page - 1)}'>‹</button>{''.join(btns)}"
+                 f"<button type='button' data-ft='page' data-page='{min(data['pages'], page + 1)}'>"
+                 f"›</button><span class='pinfo'>{first}–{last} of {total}</span></div>")
+    state = {k: st[k] for k in (*FT_FACETS, *FT_TEXT, "from", "to", "sort", "dir",
+                                "page", "per_page") if k not in fixed}
+    return (f"<div class='ft-in' data-state='{_esc(json.dumps(state))}'>{tools}"
+            f"<table class='ft-table'><tr>{''.join(th(c) for c in cols)}</tr>{rows}</table>"
+            f"{pager}{''.join(_ft_pop(c, st, facets) for c in cols)}</div>")
+
+
+def findings_table(args, fixed: dict | None = None, hide=(), refresh_ms: int = 10000,
+                   url_state: bool = True) -> str:
+    """The findings table component for a page. `fixed` filters (task / target
+    page) always apply; `hide` drops columns; `url_state` mirrors the filters in
+    the page URL so a view can be bookmarked."""
+    fixed = fixed or {}
+    try:
+        st = _ft_state(args, fixed)
+    except ServiceError:
+        st = _ft_state({}, fixed)
+    hide = set(hide)
+    return (f"<div class='ft' data-fixed='{_esc(json.dumps(fixed))}' "
+            f"data-hide='{_esc(','.join(sorted(hide)))}' data-refresh='{int(refresh_ms)}' "
+            f"data-url='{1 if url_state else 0}'>{_findings_table_inner(st, fixed, hide)}</div>")
+
+
+@app.route("/findings/table")
+def findings_table_view():
+    """The table block alone (what the component fetches). Page context comes as
+    fixed filters in the query (`task_id` / `company_id`) and `hide`."""
+    hide = {h for h in (request.args.get("hide") or "").split(",") if h}
+    fixed = {}
+    for k in ("task_id", "company_id"):
+        if request.args.get("fx_" + k):
+            fixed[k] = [request.args["fx_" + k]]
+    try:
+        st = _ft_state(request.args, fixed)
+    except ServiceError as e:
+        return Response(_esc(e), status=e.status, mimetype="text/html")
+    return _findings_table_inner(st, fixed, hide)
 
 
 @app.route("/finding/<fid>")

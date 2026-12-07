@@ -65,6 +65,8 @@ updater.py        WebUI side of self-update: GitHub branch/VERSION check, reques
   `runs` list per intent and `_finding_link` picks the trace (evidence match →
   last OK → last). NULL = no command recorded (pre-0.45.5). Tests:
   tests/test_finding_links.py (`STUB_WORKER_TURNS` scripts the stub per turn).
+- `traces.scan_file` (0.47.0) = the task's `scans/` file with the full output (DB
+  keeps 200 KB). Findings table queries: `Graph.query_findings` / `finding_facets`.
 - A "target/engagement" in the UI == a `company` with scope + assets.
 
 ## Scope exclusions & tool suitability (0.13)

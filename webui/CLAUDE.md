@@ -41,7 +41,16 @@ Flask UI: targets CRUD + tasks + findings + reports + playbooks + logs + Setting
 
 ## Pages
 
-- **Findings** groups by company → task; `finding_status` route sets status.
+- **Findings table** (0.47.0) on the Findings, task and target pages:
+  `findings_table(args, fixed=, hide=, refresh_ms=)` renders the component; the
+  server renders the WHOLE block (`_findings_table_inner`: toolbar, headers with
+  ▾, rows, pager, filter popups) and JS (`ftLoad` in `BASE`) only collects state
+  and swaps `/findings/table` in. Filtering/sorting/paging is SQL
+  (`Graph.query_findings` / `finding_facets`) via `_ft_state` + `svc_list_findings`
+  / `svc_finding_facets`, shared with `GET /api/v1/findings[/facets]`. Page context
+  goes as `fx_task_id` / `fx_company_id`; popups sit outside the table
+  (position:fixed) so the `.tscroll` wrapper can't clip them. Don't use `_pg()`
+  on it. The old `finding_status` form route stays for no-JS use.
   Lifecycle (Help #findings): `open` auto on creation; `verified` / `false_positive`
   manual; `fixed` via retester (auto) or manual.
   **Finding details** (0.46.0): ONE server renderer `_finding_detail_html()` over
