@@ -35,7 +35,7 @@ import updater  # noqa: E402
 
 
 def ts(y, mo, d, h, mi):
-    return datetime(y, mo, d, h, mi).timestamp()  # noqa: DTZ001 (schedule is server local time)
+    return datetime(y, mo, d, h, mi).timestamp()  # naive on purpose: schedule is server local time
 
 
 class ScheduleMath(unittest.TestCase):

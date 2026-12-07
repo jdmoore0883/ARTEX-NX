@@ -30,6 +30,8 @@ and the local reasoner talks to it in a format it actually follows.
 - Known limit, from the model's smoke test: on very long tool output (~13k
   tokens) it can miss an item at the very start. Keep `tool_output_chars` low
   (~6000) for local models.
+- Lint only: drop an unused `# noqa: DTZ001` in `tests/test_update_schedule.py`
+  (that rule isn't enabled), so `ruff check` passes again.
 
 ## 0.44.1 — 2026-12-01
 
