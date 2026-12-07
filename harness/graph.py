@@ -128,6 +128,7 @@ CREATE TABLE IF NOT EXISTS findings (
     description TEXT DEFAULT '',
     evidence    TEXT DEFAULT '',                -- verbatim quote(s)
     traffic_id  TEXT REFERENCES traffic(id) ON DELETE SET NULL,
+    trace_id    TEXT REFERENCES traces(id) ON DELETE SET NULL, -- command that produced it (0.45.5)
     created_at  REAL NOT NULL,
     updated_at  REAL NOT NULL
 );
@@ -152,6 +153,7 @@ CREATE TABLE IF NOT EXISTS traffic (
     status_code INTEGER,
     resp_headers TEXT DEFAULT '{}',
     resp_body   TEXT DEFAULT '',
+    trace_id    TEXT REFERENCES traces(id) ON DELETE SET NULL, -- command that produced it (0.45.5)
     created_at  REAL NOT NULL
 );
 
@@ -346,6 +348,14 @@ class Graph:
                 capped=self.migrated_capped,
                 note="budget-exhausted tasks left as 'wrapup'/'interrupted' by "
                      "older versions are now 'capped'"))
+        # 0.45.5: link findings and traffic rows to the command (trace) that
+        # produced them. NULL on older rows = no command was recorded.
+        for tbl in ("findings", "traffic"):
+            have = {r["name"] for r in self._conn.execute(f"PRAGMA table_info({tbl})")}
+            if "trace_id" not in have:
+                self._conn.execute(f"ALTER TABLE {tbl} ADD COLUMN trace_id TEXT "
+                                   "REFERENCES traces(id) ON DELETE SET NULL")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_traffic_trace ON traffic(trace_id)")
         self._migrate_unpromotable()
 
     _UNPROMOTABLE_MARK = "0.42.0-unpromotable-rollup"
@@ -717,15 +727,16 @@ class Graph:
                     description: str = "", evidence: str = "", poe: str = "asserted",
                     status: str = "open", intent_id: str | None = None,
                     traffic_id: str | None = None,
-                    asset_ids: list[str] | None = None) -> str:
+                    asset_ids: list[str] | None = None,
+                    trace_id: str | None = None) -> str:
         fid = _id()
         t = now()
         with self.tx() as c:
             c.execute("INSERT INTO findings(id,task_id,intent_id,title,severity,status,poe,"
-                      "description,evidence,traffic_id,created_at,updated_at)"
-                      " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                      "description,evidence,traffic_id,trace_id,created_at,updated_at)"
+                      " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                       (fid, task_id, intent_id, title, severity, status, poe,
-                       description, evidence, traffic_id, t, t))
+                       description, evidence, traffic_id, trace_id, t, t))
         for aid in asset_ids or []:
             self.anchor("finding", fid, aid)
         return fid
@@ -789,15 +800,29 @@ class Graph:
 
     def add_traffic(self, task_id: str, method: str, url: str, status_code: int,
                     req_headers: dict, req_body: str, resp_headers: dict,
-                    resp_body: str) -> str:
+                    resp_body: str, trace_id: str | None = None) -> str:
         tid = _id()
         with self.tx() as c:
             c.execute("INSERT INTO traffic(id,task_id,method,url,req_headers,req_body,"
-                      "status_code,resp_headers,resp_body,created_at)"
-                      " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                      "status_code,resp_headers,resp_body,trace_id,created_at)"
+                      " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                       (tid, task_id, method, url, json.dumps(req_headers), req_body,
-                       status_code, json.dumps(resp_headers), resp_body, now()))
+                       status_code, json.dumps(resp_headers), resp_body, trace_id, now()))
         return tid
+
+    def traffic_for_trace(self, trace_id: str) -> str | None:
+        """Id of the traffic row a command (trace) produced, if any."""
+        r = self.one("SELECT id FROM traffic WHERE trace_id=? ORDER BY created_at DESC"
+                     " LIMIT 1", (trace_id,))
+        return r["id"] if r else None
+
+    def trace_outputs(self, trace_ids: list[str]) -> dict[str, str]:
+        """stdout + stderr of each given trace, keyed by id."""
+        if not trace_ids:
+            return {}
+        rows = self.q("SELECT id,stdout,stderr FROM traces WHERE id IN (%s)" %
+                      ",".join("?" * len(trace_ids)), list(trace_ids))
+        return {r["id"]: f"{r['stdout'] or ''}\n{r['stderr'] or ''}" for r in rows}
 
     def add_trace(self, task_id: str, role: str, tool: str, argv: list,
                   stdout: str, stderr: str, exit_code: int, duration_ms: int,
@@ -1001,6 +1026,14 @@ class Graph:
                 idmap[old] = _id()
             return idmap[old]
 
+        # A link column keeps its target only when that row is in the bundle
+        # too (foreign_keys=ON would refuse a dangling id).
+        trace_ids = {t["id"] for t in data.get("traces", [])}
+        traffic_ids = {t["id"] for t in data.get("traffic", [])}
+
+        def _ref(old, known=trace_ids):
+            return nid(old) if old and old in known else None
+
         comp = data["company"]
         name = new_name or comp.get("name", "Imported")
         # avoid a UNIQUE(name) clash
@@ -1058,23 +1091,6 @@ class Graph:
                           " VALUES(?,?,?,?,?,?)",
                           (nid(f["id"]), nid(f["task_id"]), nid(f.get("intent_id")),
                            f["summary"], f.get("detail", ""), f.get("created_at", now())))
-            for tr in data.get("traffic", []):
-                c.execute("INSERT INTO traffic(id,task_id,method,url,req_headers,req_body,"
-                          "status_code,resp_headers,resp_body,created_at)"
-                          " VALUES(?,?,?,?,?,?,?,?,?,?)",
-                          (nid(tr["id"]), nid(tr["task_id"]), tr.get("method", ""),
-                           tr.get("url", ""), tr.get("req_headers", "{}"), tr.get("req_body", ""),
-                           tr.get("status_code", 0), tr.get("resp_headers", "{}"),
-                           tr.get("resp_body", ""), tr.get("created_at", now())))
-            for f in data.get("findings", []):
-                c.execute("INSERT INTO findings(id,task_id,intent_id,title,severity,status,poe,"
-                          "description,evidence,traffic_id,created_at,updated_at)"
-                          " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                          (nid(f["id"]), nid(f["task_id"]), nid(f.get("intent_id")),
-                           f["title"], f.get("severity", "info"), f.get("status", "open"),
-                           f.get("poe", "asserted"), f.get("description", ""),
-                           f.get("evidence", ""), nid(f.get("traffic_id")),
-                           f.get("created_at", now()), f.get("updated_at", now())))
             for tr in data.get("traces", []):
                 c.execute("INSERT INTO traces(id,task_id,intent_id,role,tool,argv,args,stdout,"
                           "stderr,exit_code,duration_ms,created_at)"
@@ -1084,6 +1100,25 @@ class Graph:
                            tr.get("args") or "{}",   # absent in pre-0.26.1 bundles
                            tr.get("stdout", ""), tr.get("stderr", ""), tr.get("exit_code"),
                            tr.get("duration_ms"), tr.get("created_at", now())))
+            for tr in data.get("traffic", []):
+                c.execute("INSERT INTO traffic(id,task_id,method,url,req_headers,req_body,"
+                          "status_code,resp_headers,resp_body,trace_id,created_at)"
+                          " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                          (nid(tr["id"]), nid(tr["task_id"]), tr.get("method", ""),
+                           tr.get("url", ""), tr.get("req_headers", "{}"), tr.get("req_body", ""),
+                           tr.get("status_code", 0), tr.get("resp_headers", "{}"),
+                           tr.get("resp_body", ""), _ref(tr.get("trace_id")),
+                           tr.get("created_at", now())))
+            for f in data.get("findings", []):
+                c.execute("INSERT INTO findings(id,task_id,intent_id,title,severity,status,poe,"
+                          "description,evidence,traffic_id,trace_id,created_at,updated_at)"
+                          " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                          (nid(f["id"]), nid(f["task_id"]), nid(f.get("intent_id")),
+                           f["title"], f.get("severity", "info"), f.get("status", "open"),
+                           f.get("poe", "asserted"), f.get("description", ""),
+                           f.get("evidence", ""), _ref(f.get("traffic_id"), traffic_ids),
+                           _ref(f.get("trace_id")),
+                           f.get("created_at", now()), f.get("updated_at", now())))
             for an in data.get("anchors", []):
                 c.execute("INSERT OR IGNORE INTO anchors(id,node_kind,node_id,asset_id)"
                           " VALUES(?,?,?,?)",

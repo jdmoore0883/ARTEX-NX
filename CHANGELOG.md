@@ -4,6 +4,21 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.45.5 — 2026-12-07
+
+- **Findings link to the command and traffic that produced them.** Before this,
+  `findings.traffic_id` was never set, so reports never showed a finding's
+  captured request/response (`has_traffic` was always false), and nothing
+  recorded which command a finding came from. Findings and traffic rows now
+  have a `trace_id` column (added automatically on startup). When the worker
+  records a finding, the harness links the newest command of that intent whose
+  output contains the evidence quote, else the last command that ran OK, else
+  the last command. The finding gets that command's traffic, so it never picks
+  up an unrelated `curl` call's request. A call skipped by the repeat guard
+  links the earlier run the model was shown. Findings recorded before this
+  version stay unlinked. Target export/import carries the new links. What the
+  model returns is unchanged. Tests: `tests/test_finding_links.py`.
+
 ## 0.45.4 — 2026-12-07
 
 - **WebUI: escape model and tool text (stored XSS fix).** The task page showed

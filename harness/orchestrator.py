@@ -89,6 +89,26 @@ def _args_json(args, limit: int = 2000) -> str:
     return s if len(s) <= limit else s[:limit] + "…(truncated)"
 
 
+def _evidence_run(evidence: str, runs: list[dict], outputs: dict[str, str]) -> dict | None:
+    """Newest run whose output contains the evidence quote: the whole quote
+    first, then any substantial line of it (case-insensitive), because models
+    quote loosely and stitch lines together. None when nothing matches."""
+    ev = (evidence or "").strip()
+    if len(ev) < 4:
+        return None
+    newest_first = list(reversed(runs))
+    for r in newest_first:
+        if ev in outputs.get(r["trace_id"], ""):
+            return r
+    lines = [ln.strip().strip("\"'`").strip() for ln in ev.splitlines()]
+    lines = [ln.lower() for ln in lines if len(ln) >= 8]
+    for r in newest_first:
+        out = outputs.get(r["trace_id"], "").lower()
+        if any(ln in out for ln in lines):
+            return r
+    return None
+
+
 @dataclass
 class EngineConfig:
     db_path: str
@@ -292,6 +312,7 @@ class Engine:
         rdriver = self._rule_driver(automation)
         last_output = "(no tool run yet)"
         last_obs_id = None   # most recent tool observation, for yield attribution
+        runs: list[dict] = []   # this intent's commands, for linking findings (0.45.5)
 
         for turn in range(self.cfg.max_worker_turns):
             turns_left, tokens_left = self.g.budget_left(task_id)
@@ -313,7 +334,7 @@ class Engine:
                     self.g.record_exec(task_id, meta["fingerprint"], "rule", intent["id"])
                     act = decision["actions"][0]
                     last_output = self._exec_tool(task_id, intent, act, dispatcher,
-                                                  source="rule")
+                                                  source="rule", runs=runs)
                     scope_block = 1 if "SCOPE DENIED" in last_output else 0
                     est = self.g.avg_llm_tokens(meta["signature"])
                     last_obs_id = self.g.record_observation(
@@ -385,7 +406,8 @@ class Engine:
                             self.g.record_exec(
                                 task_id, playbooks.fingerprint(tool, targs), "llm",
                                 intent["id"])
-                        last_output = self._exec_tool(task_id, intent, act, dispatcher)
+                        last_output = self._exec_tool(task_id, intent, act, dispatcher,
+                                                      runs=runs)
                         if mode != "off":
                             scope_block = 1 if "SCOPE DENIED" in last_output else 0
                             if not cls["covering_rule"] and not playbooks.promotable(
@@ -429,13 +451,16 @@ class Engine:
                                         asset_ids=act.get("asset_ids"))
                         self.g.set_observation_yield(last_obs_id, "fact")
                     elif tp == "record_finding":
+                        trace_id, traffic_id = self._finding_link(
+                            runs, act.get("evidence", ""))
                         self.g.add_finding(
                             task_id, act.get("title", "finding"),
                             severity=act.get("severity", "info"),
                             description=act.get("description", ""),
                             evidence=act.get("evidence", ""),
                             poe=act.get("poe", "asserted"),
-                            intent_id=intent["id"], asset_ids=act.get("asset_ids"))
+                            intent_id=intent["id"], asset_ids=act.get("asset_ids"),
+                            trace_id=trace_id, traffic_id=traffic_id)
                         self.g.set_observation_yield(last_obs_id, "finding")
                         log.info("finding recorded — %s", logkit.kv(
                             task=task_id[:8], severity=act.get("severity", "info"),
@@ -465,7 +490,7 @@ class Engine:
         return uisettings.load_settings(self.cfg_dict)["repeat_window_minutes"] * 60
 
     def _repeat_tool_result(self, task_id: str, intent: dict, tool: str,
-                            args: dict) -> str | None:
+                            args: dict, runs: list | None = None) -> str | None:
         """Repeat guard (Settings -> repeat window). None = run it. Otherwise the
         identical call already ran OK in THIS task inside the window: don't run it
         again, hand the model that run's output. A re-scan later (window passed)
@@ -476,6 +501,10 @@ class Engine:
         prev = self.g.recent_identical_trace(task_id, tool, args, time.time() - window)
         if not prev:
             return None
+        if runs is not None:
+            # The model sees THAT run's output, so a finding links to it.
+            runs.append({"trace_id": prev["id"],
+                         "traffic_id": self.g.traffic_for_trace(prev["id"]), "ok": True})
         ago = max(0, int((time.time() - prev["created_at"]) // 60))
         log.info("repeat tool call skipped — %s", logkit.kv(
             task=task_id[:8], intent=(intent.get("id") or "")[:8], tool=tool,
@@ -532,11 +561,15 @@ class Engine:
         return frame_untrusted(body) if self.cfg.untrusted_boundary else body
 
     def _exec_tool(self, task_id: str, intent: dict, act: dict,
-                   dispatcher: ToolDispatcher, source: str = "llm") -> str:
+                   dispatcher: ToolDispatcher, source: str = "llm",
+                   runs: list | None = None) -> str:
+        """Run one tool call and return its (framed) output for the model.
+        `runs`, when given, gets {trace_id, traffic_id, ok} for every command
+        whose output the model is shown, so a later finding can name it."""
         tool = act.get("tool", "")
         args = act.get("args", {}) or {}
         if source == "llm":
-            repeat = self._repeat_tool_result(task_id, intent, tool, args)
+            repeat = self._repeat_tool_result(task_id, intent, tool, args, runs)
             if repeat is not None:
                 return repeat
         refused = self._await_approval(task_id, intent, tool, args, source, dispatcher)
@@ -553,9 +586,10 @@ class Engine:
             task=task_id[:8], intent=(intent.get("id") or "")[:8], tool=tool,
             target=args.get("target"), args=args_json))
         result = dispatcher.dispatch(tool, args)
-        self.g.add_trace(task_id, "worker", tool, result.argv, result.stdout,
-                         result.stderr, result.exit_code, result.duration_ms,
-                         intent_id=intent.get("id"), args=args)
+        trace_id = self.g.add_trace(task_id, "worker", tool, result.argv, result.stdout,
+                                    result.stderr, result.exit_code, result.duration_ms,
+                                    intent_id=intent.get("id"), args=args)
+        traffic_id = None
         # Per-task scan file + commands log (AutoRecon-style, segregated on disk).
         if cid:
             storage.save_scan(scfg, cid, task_id, tool, str(args.get("target", "")),
@@ -585,15 +619,30 @@ class Engine:
                 task_id, tr.get("method", ""), tr.get("url", ""),
                 tr.get("status_code", 0), tr.get("req_headers", {}),
                 tr.get("req_body", ""), tr.get("resp_headers", {}),
-                tr.get("resp_body", ""))
+                tr.get("resp_body", ""), trace_id=trace_id)
             if cid:
                 storage.write_evidence(scfg, cid, task_id, traffic_id, tr)
+        if runs is not None:
+            runs.append({"trace_id": trace_id, "traffic_id": traffic_id,
+                         "ok": bool(result.ok)})
         if not result.ok:
             body = f"TOOL {tool} FAILED: {result.error}\n{result.stderr[:2000]}"
         else:
             body = (f"$ {' '.join(result.argv)}\n(exit {result.exit_code}, "
                     f"{result.duration_ms}ms)\n{result.stdout[:max(500, self.cfg.tool_output_chars)]}")
         return frame_untrusted(body) if self.cfg.untrusted_boundary else body
+
+    def _finding_link(self, runs: list[dict], evidence: str) -> tuple:
+        """(trace_id, traffic_id) for a finding the worker records: the newest
+        command whose output contains the evidence, else the last command that
+        ran OK, else the last command. (None, None) when nothing ran."""
+        if not runs:
+            return None, None
+        outputs = self.g.trace_outputs([r["trace_id"] for r in runs])
+        pick = (_evidence_run(evidence, runs, outputs)
+                or next((r for r in reversed(runs) if r["ok"]), None)
+                or runs[-1])
+        return pick["trace_id"], pick["traffic_id"]
 
     # ---------- retester ----------
     def run_retester(self, finding_id: str, note: str = "") -> dict:

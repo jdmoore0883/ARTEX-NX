@@ -58,6 +58,11 @@ updater.py        WebUI side of self-update: GitHub branch/VERSION check, reques
 - **anchors**(node_kind,node_id,asset_id) link exploration nodes ↔ assets → coverage.
 - **traffic** = captured request/response evidence. **traces** = every tool exec.
   **retests**, **llm_calls** (turn/token accounting).
+- `findings.trace_id` / `traffic.trace_id` (0.45.5) = the command that produced
+  the row; `findings.traffic_id` = that command's traffic. `run_worker` keeps a
+  `runs` list per intent and `_finding_link` picks the trace (evidence match →
+  last OK → last). NULL = no command recorded (pre-0.45.5). Tests:
+  tests/test_finding_links.py (`STUB_WORKER_TURNS` scripts the stub per turn).
 - A "target/engagement" in the UI == a `company` with scope + assets.
 
 ## Scope exclusions & tool suitability (0.13)
