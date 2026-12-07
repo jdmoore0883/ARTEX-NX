@@ -4,6 +4,18 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.45.4 — 2026-12-07
+
+- **WebUI: escape model and tool text (stored XSS fix).** The task page showed
+  intent summaries, facts, finding titles/evidence/severity and the task
+  title/goal as raw HTML. An XSS probe that a worker recorded from a target (for
+  example `<img src=x onerror=alert(1)>`) ran in the operator's browser every
+  time the task loaded, which showed up as an `alert` popup reading "1". Those
+  fields are now escaped. So are asset kind/value on the target page, finding
+  `poe`/severity on the findings page, and log file names. The live poller
+  already escaped them. A new test, `tests/test_webui_escaping.py`, covers these
+  pages.
+
 ## 0.45.3 — 2026-12-07
 
 - **nmap accepts `host:port` and URL targets.** Local models often send nmap a

@@ -2404,7 +2404,7 @@ def target(cid):
         "<tr><td colspan=3 class='muted'>No scope rules — nothing will be explored until you add an include.</td></tr>"
 
     asset_rows = "".join(
-        f"<tr><td class='muted'>{a['kind']}</td><td>{a['value']}</td>"
+        f"<tr><td class='muted'>{_html_escape(a['kind'])}</td><td>{_html_escape(a['value'])}</td>"
         f"<td><form method='post' action='{url_for('exclude_asset', cid=cid)}'>"
         f"<input type='hidden' name='value' value=\"{_html_escape(a['value'])}\">"
         f"<button class='btn sm ghost' title='Add this asset's host to the scope "
@@ -2880,14 +2880,14 @@ def task_view(tid):
     findings = db.list_findings(tid)
 
     intent_rows = "".join(
-        f"<tr><td>{i['summary']}</td><td><span class='pill'>{i['status']}</span></td></tr>"
+        f"<tr><td>{_html_escape(i['summary'])}</td><td><span class='pill'>{_html_escape(i['status'])}</span></td></tr>"
         for i in intents) or "<tr><td colspan=2 class='muted'>none yet</td></tr>"
-    fact_rows = "".join(f"<li>{f['summary']}</li>" for f in facts[-30:]) or \
+    fact_rows = "".join(f"<li>{_html_escape(f['summary'])}</li>" for f in facts[-30:]) or \
         "<li class='muted'>none yet</li>"
     find_rows = "".join(
-        f"<tr><td><span class='pill sev-{f['severity']}'>{f['severity']}</span></td>"
-        f"<td>{f['title']}</td><td><span class='pill'>{f['status']}</span></td>"
-        f"<td class='muted'>{(f['evidence'] or '')[:60]}</td></tr>" for f in findings) or \
+        f"<tr><td><span class='pill sev-{_html_escape(f['severity'])}'>{_html_escape(f['severity'])}</span></td>"
+        f"<td>{_html_escape(f['title'])}</td><td><span class='pill'>{_html_escape(f['status'])}</span></td>"
+        f"<td class='muted'>{_html_escape((f['evidence'] or '')[:60])}</td></tr>" for f in findings) or \
         "<tr><td colspan=4 class='muted'>none yet</td></tr>"
 
     health = _task_health(t)
@@ -2943,8 +2943,8 @@ def task_view(tid):
     body = f"""
     <script>var runBtnHTML = {run_btn_js};</script>
     <div class="card inline" style="justify-content:space-between">
-      <div><h2 style="margin:0">{t['title']}</h2>
-        <div class="muted">{t['goal']}</div></div>
+      <div><h2 style="margin:0">{_html_escape(t['title'])}</h2>
+        <div class="muted">{_html_escape(t['goal'])}</div></div>
       <div style="text-align:right"><div id="run-area">{run_area}</div>
         <div class="muted" style="margin-top:6px">status: <b id="task-status">{state}</b>
         <span id="task-stall" style="color:var(--warn)">{' ⚠ possibly stalled' if health['stalled'] else ''}</span>
@@ -4416,10 +4416,10 @@ def findings_all():
             t = tasks.get(tid, {})
             flist = sorted(flist, key=lambda f: _SEV_ORDER.get(f["severity"], 9))
             rows = "".join(
-                f"<tr><td><span class='pill sev-{f['severity']}'>{f['severity']}</span></td>"
+                f"<tr><td><span class='pill sev-{_html_escape(f['severity'])}'>{_html_escape(f['severity'])}</span></td>"
                 f"<td>{_html_escape(f['title'])}</td>"
                 f"<td>{_status_select(f['id'], f['status'])}</td>"
-                f"<td class='muted'>{f['poe']}</td>"
+                f"<td class='muted'>{_html_escape(f['poe'])}</td>"
                 f"<td class='muted'>{_html_escape((f['evidence'] or '')[:80])}</td></tr>"
                 for f in flist)
             task_sections += (
@@ -5240,7 +5240,7 @@ def logs_page():
                   f"<option value='debug'{_sel('debug')}>debug</option>")
 
     file_rows = "".join(
-        f"<tr><td><code>{f['name']}</code></td>"
+        f"<tr><td><code>{_html_escape(f['name'])}</code></td>"
         f"<td class='muted'>{f['size']:,} B</td>"
         f"<td><a class='btn sm ghost' href='{url_for('log_download', name=f['name'])}'>download</a></td>"
         f"</tr>" for f in files) or "<tr><td colspan=3 class='muted'>No log files yet.</td></tr>"
