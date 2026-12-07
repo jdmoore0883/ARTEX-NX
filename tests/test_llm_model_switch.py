@@ -115,12 +115,20 @@ class WebUIModelSwitch(unittest.TestCase):
             else:
                 os.environ[k] = v
 
-    def test_placeholder_pins_refuse(self):
+    def test_shipped_pins_offer_both_models(self):
         info = self.M.svc_llm_models()
         self.assertEqual({m["id"]: m["available"] for m in info["models"]},
-                         {"bimo": False, "test": True})         # Bimo GGUF still a placeholder
-        r = self.M.app.test_client().post("/api/v1/settings/reasoner/model",
-                                          json={"model": "bimo"})
+                         {"bimo": True, "test": True})
+
+    def test_placeholder_pins_refuse(self):
+        pins = {**self.M._llm_pins(),
+                "ARTEXNX_LLM_GGUF_BASE_URL": "__REPLACE_ME_GGUF_BASE_URL__"}
+        with mock.patch.object(self.M, "_llm_pins", return_value=pins):
+            info = self.M.svc_llm_models()
+            r = self.M.app.test_client().post("/api/v1/settings/reasoner/model",
+                                              json={"model": "bimo"})
+        self.assertEqual({m["id"]: m["available"] for m in info["models"]},
+                         {"bimo": False, "test": True})
         self.assertEqual(r.status_code, 409)
         self.assertIn("not configured", r.get_data(as_text=True))
 

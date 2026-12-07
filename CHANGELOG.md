@@ -4,6 +4,33 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.45.0 — 2026-12-07
+
+The default local model, **Bimo-7B-CyberAgent**, is now pinned and downloadable,
+and the local reasoner talks to it in a format it actually follows.
+
+- **Model pinned.** `scripts/llm-pins.conf` now holds the commit-pinned
+  Hugging Face URL, file names and SHA-256 of the Q4_K_M / Q5_K_M / Q8_0 GGUFs
+  (sizes 4466 / 5192 / 7723 MB). `--reasoner local` no longer needs
+  `--llm-model-file`. The GGUFs carry the YaRN rope-scaling metadata, so
+  `ARTEXNX_LLM_EXTRA_FLAGS` stays empty.
+- **`llm_format` now defaults to `json_schema`** (was `hermes`). Bimo's chat
+  template ignores the OpenAI `tools` list, so in `hermes` mode the model never
+  saw its actions and invented function names. `json_schema` constrains the reply
+  to the decision JSON instead.
+- **Fix: the `json_schema` schema is now built per role** from the role's actions
+  (`decision_schema()`): one branch per action with its real fields, open `args`,
+  `thought` required, at least one action. The old generic schema only declared
+  `type`; llama-server treats undeclared fields as forbidden, so every action came
+  back empty (e.g. `run_tool` with no `tool` or `args`).
+- **`hermes` mode also reads bare `{"name", "arguments"}` JSON** (one object or a
+  list), the form this model writes natively. Names outside the role's actions
+  are still rejected.
+- Installs that set `llm_format` explicitly in `config.json` keep their value.
+- Known limit, from the model's smoke test: on very long tool output (~13k
+  tokens) it can miss an item at the very start. Keep `tool_output_chars` low
+  (~6000) for local models.
+
 ## 0.44.1 — 2026-12-01
 
 - Lint only: mark the intentional broad `except` in the one-time

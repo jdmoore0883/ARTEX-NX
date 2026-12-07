@@ -77,6 +77,6 @@ def make_driver(role: str, cfg: dict, tool_names: list[str] | None = None,
         timeout=int(cfg.get("llm_timeout") or 1200),
         temperature=float(cfg.get("llm_temperature", 0.1)),
         top_p=float(cfg.get("llm_top_p", 0.95)),
-        fmt=str(cfg.get("llm_format") or "hermes"),
+        fmt=str(cfg.get("llm_format") or "json_schema"),
         tool_names=tool_names)
     return FallbackDriver(local, claude, action_getter or (lambda: "pause"))

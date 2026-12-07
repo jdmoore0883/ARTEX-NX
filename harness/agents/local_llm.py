@@ -8,10 +8,12 @@ the same decision JSON ClaudeDriver returns ({"thought", "actions": [...]}) and
 the orchestrator validates and executes it.
 
 Formats (`llm_format`):
-  hermes       (default) declare the role's actions as functions (OpenAI `tools`)
-               and read `tool_calls`, or `<tool_call>{...}</tool_call>` blocks in
-               the text (Hermes / Qwen format, what Bimo-7B was trained on).
-  json_schema  constrain the reply to the decision JSON (response_format).
+  json_schema  (default) constrain the reply to the decision JSON with a per-role
+               schema built from role_tools() (response_format). Needed for
+               models whose chat template ignores `tools` (Bimo-7B's does).
+  hermes       declare the role's actions as functions (OpenAI `tools`) and read
+               `tool_calls`, `<tool_call>{...}</tool_call>` blocks, or bare
+               `{"name", "arguments"}` JSON in the text.
 Either way a plain decision-JSON reply is accepted too.
 """
 
@@ -99,14 +101,39 @@ and fields as the JSON actions above). You may make several calls, but at most
 ONE run_tool per turn. Put a one-line reason in plain text before the calls.
 Do not invent function names."""
 
-_DECISION_SCHEMA = {
-    "type": "object",
-    "properties": {"thought": _STR, "actions": {"type": "array", "items": {
-        "type": "object", "properties": {"type": _STR}, "required": ["type"]}}},
-    "required": ["actions"],
-}
+def _open_objects(schema):
+    """Mark free-form objects (no `properties`) as open. llama.cpp's grammar
+    builder treats a missing `additionalProperties` as false, so a bare
+    {"type": "object"} would only ever match `{}` (e.g. run_tool's `args`)."""
+    if isinstance(schema, dict):
+        schema = {k: _open_objects(v) for k, v in schema.items()}
+        if schema.get("type") == "object" and "properties" not in schema:
+            schema.setdefault("additionalProperties", True)
+    elif isinstance(schema, list):
+        schema = [_open_objects(v) for v in schema]
+    return schema
+
+
+def decision_schema(role: str, tool_names: list[str] | None = None) -> dict:
+    """JSON schema of one decision for `role`: each action is one anyOf branch
+    with `type` fixed to the action name and that action's real fields. Every
+    property must be listed: llama.cpp drops undeclared keys from the grammar."""
+    branches = []
+    for t in role_tools(role, tool_names):
+        fn = t["function"]
+        params = fn["parameters"]
+        branches.append(_open_objects({
+            "type": "object",
+            "properties": {"type": {"const": fn["name"]}, **params["properties"]},
+            "required": ["type", *params.get("required", [])]}))
+    return {"type": "object",
+            "properties": {"thought": _STR,
+                           "actions": {"type": "array", "minItems": 1,
+                                       "items": {"anyOf": branches}}},
+            "required": ["thought", "actions"]}
 
 _TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
+_FENCE_RE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL)
 
 
 # ---------- reply -> decision translation (pure, unit-tested) ----------
@@ -122,11 +149,35 @@ def _call_to_action(name: str, arguments) -> dict:
     return {"type": name, **arguments}
 
 
+def _bare_calls(content: str) -> list[dict]:
+    """Bare function-call JSON with no tags: `{"name", "arguments"}` or a list of
+    them (what a model emits natively when its template ignores `tools`).
+    Returns [] when the text is anything else."""
+    text = content.strip()
+    fence = _FENCE_RE.match(text)
+    if fence:
+        text = fence.group(1)
+    try:
+        obj = json.loads(text)
+    except json.JSONDecodeError:
+        try:
+            obj = _extract_json(text)
+        except LLMError:
+            return []
+    items = obj if isinstance(obj, list) else [obj]
+    if not items or not all(isinstance(i, dict) and "name" in i and "actions" not in i
+                            for i in items):
+        return []
+    return [_call_to_action(str(i["name"]), i.get("arguments", i.get("parameters", {})))
+            for i in items]
+
+
 def decision_from_reply(message: dict, role: str) -> dict:
     """Translate one OpenAI-style assistant message into the decision JSON.
 
-    Order: structured `tool_calls` -> `<tool_call>` blocks in the text -> a plain
-    decision JSON object in the text. Unknown action names raise LLMError."""
+    Order: structured `tool_calls` -> `<tool_call>` blocks in the text -> bare
+    `{"name", "arguments"}` JSON -> a plain decision JSON object in the text.
+    Unknown action names raise LLMError."""
     content = message.get("content") or ""
     actions: list[dict] = []
     for tc in message.get("tool_calls") or []:
@@ -140,8 +191,12 @@ def decision_from_reply(message: dict, role: str) -> dict:
                 raise LLMError(f"invalid JSON inside <tool_call>: {e}: {block[:200]!r}")
             actions.append(_call_to_action(str(obj.get("name", "")),
                                            obj.get("arguments", obj.get("parameters", {}))))
+    bare = False
+    if not actions:
+        actions = _bare_calls(content)
+        bare = bool(actions)
     if actions:
-        thought = _TOOL_CALL_RE.sub("", content).strip()[:500]
+        thought = "" if bare else _TOOL_CALL_RE.sub("", content).strip()[:500]
         decision = {"thought": thought, "actions": actions}
     else:
         decision = _extract_json(content)
@@ -163,7 +218,7 @@ class LocalLLMDriver:
 
     def __init__(self, url: str, token: str = "", model: str = "", role: str = "worker",
                  timeout: int = 1200, temperature: float = 0.1, top_p: float = 0.95,
-                 fmt: str = "hermes", tool_names: list[str] | None = None,
+                 fmt: str = "json_schema", tool_names: list[str] | None = None,
                  max_tokens: int = 2048):
         self.url = url.rstrip("/")
         self.token = token
@@ -172,7 +227,7 @@ class LocalLLMDriver:
         self.timeout = timeout
         self.temperature = temperature
         self.top_p = top_p
-        self.fmt = fmt if fmt in ("hermes", "json_schema") else "hermes"
+        self.fmt = fmt if fmt in ("hermes", "json_schema") else "json_schema"
         self.tool_names = tool_names or []
         self.max_tokens = max_tokens
 
@@ -194,7 +249,8 @@ class LocalLLMDriver:
             p["tools"] = role_tools(self.role, self.tool_names)
         else:
             p["response_format"] = {"type": "json_schema", "json_schema": {
-                "name": "decision", "schema": _DECISION_SCHEMA}}
+                "name": "decision",
+                "schema": decision_schema(self.role, self.tool_names)}}
         return p
 
     def _post(self, payload: dict) -> dict:

@@ -33,6 +33,7 @@ from agents.llm import LLMError, LLMUnavailableError  # noqa: E402
 from agents.local_llm import (  # noqa: E402
     LocalLLMDriver,
     decision_from_reply,
+    decision_schema,
     role_tools,
 )
 from agents.routing import FallbackDriver, make_driver  # noqa: E402
@@ -128,6 +129,46 @@ class Translation(unittest.TestCase):
         with self.assertRaises(LLMError):
             decision_from_reply({"content": "I think we should scan."}, "worker")
 
+    def test_bare_function_call_json(self):
+        # what Bimo-7B emits natively when its chat template ignores `tools`
+        d = decision_from_reply({"content": '{"name": "run_tool", "arguments": '
+                                 '{"tool": "nmap", "args": {"target": "app.acme.test"}}}'},
+                                "worker")
+        self.assertEqual(d["actions"], [{"type": "run_tool", "tool": "nmap",
+                                         "args": {"target": "app.acme.test"}}])
+        d = decision_from_reply({"content": '```json\n[{"name": "record_fact", "arguments": '
+                                 '{"summary": "s"}}, {"name": "done", "parameters": {}}]\n```'},
+                                "worker")
+        self.assertEqual([a["type"] for a in d["actions"]], ["record_fact", "done"])
+
+    def test_bare_call_with_invented_name_rejected(self):
+        with self.assertRaises(LLMError):
+            decision_from_reply({"content": '{"name": "port_scan", "arguments": '
+                                 '{"target": "app.acme.test"}}'}, "worker")
+
+    def test_decision_schema_lists_every_field(self):
+        sch = decision_schema("worker", ["nmap", "curl"])
+        self.assertEqual(sch["required"], ["thought", "actions"])
+        self.assertEqual(sch["properties"]["actions"]["minItems"], 1)
+        branches = {b["properties"]["type"]["const"]: b
+                    for b in sch["properties"]["actions"]["items"]["anyOf"]}
+        self.assertEqual(set(branches), {t["function"]["name"]
+                                         for t in role_tools("worker")})
+        run = branches["run_tool"]
+        self.assertEqual(run["required"], ["type", "tool", "args"])
+        self.assertEqual(run["properties"]["tool"]["enum"], ["curl", "nmap"])
+        # llama.cpp treats a missing additionalProperties as false: free-form
+        # args must be opened or the grammar only allows {}
+        self.assertIs(run["properties"]["args"]["additionalProperties"], True)
+        self.assertNotIn("additionalProperties",
+                         branches["insert_assets"]["properties"]["assets"]["items"])
+        self.assertEqual(set(branches["record_finding"]["properties"]),
+                         {"type", "title", "severity", "poe", "description",
+                          "evidence", "asset_ids"})
+        planner = {b["properties"]["type"]["const"] for b in
+                   decision_schema("planner")["properties"]["actions"]["items"]["anyOf"]}
+        self.assertEqual(planner, {"dispatch_intent", "prove_goal", "done"})
+
     def test_role_tools_enum(self):
         names = {t["function"]["name"] for t in role_tools("worker", ["nmap", "curl"])}
         self.assertIn("run_tool", names)
@@ -138,9 +179,20 @@ class Translation(unittest.TestCase):
 
 
 class Driver(StubServer):
+    def test_default_format_is_json_schema(self):
+        _Stub.reply = _msg('{"thought":"t","actions":[{"type":"done"}]}')
+        LocalLLMDriver(self.url, role="worker", tool_names=["nmap"]).decide("SYS", "USER")
+        body = _Stub.seen[-1]["body"]
+        self.assertNotIn("tools", body)
+        self.assertEqual(body["response_format"]["json_schema"]["schema"],
+                         decision_schema("worker", ["nmap"]))
+        make_driver("worker", {"reasoner": "local", "llm_url": self.url}).decide("S", "U")
+        self.assertIn("response_format", _Stub.seen[-1]["body"])
+
     def test_decide_sends_tools_token_and_sampling(self):
         _Stub.reply = _msg("", [_tc("done", {"reason": "x"})])
-        drv = LocalLLMDriver(self.url, token="t0ken", role="worker", tool_names=["nmap"])
+        drv = LocalLLMDriver(self.url, token="t0ken", role="worker", tool_names=["nmap"],
+                             fmt="hermes")
         decision, res = drv.decide("SYS", "USER")
         self.assertEqual(decision["actions"], [{"type": "done", "reason": "x"}])
         self.assertEqual((res.input_tokens, res.output_tokens), (120, 30))

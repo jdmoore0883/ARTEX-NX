@@ -158,10 +158,12 @@ sudo ./install.sh --update --reasoner local                 # switch an existing
 ```
 
 > **Status:** every download is pinned (exact version + SHA-256) in
-> `scripts/llm-pins.conf`. llama.cpp (`b12374`, CPU and Vulkan builds) and the
-> TEST model (Qwen2.5-0.5B-Instruct Q4_K_M, Apache-2.0) are pinned. The Bimo-7B
-> GGUF is still marked `__REPLACE_ME_` and is not downloadable yet: until it is,
-> use `--llm-test-model` to try the path, or `--llm-model-file` with your own GGUF.
+> `scripts/llm-pins.conf`: llama.cpp (`b12374`, CPU and Vulkan builds), the
+> Bimo-7B-CyberAgent GGUF (Q4_K_M ~4.5 GB, Q5_K_M ~5.2 GB, Q8_0 ~7.7 GB; the
+> installer picks the one that fits) and the TEST model (Qwen2.5-0.5B-Instruct
+> Q4_K_M, Apache-2.0). The reasoner talks to the model in `json_schema` format by
+> default (see `llm_format` in docs/USAGE.md); keep it with `--llm-model-file`
+> unless your model's chat template renders `tools`.
 
 **Model server on another host** (`--llm`): the server listens on the network
 and is protected by its token. Prompts carry target data, so firewall the port

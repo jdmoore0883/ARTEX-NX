@@ -29,9 +29,11 @@ owns tool execution, scope checks, evidence capture and budgets.
 
 A **local reasoner** (`reasoner = "local"`, per role if wanted) talks to a
 llama.cpp `llama-server` over its OpenAI-compatible API instead
-(`harness/agents/local_llm.py`, routed by `agents/routing.py`). The role's
-actions are declared as functions (Hermes tool-calling) and the reply is
-translated back into the same decision JSON, so the contract is unchanged.
+(`harness/agents/local_llm.py`, routed by `agents/routing.py`). By default the
+reply is constrained to the decision JSON by a per-role JSON schema built from
+the role's actions (`llm_format = "json_schema"`); `hermes` instead declares the
+actions as functions and translates the calls back. Either way the result is
+the same decision JSON, validated as usual, so the contract is unchanged.
 `ARTEXNX_LLM_CMD` can still replace the Claude CLI with any stdin/stdout command.
 
 ## Dual graph (SQLite)

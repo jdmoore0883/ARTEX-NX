@@ -29,7 +29,7 @@ DEFAULTS = {
     "llm_timeout": 1200,
     "llm_temperature": 0.1,
     "llm_top_p": 0.95,
-    "llm_format": "hermes",            # hermes | json_schema
+    "llm_format": "json_schema",       # json_schema | hermes
     # Max chars of a tool's stdout shown to the model per turn (full output is
     # always kept in traces/scans). Lower it for small-context local models.
     "tool_output_chars": 16000,

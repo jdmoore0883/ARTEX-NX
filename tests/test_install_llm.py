@@ -163,9 +163,28 @@ class DryRunPlans(unittest.TestCase):
         self.assertNotIn("model server: ", r.stdout)
 
     def test_unpinned_download_is_refused_up_front(self):
+        # the shipped Bimo pins are filled in, so put a placeholder back for this test
+        script = textwrap.dedent("""\
+            source <(sed '$d' "$INSTALL"); init_settings; SRC="$ROOT"; load_pins
+            _bimo_available && echo shipped=pinned
+            ARTEXNX_LLM_GGUF_BASE_URL="__REPLACE_ME_GGUF_BASE_URL__"
+            _bimo_available || echo placeholder=refused
+            ARTEXNX_LLM_GGUF_BASE_URL=https://example.test
+            ARTEXNX_LLM_GGUF_SHA256_Q4_K_M="__REPLACE_ME_X__"
+            ARTEXNX_LLM_GGUF_SHA256_Q5_K_M="__REPLACE_ME_X__"
+            ARTEXNX_LLM_GGUF_SHA256_Q8_0="__REPLACE_ME_X__"
+            _bimo_available || echo sha=refused
+        """)
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                           env={**os.environ, "INSTALL": INSTALL, "ROOT": ROOT},
+                           timeout=60, check=False)
+        self.assertEqual(r.stdout.split(), ["shipped=pinned", "placeholder=refused",
+                                            "sha=refused"], r.stderr)
+
+    def test_pinned_bimo_plans_download(self):
         r = self._dry("--all", "--reasoner", "local", "--llm-model", "bimo")
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("not configured yet", r.stderr)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Bimo-7B-CyberAgent", r.stdout)
 
     def test_pinned_test_model_plans_download(self):
         r = self._dry("--all", "--reasoner", "local", "--llm-test-model")
@@ -196,6 +215,13 @@ class ShippedPins(unittest.TestCase):
             self.assertRegex(pins[f"ARTEXNX_LLAMACPP_SHA256_{v}"], r"^[0-9a-f]{64}$")
         self.assertRegex(pins["ARTEXNX_LLM_TEST_URL"], r"^https://huggingface\.co/.+/resolve/[0-9a-f]{40}/.+\.gguf$")
         self.assertRegex(pins["ARTEXNX_LLM_TEST_SHA256"], r"^[0-9a-f]{64}$")
+        self.assertRegex(pins["ARTEXNX_LLM_GGUF_BASE_URL"],
+                         r"^https://huggingface\.co/[^/]+/[^/]+/resolve/[0-9a-f]{40}$")
+        for q in ("Q4_K_M", "Q5_K_M", "Q8_0"):
+            self.assertRegex(pins[f"ARTEXNX_LLM_GGUF_FILE_{q}"], rf"^[\w.-]+-{q}\.gguf$")
+            self.assertRegex(pins[f"ARTEXNX_LLM_GGUF_SHA256_{q}"], r"^[0-9a-f]{64}$")
+            self.assertRegex(pins[f"ARTEXNX_LLM_GGUF_MB_{q}"], r"^\d+$")
+        self.assertFalse([k for k, v in pins.items() if v.startswith("__REPLACE_ME_")])
 
 
 @unittest.skipUnless(shutil.which("bash"), "needs bash")
@@ -208,6 +234,9 @@ class QuantFit(unittest.TestCase):
               printf -v "ARTEXNX_LLM_GGUF_FILE_$q" '%s' "f-$q.gguf"
               printf -v "ARTEXNX_LLM_GGUF_SHA256_$q" '%s' abc
             done
+            # fixed sizes: this tests the fitting, not the shipped pins
+            ARTEXNX_LLM_GGUF_MB_Q4_K_M=4700; ARTEXNX_LLM_GGUF_MB_Q5_K_M=5450
+            ARTEXNX_LLM_GGUF_MB_Q8_0=8100; ARTEXNX_LLM_KV_KIB_PER_TOKEN=56
             for ram in 8000 12000 16000; do
               RES_RAM_MB=$ram; RES_GPU=""; LLM_QUANT=""; LLM_CTX=""
               choose_fit && r=fit || r=nofit; echo "$ram $LLM_QUANT $LLM_CTX $r"

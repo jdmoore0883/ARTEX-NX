@@ -393,7 +393,7 @@ Config keys (`config.json`; env override in brackets):
 | `llm_url` [`ARTEXNX_LLM_URL`] | local server base URL (default `http://127.0.0.1:8798`) |
 | `llm_token` [`ARTEXNX_LLM_TOKEN`] | bearer token (`llama-server --api-key-file`) |
 | `llm_model` [`ARTEXNX_LLM_MODEL`] | model name sent to the server (optional for llama-server) |
-| `llm_format` | `hermes` (default: actions declared as functions, reads `tool_calls` / `<tool_call>` blocks) or `json_schema` (constrained decision JSON) |
+| `llm_format` | `json_schema` (default: the reply is constrained to the decision JSON by a per-role schema; works even when the model's chat template ignores `tools`) or `hermes` (actions declared as functions; reads `tool_calls`, `<tool_call>` blocks or bare `{"name", "arguments"}` JSON) |
 | `llm_temperature` / `llm_top_p` | sampling (default 0.1 / 0.95) |
 | `llm_timeout` | seconds per call (default 1200; CPU inference is slow) |
 | `tool_output_chars` [`ARTEXNX_TOOL_OUTPUT_CHARS`] | max tool stdout shown to the model per turn (default 16000; ~6000 suits an 8k-32k context). Full output is always kept in traces/scans. |

@@ -13,8 +13,12 @@ tools.py          ToolDispatcher: scope-checks a tool call, then HTTP to the too
                   Adding a tool: see tool-agent/CLAUDE.md.
 agents/llm.py     ClaudeDriver: runs `claude -p` (or ARTEXNX_LLM_CMD), parses JSON out. No
                   network client here. LLMError / LLMRateLimitError / LLMUnavailableError.
-agents/local_llm.py  LocalLLMDriver: llama-server (OpenAI API) via urllib; Hermes adapter
-                  (role_tools / decision_from_reply) -> the SAME decision JSON.
+agents/local_llm.py  LocalLLMDriver: llama-server (OpenAI API) via urllib. Default
+                  json_schema: per-role schema from role_tools() (decision_schema;
+                  llama.cpp treats missing additionalProperties as false, so every
+                  field is listed and free-form objects are opened). hermes:
+                  tool_calls / <tool_call> / bare {"name","arguments"} -> the SAME
+                  decision JSON (decision_from_reply).
 agents/routing.py make_driver(role, cfg): claude | local per role; FallbackDriver applies
                   Settings `llm_unavailable_action` (pause | fallback_claude) per call.
 agents/rules.py   RuleDriver: the DETERMINISTIC reasoner. Emits the SAME JSON decisions

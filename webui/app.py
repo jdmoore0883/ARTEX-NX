@@ -575,7 +575,7 @@ def svc_reasoner_state(check_health: bool = True) -> dict:
         "llm_unavailable_action": s["llm_unavailable_action"],
         "llm_url": eff.get("llm_url") or "",
         "llm_model": eff.get("llm_model") or "",
-        "llm_format": eff.get("llm_format") or "hermes",
+        "llm_format": eff.get("llm_format") or "json_schema",
         "llm_token_set": bool(CFG.get("llm_token")),
         "tool_output_chars": int(CFG.get("tool_output_chars", 16000)),
         "health": None,
