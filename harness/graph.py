@@ -234,9 +234,20 @@ CREATE INDEX IF NOT EXISTS idx_tool_approvals_task ON tool_approvals(task_id, st
 CREATE TABLE IF NOT EXISTS retests (
     id          TEXT PRIMARY KEY,
     finding_id  TEXT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
-    result      TEXT NOT NULL,     -- still_reproducible|fixed|cannot_confirm
+    result      TEXT NOT NULL,     -- still_reproducible|fixed|cannot_confirm ('' until done)
     note        TEXT DEFAULT '',
-    created_at  REAL NOT NULL
+    created_at  REAL NOT NULL,
+    -- retest jobs (0.50.0)
+    status      TEXT DEFAULT 'done',   -- queued|running|done|failed|interrupted
+    source      TEXT DEFAULT 'llm',    -- replay|llm|manual
+    fix_note    TEXT DEFAULT '',       -- the operator's "what changed" note
+    requested_by TEXT DEFAULT '',
+    trace_ids   TEXT DEFAULT '[]',     -- the commands this retest ran
+    tokens      INTEGER DEFAULT 0,
+    error       TEXT DEFAULT '',
+    regressed   INTEGER DEFAULT 0,     -- still reproducible on a finding marked fixed
+    started_at  REAL,
+    finished_at REAL
 );
 
 -- ---------- Playbooks engine (deterministic token-reduction layer) ----------
@@ -326,6 +337,15 @@ def canonical_args(args) -> str:
     return json.dumps(args or {}, sort_keys=True, default=str)
 
 
+RETEST_JOB_COLUMNS = (
+    ("status", "TEXT DEFAULT 'done'"), ("source", "TEXT DEFAULT 'llm'"),
+    ("fix_note", "TEXT DEFAULT ''"), ("requested_by", "TEXT DEFAULT ''"),
+    ("trace_ids", "TEXT DEFAULT '[]'"), ("tokens", "INTEGER DEFAULT 0"),
+    ("error", "TEXT DEFAULT ''"), ("regressed", "INTEGER DEFAULT 0"),
+    ("started_at", "REAL"), ("finished_at", "REAL"))
+RETEST_ACTIVE = ("queued", "running")
+RETEST_RESULTS = ("still_reproducible", "fixed", "cannot_confirm")
+
 class Graph:
     """Thin SQLite wrapper exposing the dual-graph operations the harness and
     WebUI need. One Graph per process; sqlite3 handles concurrency with WAL."""
@@ -353,6 +373,10 @@ class Graph:
             self._conn.execute("ALTER TABLE traces ADD COLUMN args TEXT DEFAULT '{}'")
         if "scan_file" not in tcols:   # 0.47.0
             self._conn.execute("ALTER TABLE traces ADD COLUMN scan_file TEXT DEFAULT ''")
+        rcols = {r["name"] for r in self._conn.execute("PRAGMA table_info(retests)")}
+        for name, ddl in RETEST_JOB_COLUMNS:          # retest jobs (0.50.0)
+            if name not in rcols:
+                self._conn.execute(f"ALTER TABLE retests ADD COLUMN {name} {ddl}")
         # Which reasoner served each LLM call (0.35.0: claude | local | fallback).
         lcols = {r["name"] for r in self._conn.execute("PRAGMA table_info(llm_calls)")}
         if "backend" not in lcols:
@@ -789,7 +813,11 @@ class Graph:
                f.description, f.task_id, f.intent_id, f.trace_id, f.traffic_id,
                t.title AS task_title, t.company_id, c.name AS company_name,
                COALESCE(tr.tool, '-') AS tool,
-               COALESCE((SELECT r.result FROM retests r WHERE r.finding_id=f.id
+               COALESCE((SELECT CASE WHEN r.status IN ('queued','running') THEN r.status
+                                     WHEN r.status IN ('failed','interrupted')
+                                          AND r.result='' THEN r.status
+                                     ELSE r.result END
+                           FROM retests r WHERE r.finding_id=f.id
                          ORDER BY r.created_at DESC LIMIT 1), '-') AS retest,
                (SELECT a.value FROM anchors n JOIN assets a ON a.id=n.asset_id
                  WHERE n.node_kind='finding' AND n.node_id=f.id
@@ -916,13 +944,88 @@ class Graph:
         return [dict(r) for r in rows]
 
     def add_retest(self, finding_id: str, result: str, note: str = "") -> str:
+        """A finished retest in one step (manual / legacy). Applies the status
+        effect like finish_retest."""
         rid = _id()
         with self.tx() as c:
-            c.execute("INSERT INTO retests(id,finding_id,result,note,created_at)"
-                      " VALUES(?,?,?,?,?)", (rid, finding_id, result, note, now()))
+            c.execute("INSERT INTO retests(id,finding_id,result,note,created_at,status,source,"
+                      "started_at,finished_at) VALUES(?,?,?,?,?,'done','manual',?,?)",
+                      (rid, finding_id, result, note, now(), now(), now()))
+        if self._apply_retest_effect(finding_id, result):
+            with self.tx() as c:
+                c.execute("UPDATE retests SET regressed=1 WHERE id=?", (rid,))
+        return rid
+
+    # ------- retest jobs (0.50.0) -------
+    def _apply_retest_effect(self, finding_id: str, result: str) -> bool:
+        """fixed -> finding fixed; still_reproducible on a fixed finding -> open
+        again (returns True: regressed); cannot_confirm changes nothing; a
+        false_positive finding keeps its status (the operator's call)."""
+        f = self.get_finding(finding_id)
+        if not f or f["status"] == "false_positive":
+            return False
         if result == "fixed":
             self.set_finding_status(finding_id, "fixed")
+        elif result == "still_reproducible" and f["status"] == "fixed":
+            self.set_finding_status(finding_id, "open")
+            return True
+        return False
+
+    def queue_retest(self, finding_id: str, fix_note: str = "", requested_by: str = "") -> str:
+        rid = _id()
+        with self.tx() as c:
+            c.execute("INSERT INTO retests(id,finding_id,result,note,created_at,status,"
+                      "fix_note,requested_by) VALUES(?,?,'','',?,'queued',?,?)",
+                      (rid, finding_id, now(), fix_note or "", requested_by or ""))
         return rid
+
+    def get_retest(self, retest_id: str) -> dict | None:
+        r = self.one("SELECT * FROM retests WHERE id=?", (retest_id,))
+        return dict(r) if r else None
+
+    def active_retest(self, finding_id: str) -> dict | None:
+        r = self.one("SELECT * FROM retests WHERE finding_id=? AND status IN ('queued','running')"
+                     " ORDER BY created_at DESC LIMIT 1", (finding_id,))
+        return dict(r) if r else None
+
+    def retests_with_status(self, statuses: tuple) -> list[dict]:
+        rows = self.q("SELECT * FROM retests WHERE status IN (%s) ORDER BY created_at"
+                      % ",".join("?" * len(statuses)), tuple(statuses))
+        return [dict(r) for r in rows]
+
+    def set_retest_status(self, retest_id: str, status: str, error: str = "") -> None:
+        with self.tx() as c:
+            if status == "running":
+                c.execute("UPDATE retests SET status='running',started_at=?,error='' WHERE id=?",
+                          (now(), retest_id))
+            elif status == "queued":
+                c.execute("UPDATE retests SET status='queued',error='' WHERE id=?", (retest_id,))
+            else:
+                c.execute("UPDATE retests SET status=?,error=?,finished_at=? WHERE id=?",
+                          (status, error or "", now(), retest_id))
+
+    def update_retest_progress(self, retest_id: str, trace_ids: list, tokens: int) -> None:
+        with self.tx() as c:
+            c.execute("UPDATE retests SET trace_ids=?,tokens=? WHERE id=?",
+                      (json.dumps(list(trace_ids)), int(tokens or 0), retest_id))
+
+    def finish_retest(self, retest_id: str, result: str, note: str, source: str,
+                      trace_ids: list, tokens: int) -> dict:
+        """Record the verdict, then apply its status effect on the finding."""
+        if result not in RETEST_RESULTS:
+            result = "cannot_confirm"
+        r = self.get_retest(retest_id)
+        if not r:
+            raise ValueError("no such retest")
+        with self.tx() as c:
+            c.execute("UPDATE retests SET result=?,note=?,source=?,trace_ids=?,tokens=?,"
+                      "status='done',error='',finished_at=? WHERE id=?",
+                      (result, note or "", source, json.dumps(list(trace_ids)),
+                       int(tokens or 0), now(), retest_id))
+        if self._apply_retest_effect(r["finding_id"], result):
+            with self.tx() as c:
+                c.execute("UPDATE retests SET regressed=1 WHERE id=?", (retest_id,))
+        return self.get_retest(retest_id)
 
     # ------- anchors / traffic / traces / llm -------
     def resolve_asset_id(self, ref: str) -> str | None:
@@ -1313,10 +1416,24 @@ class Graph:
                           " VALUES(?,?,?,?)",
                           (_id(), an["node_kind"], nid(an["node_id"]), nid(an["asset_id"])))
             for r in data.get("retests", []):
-                c.execute("INSERT INTO retests(id,finding_id,result,note,created_at)"
-                          " VALUES(?,?,?,?,?)",
-                          (nid(r["id"]), nid(r["finding_id"]), r["result"],
-                           r.get("note", ""), r.get("created_at", now())))
+                try:
+                    old_traces = json.loads(r.get("trace_ids") or "[]")
+                except (TypeError, ValueError):
+                    old_traces = []
+                status = r.get("status") or "done"
+                if status in RETEST_ACTIVE:      # a job can't run in the copy
+                    status = "interrupted"
+                c.execute("INSERT INTO retests(id,finding_id,result,note,created_at,status,"
+                          "source,fix_note,requested_by,trace_ids,tokens,error,regressed,"
+                          "started_at,finished_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                          (nid(r["id"]), nid(r["finding_id"]), r.get("result") or "",
+                           r.get("note", ""), r.get("created_at", now()), status,
+                           r.get("source") or "llm", r.get("fix_note") or "",
+                           r.get("requested_by") or "",
+                           json.dumps([nid(t) for t in old_traces if t in trace_ids]),
+                           r.get("tokens") or 0, r.get("error") or "",
+                           r.get("regressed") or 0, r.get("started_at"),
+                           r.get("finished_at")))
             for lc in data.get("llm_calls", []):
                 c.execute("INSERT INTO llm_calls(id,task_id,role,input_tokens,output_tokens,"
                           "cost_usd,created_at,backend) VALUES(?,?,?,?,?,?,?,?)",

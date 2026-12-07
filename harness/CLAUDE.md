@@ -78,6 +78,16 @@ updater.py        WebUI side of self-update: GitHub branch/VERSION check, reques
   asks the agent for a tar result bundle (`tools.read_bundle`) and
   `_exec_tool` → `_store_capture` saves it and ALWAYS `result.release()`s the
   temp dir. A timed-out run shows the model its partial output.
+- **Retests are jobs** (0.50.0): `retests.status` queued|running|done|failed|
+  interrupted, `source` replay|llm|manual, `trace_ids`, `tokens`, `regressed`.
+  `Engine.run_retester(fid, note, retest_id)`: replay the finding's trace (same
+  tool + stored args, scope re-checked; evidence verbatim -> still_reproducible,
+  no model; never "fixed" from replay), then the model (`retest_max_turns`, ONE
+  run_tool per turn, rate limit -> interrupted, LLMError -> failed; never
+  raises for those). Traces get role "retester" (`_exec_tool(role=)`); replay
+  uses `source="replay"` (approval mode "llm" doesn't ask, like rules). Status
+  effects live in `Graph._apply_retest_effect` (false_positive never changed).
+  Retest tokens go to llm_calls but NOT the task budget. Tests: tests/test_retest.py.
 - A "target/engagement" in the UI == a `company` with scope + assets.
 
 ## Scope exclusions & tool suitability (0.13)

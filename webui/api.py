@@ -684,7 +684,9 @@ def get_task_report(tid, name):
 
 @op("GET", "/queue", "Get the run queue", "Tasks", ui=["tasks"])
 def get_queue():
-    """Running task first, then queued tasks in run order."""
+    """Running entry first, then queued ones in run order. Entries are tasks or
+    finding retests (`kind`: task | retest; a retest's `id` is `retest:<id>`,
+    usable in `PUT /queue`); `href` links each."""
     return ok(M._queue_items(_db()))
 
 
@@ -759,6 +761,29 @@ def get_finding(fid):
     output); `intent_commands` (the intent's commands, no output; `is_command`
     marks the one above); `traffic`; `retests`."""
     return ok(M.svc_get_finding(fid))
+
+
+@op("POST", "/findings/{fid}/retests", "Retest a finding (queued)", "Findings",
+    ui=["finding_retest"], status=202, json_body=obj({
+        "note": {**STR, "description": "What changed (optional, max 2000 chars), "
+                 "shown to the retester"}}))
+def create_retest(fid):
+    """Queues a retest in the shared run queue (one job at a time). It first
+    replays the finding's recorded command (no model call if the evidence shows
+    up again), then asks the model retester. 409 if one is already queued or
+    running for this finding. Poll `GET /findings/{fid}/retests`."""
+    return ok(M.svc_retest_finding(fid, str(body().get("note") or "")), 202)
+
+
+@op("GET", "/findings/{fid}/retests", "A finding's retests, newest first", "Findings",
+    ui=["finding_retests_view"])
+def list_retests(fid):
+    """Each: `status` (queued | running | done | failed | interrupted), `result`
+    (still_reproducible | fixed | cannot_confirm, null until done) + `label`,
+    `source` (replay | llm | manual), `note` (verdict), `fix_note` (what
+    changed), `tokens`, `error`, `regressed` (still reproducible on a finding
+    marked fixed: it went back to open), `commands` (the commands it ran)."""
+    return ok(M.svc_list_retests(fid))
 
 
 @op("GET", "/traces/{trace_id}", "Get one command (trace) with its output", "Findings",
@@ -1308,6 +1333,16 @@ def get_capture_settings():
     except Exception as e:  # noqa: BLE001
         out["agent_error"] = str(e)[:300]
     return ok(out)
+
+
+@op("PATCH", "/settings/retest", "Retests: most model turns per retest", "Settings",
+    ui=["settings_retest"], json_body=obj({
+        "retest_max_turns": {"type": "integer", "minimum": 1, "maximum": 20,
+                             "description": "one tool call per turn; the replay of the "
+                             "finding's own command runs first and is free"}},
+        ["retest_max_turns"]))
+def update_retest_settings():
+    return ok(M.svc_set_retest_turns(body().get("retest_max_turns")))
 
 
 @op("PATCH", "/settings/capture", "Packet capture: on/off and per-command cap",

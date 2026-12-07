@@ -115,8 +115,17 @@ def main():
             if fnd["evidence"]:
                 print(f"           evidence: {fnd['evidence'][:120]}")
     elif args.cmd == "retest":
+        # full id or a unique prefix (the findings list shows 8 chars)
+        ref = args.finding_id.strip().lower()
+        rows = [r["id"] for r in g.q("SELECT id FROM findings WHERE id LIKE ?",
+                                     (ref.replace("%", "").replace("_", "") + "%",))]
+        if len(rows) != 1:
+            raise SystemExit(f"no finding matches {ref!r}" if not rows else
+                             f"{len(rows)} findings start with {ref!r}; give more characters")
+        if g.active_retest(rows[0]):
+            raise SystemExit("a retest of this finding is already queued or running")
         eng = Engine(EngineConfig.from_cfg(cfg))
-        print(json.dumps(eng.run_retester(args.finding_id, args.note), indent=2))
+        print(json.dumps(eng.run_retester(rows[0], args.note), indent=2))
     elif args.cmd == "version":
         from version import get_version
         print(f"ARTEX-NX {get_version()}")

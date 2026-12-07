@@ -510,7 +510,7 @@ class Engine:
         refuse anyway (scope, unknown tool) are never put to the operator."""
         s = uisettings.load_settings(self.cfg_dict)
         mode = s["approve_tool_calls"]
-        if mode == "off" or (mode == "llm" and source == "rule"):
+        if mode == "off" or (mode == "llm" and source in ("rule", "replay")):
             return None
         if dispatcher.precheck(tool, args):
             return None                    # dispatch() refuses + records it as usual
@@ -545,7 +545,7 @@ class Engine:
 
     def _exec_tool(self, task_id: str, intent: dict, act: dict,
                    dispatcher: ToolDispatcher, source: str = "llm",
-                   runs: list | None = None) -> str:
+                   runs: list | None = None, role: str = "worker") -> str:
         """Run one tool call and return its (framed) output for the model.
         `runs`, when given, gets {trace_id, traffic_id, ok} for every command
         whose output the model is shown, so a later finding can name it."""
@@ -569,7 +569,7 @@ class Engine:
             task=task_id[:8], intent=(intent.get("id") or "")[:8], tool=tool,
             target=args.get("target"), args=args_json))
         result = dispatcher.dispatch(tool, args)
-        trace_id = self.g.add_trace(task_id, "worker", tool, result.argv, result.stdout,
+        trace_id = self.g.add_trace(task_id, role, tool, result.argv, result.stdout,
                                     result.stderr, result.exit_code, result.duration_ms,
                                     intent_id=intent.get("id"), args=args)
         traffic_id = None
@@ -667,44 +667,139 @@ class Engine:
         return pick["trace_id"], pick["traffic_id"]
 
     # ---------- retester ----------
-    def run_retester(self, finding_id: str, note: str = "") -> dict:
+    def run_retester(self, finding_id: str, note: str = "",
+                     retest_id: str | None = None) -> dict:
+        """Re-check one finding (0.50.0). Runs the retest job `retest_id` (the
+        WebUI queues it); without one (CLI) a job is created and run now.
+
+        1. Replay: the finding's recorded command is re-run with the same args
+           (scope is checked again). If the evidence quote appears verbatim the
+           verdict is still_reproducible, with no model call. Replay alone never
+           concludes "fixed" (a WAF or a flaky response looks the same).
+        2. Otherwise the model retester, at most `retest_max_turns` turns, ONE
+           run_tool per turn, shown the replay output.
+        A usage/rate limit (or local model server down) marks the job
+        interrupted; another model error marks it failed. Never raises for
+        those; returns {retest_id, status, result?, note?, error?}."""
         finding = self.g.get_finding(finding_id)
         if not finding:
             raise ValueError("no such finding")
+        if retest_id is None:
+            retest_id = self.g.queue_retest(finding_id, note, "cli")
+        job = self.g.get_retest(retest_id) or {}
+        note = note or job.get("fix_note") or ""
         task_id = finding["task_id"]
         task = self.g.get_task(task_id)
         cid = task["company_id"]
-        system = _load_prompt("retester.md")
-        dispatcher = self._dispatcher(cid)
-        last_output = "(no tool run yet)"
-        for turn in range(5):
-            user = textwrap.dedent(f"""\
-                FINDING: {finding['title']}
-                SEVERITY: {finding['severity']}
-                DESCRIPTION: {finding['description']}
-                ORIGINAL EVIDENCE: {finding['evidence'][:2000]}
-                FIX / CHANGED CONDITIONS: {note or '(none given)'}
+        intent = {"id": finding["intent_id"]}
+        self.g.set_retest_status(retest_id, "running")
+        _log(f"retest {retest_id[:8]} of finding {finding_id[:8]} starting")
+        runs: list[dict] = []
+        tokens = 0
 
-                SCOPE:
-                {self._scope_block(cid)}
+        def progress():
+            self.g.update_retest_progress(retest_id, [r["trace_id"] for r in runs], tokens)
 
-                PREVIOUS TOOL OUTPUT:
-                {last_output}
+        def finish(result, rnote, source):
+            self.g.finish_retest(retest_id, result, rnote, source,
+                                 [r["trace_id"] for r in runs], tokens)
+            log.info("retest finished — %s", logkit.kv(
+                retest=retest_id[:8], finding=finding_id[:8], result=result, source=source,
+                tokens=tokens, commands=len(runs)))
+            return {"retest_id": retest_id, "status": "done", "result": result, "note": rnote}
 
-                Decide whether it still reproduces.
-            """)
-            decision, res = self._llm("retester").decide(system, user)
-            self.g.record_llm(task_id, "retester", res.input_tokens, res.output_tokens, res.cost_usd,
-                              backend=res.backend)
-            for act in decision.get("actions", []):
-                if act.get("type") == "run_tool":
-                    last_output = self._exec_tool(task_id, {"id": finding["intent_id"]},
-                                                  act, dispatcher, source="retester")
-                elif act.get("type") == "record_finding_retest_result":
-                    rid = self.g.add_retest(finding_id, act.get("result", "cannot_confirm"),
-                                            act.get("note", ""))
-                    return {"retest_id": rid, "result": act.get("result")}
-        return {"result": "cannot_confirm", "note": "retester did not converge"}
+        def stop(status, err, hint):
+            progress()
+            self.g.set_retest_status(retest_id, status, err)
+            log.error("retest %s — %s", status, logkit.kv(
+                retest=retest_id[:8], finding=finding_id[:8], error=err, hint=hint))
+            return {"retest_id": retest_id, "status": status, "error": err}
+
+        try:
+            dispatcher = self._dispatcher(cid)
+            # ---- 1. deterministic replay of the recorded command ----
+            replay_out = "(no recorded command to replay)"
+            orig = self.g.get_trace(finding["trace_id"]) if finding.get("trace_id") else None
+            try:
+                args = json.loads((orig or {}).get("args") or "{}")
+            except (TypeError, ValueError):
+                args = {}
+            if orig and orig.get("tool") and not (isinstance(args, dict) and args):
+                replay_out = ("(the recorded command has no stored arguments (recorded "
+                              "before 0.26.1); not replayed)")
+            elif orig and orig.get("tool"):
+                replay_out = self._exec_tool(task_id, intent, {"tool": orig["tool"], "args": args},
+                                             dispatcher, source="replay", runs=runs,
+                                             role="retester")
+                progress()
+                quote = (finding.get("evidence") or "").strip()
+                out = self.g.trace_outputs([runs[-1]["trace_id"]]).get(runs[-1]["trace_id"], "")
+                if runs[-1]["ok"] and len(quote) >= evidence_mod.MIN_QUOTE \
+                        and evidence_mod.exact_ranges(quote, out):
+                    return finish("still_reproducible",
+                                  "replayed the original command; the evidence appears again",
+                                  "replay")
+
+            # ---- 2. model retester ----
+            system = _load_prompt("retester.md")
+            last_output = "(no tool run yet)"
+            max_turns = uisettings.load_settings(self.cfg_dict)["retest_max_turns"]
+            for _turn in range(max_turns):
+                user = textwrap.dedent(f"""\
+                    FINDING: {finding['title']}
+                    SEVERITY: {finding['severity']}
+                    DESCRIPTION: {finding['description']}
+                    ORIGINAL EVIDENCE: {finding['evidence'][:2000]}
+                    FIX / CHANGED CONDITIONS: {note or '(none given)'}
+
+                    SCOPE:
+                    {self._scope_block(cid)}
+
+                    REPLAY OUTPUT (the original command, re-run now):
+                    {replay_out}
+
+                    PREVIOUS TOOL OUTPUT:
+                    {last_output}
+
+                    Decide whether it still reproduces.
+                """)
+                decision, res = self._llm("retester").decide(system, user)
+                self.g.record_llm(task_id, "retester", res.input_tokens, res.output_tokens,
+                                  res.cost_usd, backend=res.backend)
+                tokens += (res.input_tokens or 0) + (res.output_tokens or 0)
+                ran_tool = False
+                for act in decision.get("actions", []):
+                    typ = act.get("type")
+                    if typ == "record_finding_retest_result":
+                        return finish(act.get("result", "cannot_confirm"),
+                                      str(act.get("note", "")), "llm")
+                    if typ == "run_tool" and not ran_tool:
+                        ran_tool = True          # ONE tool per turn, like workers
+                        last_output = self._exec_tool(task_id, intent, act, dispatcher,
+                                                      source="retester", runs=runs,
+                                                      role="retester")
+                        progress()
+                    elif typ == "run_tool":
+                        last_output += ("\nHARNESS: only ONE run_tool per turn; the "
+                                        "extra call was not run.")
+                progress()
+            return finish("cannot_confirm",
+                          f"no verdict after {max_turns} turns (inconclusive)", "llm")
+        except LLMRateLimitError as e:
+            return stop("interrupted", str(e),
+                        "reasoner usage/rate limit, or the local model server is down; "
+                        "retest it again later")
+        except LLMError as e:
+            return stop("failed", str(e),
+                        "the reasoner returned an error or no usable JSON; see the "
+                        "llm logs, then retest again")
+        except Exception as e:   # a crash fails the job, not the queue
+            log.error("retest crashed — %s", logkit.kv(
+                retest=retest_id[:8], finding=finding_id[:8], error=str(e),
+                hint="see the traceback; the retest is marked failed"), exc_info=True)
+            progress()
+            self.g.set_retest_status(retest_id, "failed", f"{type(e).__name__}: {e}")
+            return {"retest_id": retest_id, "status": "failed", "error": str(e)}
 
     # ---------- top-level ----------
     def run_task(self, task_id: str) -> dict:

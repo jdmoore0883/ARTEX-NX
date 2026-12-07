@@ -4,6 +4,51 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.50.0 — 2026-12-07
+
+- **Retest from the WebUI.** The finding details (popup and full page) have a
+  **Retest** button with an optional "what changed" note. Retests join the run
+  queue next to tasks ("Retest: <finding>" on the Tasks page, reorderable), so
+  they never compete with a task for the tool agent. Only one per finding at a
+  time. While it runs, the section refreshes itself, then the finding's status
+  updates.
+- **Replay first.** A retest re-runs the finding's recorded command with the
+  same arguments (scope is checked again). If the evidence appears again, the
+  verdict is "Still reproducible" with no model call. Otherwise the retester
+  model takes over and is shown the replay output. Replay alone never decides
+  "Fixed". Commands recorded without arguments (before 0.26.1) aren't replayed.
+- **Verdicts.** Fixed sets the finding to fixed. Still reproducible on a
+  finding marked fixed sets it back to open, marked "regressed". Inconclusive
+  changes nothing. A false_positive finding keeps that status.
+- **Retest history** shows each retest's status, verdict, how it was decided
+  (replay / model), notes, tokens, and the commands it ran, expandable with
+  output and packet capture.
+- **Fix: `run_retester()` hardening.**
+  - Reasoner errors are caught: a usage/rate limit (or a down local model
+    server) marks the retest interrupted; any other model error marks it failed.
+    Both are logged with a hint.
+  - One tool call per turn, like workers.
+  - Retest commands are recorded as role "retester" (they said "worker").
+  - The turn limit is a setting: Settings → Tasks, `retest_max_turns`, default 4
+    (was a fixed 5).
+  - A retest that ends without a verdict is recorded as inconclusive with that
+    reason.
+  - Retest tokens are accounted (role retester) but don't count against the
+    original task's budget.
+- **Restarts** treat retests like tasks. One cut off by a clean stop is
+  re-queued when auto-resume is on. One cut off by a crash becomes
+  "interrupted".
+- **API.**
+  - New: `POST /api/v1/findings/{fid}/retests` (202, 409 while one is active),
+    `GET /findings/{fid}/retests` and `PATCH /settings/retest`.
+  - `GET /findings/{fid}` returns the richer `retests`.
+  - `GET /queue` lists retest entries (`kind`, `href`; id `retest:<id>`).
+- **Other changes.**
+  - Retests in exports and imports keep their status and commands.
+  - The findings table's Retest column shows "queued" / "running".
+  - The CLI `run_task.py retest` accepts an 8-character id prefix.
+  - The retester prompt no longer has an example target for small models to copy.
+
 ## 0.49.0 — 2026-12-07
 
 - **Packet capture in the finding details.** Under each command (the popup,

@@ -133,12 +133,26 @@ def _check_auth():
 # task and one background worker thread processes the queue in order. RUN_STATE
 # tracks LIVE status only (queued|running) and is in-memory; the DB task status
 # is the source of truth for everything else (done/capped/failed/interrupted).
-RUN_STATE: dict[str, str] = {}          # task_id -> queued|running
+# Queue entries are strings: a task id, or "retest:<retest_id>" (0.50.0) for a
+# finding retest. Both share the one worker so they never compete for the agent.
+RUN_STATE: dict[str, str] = {}          # entry -> queued|running
 _RUN_QUEUE: queue.Queue[str] = queue.Queue()
 _QUEUED: list[str] = []                  # ordered list of queued task_ids
 _QLOCK = threading.Lock()
 _worker_started = False
 _SHUTTING_DOWN = threading.Event()       # set by the SIGTERM handler
+
+
+RETEST_PREFIX = "retest:"
+
+
+def _is_retest(entry: str) -> bool:
+    return entry.startswith(RETEST_PREFIX)
+
+
+def _task_entries(entries) -> list[str]:
+    """Only the task ids of a list of queue entries."""
+    return [e for e in entries if not _is_retest(e)]
 
 
 def g() -> Graph:
@@ -219,6 +233,42 @@ def _run_one(task_id: str) -> None:
         _stall_warned.discard(task_id)
 
 
+def enqueue_retest(retest_id: str) -> str:
+    _ensure_worker()
+    return enqueue_task(RETEST_PREFIX + retest_id)
+
+
+def _run_retest(entry: str) -> None:
+    """Run one queued retest job (Engine.run_retester never raises for model
+    errors; anything else marks the job failed)."""
+    rid = entry[len(RETEST_PREFIX):]
+    try:
+        r = g().get_retest(rid)
+        if not r or r.get("status") not in ("queued", "running"):
+            return                      # cancelled / already handled
+        LOG.info("retest starting — %s", logkit.kv(retest=rid[:8], finding=r["finding_id"][:8]))
+        out = _engine().run_retester(r["finding_id"], r.get("fix_note") or "", retest_id=rid)
+        LOG.info("retest done — %s", logkit.kv(retest=rid[:8], status=out.get("status"),
+                                                result=out.get("result")))
+    except Exception as e:
+        if _SHUTTING_DOWN.is_set():
+            return
+        LOG.error("retest crashed — %s", logkit.kv(
+            retest=rid[:8], error=str(e),
+            hint="see the traceback; the retest is marked failed — retest again"),
+            exc_info=True)
+        try:
+            g().set_retest_status(rid, "failed", f"{type(e).__name__}: {e}")
+        except Exception as e2:
+            LOG.error("could not mark crashed retest failed — %s", logkit.kv(
+                retest=rid[:8], error=str(e2), hint="check DB access/permissions"),
+                exc_info=True)
+    finally:
+        with _QLOCK:
+            if RUN_STATE.get(entry) == "running":
+                RUN_STATE.pop(entry, None)
+
+
 def _run_worker_loop():
     while True:
         _RUN_QUEUE.get()   # a token signals there is work; the actual next task is
@@ -230,7 +280,10 @@ def _run_worker_loop():
             task_id = _QUEUED.pop(0)
             RUN_STATE[task_id] = "running"
         try:
-            _run_one(task_id)
+            if _is_retest(task_id):
+                _run_retest(task_id)
+            else:
+                _run_one(task_id)
         finally:
             _RUN_QUEUE.task_done()
 
@@ -247,7 +300,7 @@ def _start_or_queue_new(tid: str) -> tuple[bool, int]:
     immediately, otherwise it's queued (runs are serialized through one worker).
     Returns (started_immediately, queue_position)."""
     _ensure_worker(); _ensure_watchdog()
-    other_running = any(k != tid and v == "running" for k, v in RUN_STATE.items())
+    other_running = any(k != tid and v == "running" for k, v in RUN_STATE.items())   # incl. retests
     enqueue_task(tid)
     pos = _queue_position(tid)
     return (not other_running and pos <= 1), pos
@@ -602,8 +655,76 @@ def svc_get_finding(fid: str) -> dict:
         "intent_commands": [{**_trace_out(x), "is_command": bool(tr and x["id"] == tr["id"])}
                             for x in others],
         "traffic": _traffic_out(traffic),
-        "retests": db.list_retests(fid),
+        "retests": [_retest_out(db, r) for r in db.list_retests(fid)],
     }
+
+
+RETEST_LABELS = {"still_reproducible": "Still reproducible", "fixed": "Fixed",
+                 "cannot_confirm": "Inconclusive"}
+RETEST_NOTE_MAX = 2000
+
+
+def _retest_out(db, r: dict) -> dict:
+    try:
+        tids = [t for t in json.loads(r.get("trace_ids") or "[]") if isinstance(t, str)]
+    except (TypeError, ValueError):
+        tids = []
+    cmds = []
+    for t in tids:
+        tr = db.get_trace(t)
+        if tr:
+            cmds.append({"id": tr["id"], "tool": tr["tool"], "argv": _jload(tr.get("argv"), []),
+                         "exit_code": tr.get("exit_code"), "created_at": tr["created_at"]})
+    return {"id": r["id"], "finding_id": r["finding_id"], "status": r.get("status") or "done",
+            "result": r.get("result") or None,
+            "label": RETEST_LABELS.get(r.get("result") or "", ""),
+            "source": r.get("source") or "llm", "note": r.get("note") or "",
+            "fix_note": r.get("fix_note") or "", "requested_by": r.get("requested_by") or "",
+            "tokens": r.get("tokens") or 0, "error": r.get("error") or "",
+            "regressed": bool(r.get("regressed")), "created_at": r["created_at"],
+            "started_at": r.get("started_at"), "finished_at": r.get("finished_at"),
+            "commands": cmds}
+
+
+def svc_list_retests(fid: str) -> list[dict]:
+    db = g()
+    if not db.get_finding(fid):
+        raise ServiceError("No such finding.", 404)
+    return [_retest_out(db, r) for r in db.list_retests(fid)]
+
+
+def svc_retest_finding(fid: str, note: str = "") -> dict:
+    """Queue a retest of one finding (0.50.0). 409 if one is already queued or
+    running for it. It runs in the shared run queue (one job at a time)."""
+    db = g()
+    if not db.get_finding(fid):
+        raise ServiceError("No such finding.", 404)
+    note = (note or "").strip()
+    if len(note) > RETEST_NOTE_MAX:
+        raise ServiceError(f"note is limited to {RETEST_NOTE_MAX} characters")
+    _ensure_watchdog()      # startup reconcile first, so it can't touch this new job
+    with _QLOCK:   # the check + insert must not race a second click
+        if db.active_retest(fid):
+            raise ServiceError("A retest of this finding is already queued or running.", 409)
+        rid = db.queue_retest(fid, note, _display_user())
+    enqueue_retest(rid)
+    LOG.info("retest queued — %s", logkit.kv(retest=rid[:8], finding=fid[:8],
+                                             user=_display_user()))
+    out = _retest_out(db, db.get_retest(rid))
+    out["queue_position"] = _queue_position(RETEST_PREFIX + rid)
+    return out
+
+
+def svc_set_retest_turns(turns) -> dict:
+    try:
+        n = int(str(turns).strip())
+    except (TypeError, ValueError):
+        raise ServiceError("retest_max_turns must be a whole number")
+    if not 1 <= n <= uisettings.RETEST_MAX_TURNS_MAX:
+        raise ServiceError(f"retest_max_turns must be 1..{uisettings.RETEST_MAX_TURNS_MAX}")
+    s = uisettings.save_settings(CFG, {"retest_max_turns": n})
+    LOG.info("retest turns changed — %s", logkit.kv(turns=n, user=_display_user()))
+    return {"retest_max_turns": s["retest_max_turns"]}
 
 
 def svc_get_trace(trace_id: str, finding_id: str | None = None) -> dict:
@@ -1519,19 +1640,36 @@ def _task_sort_key(t: dict):
     return (2, 0, -(t.get("updated_at") or 0))
 
 
+def _retest_entry_info(db, entry: str) -> dict | None:
+    """Title + link for a "retest:<id>" queue entry."""
+    r = db.get_retest(entry[len(RETEST_PREFIX):])
+    f = db.get_finding(r["finding_id"]) if r else None
+    if not f:
+        return None
+    return {"title": f"Retest: {f['title']}", "href": f"/finding/{f['id']}",
+            "kind": "retest", "finding_id": f["id"]}
+
+
 def _queue_items(db) -> list[dict]:
-    """Running + queued tasks, in run order, for the drag-and-drop queue card."""
+    """Running + queued tasks and retests, in run order, for the drag-and-drop
+    queue card. `href` links each entry (a task page, or the finding)."""
     tasks = {t["id"]: t for t in db.list_tasks()}
+
+    def info(e):
+        if _is_retest(e):
+            return _retest_entry_info(db, e)
+        if e in tasks:
+            return {"title": tasks[e]["title"], "href": f"/task/{e}", "kind": "task"}
+        return None
     items = []
     for tid, s in list(RUN_STATE.items()):
-        if s == "running" and tid in tasks:
-            items.append({"id": tid, "title": tasks[tid]["title"], "state": "running"})
+        if s == "running" and (i := info(tid)):
+            items.append({"id": tid, **i, "state": "running"})
     with _QLOCK:
         queued = list(_QUEUED)
-    for i, tid in enumerate(queued, 1):
-        if tid in tasks:
-            items.append({"id": tid, "title": tasks[tid]["title"],
-                          "state": "queued", "pos": i})
+    for n, tid in enumerate(queued, 1):
+        if i := info(tid):
+            items.append({"id": tid, **i, "state": "queued", "pos": n})
     return items
 
 
@@ -1566,6 +1704,45 @@ def _task_health(t: dict) -> dict:
     age = max(0, int(_time.time() - (t.get("updated_at") or 0)))
     stalled = state == "running" and age > STALL_SECONDS
     return {"state": state, "last_activity_age": age, "stalled": stalled}
+
+
+RETEST_RESTART_NOTE = "the service was stopped (restart / upgrade)"
+
+
+def _reconcile_retests() -> None:
+    """Startup: retests a CLEAN stop marked (RETEST_RESTART_NOTE) are re-queued
+    when auto-resume is on; rows still queued/running were cut off by an
+    UNCLEAN stop and become interrupted (never auto-retried), like tasks."""
+    try:
+        db = g()
+        for r in db.retests_with_status(("queued", "running")):
+            if RUN_STATE.get(RETEST_PREFIX + r["id"]) in ("queued", "running"):
+                continue
+            db.set_retest_status(r["id"], "interrupted",
+                                 "the service stopped uncleanly (crash / kill)")
+            LOG.warning("recovered orphaned retest — %s", logkit.kv(
+                retest=r["id"][:8], finding=r["finding_id"][:8],
+                note="marked interrupted; retest again from the finding"))
+        auto = _auto_resume_enabled()
+        resumed = []
+        for r in db.retests_with_status(("interrupted",)):
+            if r.get("error") != RETEST_RESTART_NOTE:
+                continue
+            if not auto:
+                db.set_retest_status(r["id"], "interrupted",
+                                     RETEST_RESTART_NOTE + "; auto-resume is off")
+                continue
+            if db.active_retest(r["finding_id"]):
+                continue
+            db.set_retest_status(r["id"], "queued")
+            enqueue_retest(r["id"])
+            resumed.append(r["id"][:8])
+        if resumed:
+            LOG.warning("resumed retests after restart — %s", logkit.kv(
+                retests=",".join(resumed)))
+    except Exception as e:
+        LOG.error("retest reconcile failed — %s", logkit.kv(
+            error=str(e), hint="check DB access/permissions"), exc_info=True)
 
 
 def _reconcile_orphans():
@@ -1611,9 +1788,14 @@ def _mark_active_for_resume() -> list[str]:
     """Record the running task (rank 0) and the queue (rank 1..n) for resume and
     mark the running one interrupted. Returns the recorded task ids."""
     with _QLOCK:
-        running = [t for t, st in RUN_STATE.items() if st == "running"]
-        queued = [t for t in _QUEUED if t not in running]
+        running_all = [t for t, st in RUN_STATE.items() if st == "running"]
+        queued_all = [t for t in _QUEUED if t not in running_all]
     db = g()
+    # retests: marked interrupted with the restart marker; resumed on start
+    for e in running_all + queued_all:
+        if _is_retest(e):
+            db.set_retest_status(e[len(RETEST_PREFIX):], "interrupted", RETEST_RESTART_NOTE)
+    running, queued = _task_entries(running_all), _task_entries(queued_all)
     order = [(t, 0) for t in running] + [(t, i) for i, t in enumerate(queued, 1)]
     for tid, rank in order:
         if rank == 0:
@@ -1715,6 +1897,7 @@ def _ensure_watchdog():
         _watch_started = True
         _reconcile_orphans()
         _resume_after_restart()
+        _reconcile_retests()
         threading.Thread(target=_watchdog_loop, daemon=True).start()
         _ensure_update_checker()
 
@@ -1730,6 +1913,10 @@ TIP = {
                            "pending calls). Denied or timed-out calls are reported back "
                            "to the model as not run. Scope checks still apply first: "
                            "an out-of-scope call is refused without asking you."),
+    "retest_turns": ("A retest first replays the finding's own command (free: if the "
+                     "evidence shows up again it's still reproducible). Otherwise the "
+                     "model retester gets up to this many turns, one tool call each, "
+                     "before the retest is recorded as inconclusive."),
     "capture": ("The tool agent runs each command in its own network namespace "
                 "(pasta) and records its traffic: a pcap, the TLS session keys and a "
                 "copy with the keys built in, saved in the task's scans/ folder. Whole "
@@ -1946,12 +2133,17 @@ dropdown on the <b>Findings</b> page. Here's who does what:</p>
 </table>
 <p><b>Typical flow:</b> the engine creates findings as <b>open</b> → you triage on
 the Findings page, marking each <b>verified</b> or <b>false_positive</b> → after the
-client remediates, run the <b>retester</b> (CLI:
-<code>run_task.py retest &lt;finding_id&gt; "patched in v1.4"</code>), which records
-the result and flips a no-longer-reproducing finding to <b>fixed</b> automatically;
-or set <b>fixed</b> yourself.</p>
-<p class="muted">Automatic steps: creating findings (open) and the retester marking
-<b>fixed</b> when a re-test passes. Everything else — verifying, marking false
+client remediates, open the finding and click <b>Retest</b> (optionally say what
+changed). The retest joins the run queue. It first replays the finding's own
+command; if the evidence shows up again it is <b>still reproducible</b>, with no
+model call. Otherwise the retester model checks, up to the turns set in Settings →
+Tasks. Its verdict: <b>Fixed</b> sets the finding to fixed; <b>Still reproducible</b>
+on a finding marked fixed sets it back to open ("regressed"); <b>Inconclusive</b>
+changes nothing; a false positive keeps that status. The history shows each retest's
+commands. CLI: <code>run_task.py retest &lt;id or 8-char prefix&gt; "patched in
+v1.4"</code>.</p>
+<p class="muted">Automatic steps: creating findings (open) and a retest setting
+<b>fixed</b> (or reopening a regressed finding). Everything else — verifying, marking false
 positives, and deciding when to re-test — is your call.</p>
 <p><b>Findings table:</b> the Findings page, each task page and each target page
 show findings in one table. Use the <b>▾</b> on a column header to filter (tick
@@ -2346,7 +2538,7 @@ BASE = """
    if(!dlg.open) dlg.showModal();
    fetch('/finding/'+encodeURIComponent(fid)+'/view',{headers:{'Accept':'text/html'}})
      .then(function(r){return r.text();})
-     .then(function(h){body.innerHTML=h; fdScrollMarks(body);})
+     .then(function(h){body.innerHTML=h; fdScrollMarks(body); fdRetestPoll(body);})
      .catch(function(){body.innerHTML='<div class="fd"><p>Could not load the finding.</p></div>';});
  }
  function closeFinding(){var dlg=document.getElementById('fd-modal'); if(dlg&&dlg.open) dlg.close();}
@@ -2379,7 +2571,46 @@ BASE = """
    if(dlg && e.target===dlg) dlg.close();   // click on the backdrop closes
  });
  document.addEventListener('DOMContentLoaded',function(){
-   var fd=document.querySelector('.card > .fd'); if(fd) fdScrollMarks(fd); });
+   var fd=document.querySelector('.card > .fd'); if(fd){ fdScrollMarks(fd); fdRetestPoll(fd); } });
+ function fdRetest(form){   // queue a retest via the API, then follow it
+   var box=form.closest('.fd-rt'), fid=box.getAttribute('data-fid');
+   var btn=form.querySelector('button'); btn.disabled=true; btn.textContent='Queuing…';
+   fetch('/api/v1/findings/'+encodeURIComponent(fid)+'/retests',{method:'POST',
+     headers:{'Content-Type':'application/json','Accept':'application/json'},
+     body:JSON.stringify({note:form.querySelector('[name=note]').value})})
+     .then(function(r){ return r.json().then(function(j){ return [r.ok,j]; }); })
+     .then(function(x){ if(!x[0]){ alert((x[1]&&x[1].error)||'Could not queue the retest.'); }
+       fdRetestReload(box); })
+     .catch(function(){ fdRetestReload(box); });
+   return false;
+ }
+ function fdRetestReload(box){
+   var fid=box.getAttribute('data-fid');
+   fetch('/finding/'+encodeURIComponent(fid)+'/retests/view',{headers:{'Accept':'text/html'}})
+     .then(function(r){return r.text();})
+     .then(function(h){
+       if(!document.body.contains(box)) return;      // popup closed / changed
+       var t=document.createElement('div'); t.innerHTML=h;
+       var nb=t.firstElementChild; if(!nb) return;
+       var openD=[].map.call(box.querySelectorAll('details[open]'),function(d){return d.getAttribute('data-trace');});
+       box.replaceWith(nb);
+       openD.forEach(function(id){ var d=nb.querySelector('details[data-trace="'+id+'"]'); if(d){ d.open=true; fdLoadTrace(d);} });
+       if(nb.getAttribute('data-active')==='1') setTimeout(function(){ fdRetestReload(nb); },3000);
+       else fdSyncStatus(fid);    // a verdict may have changed the finding's status
+     }).catch(function(){});
+ }
+ function fdSyncStatus(fid){
+   fetch('/api/v1/findings/'+encodeURIComponent(fid),{headers:{'Accept':'application/json'}})
+     .then(function(r){return r.json();})
+     .then(function(j){ var f=j.data||j; if(!f||!f.status) return;
+       document.querySelectorAll('.fd[data-fid="'+fid+'"] select[data-fid], [data-fid-status="'+fid+'"]')
+         .forEach(function(el){ if(el.tagName==='SELECT') el.value=f.status; else el.textContent=f.status; }); })
+     .catch(function(){});
+ }
+ function fdRetestPoll(root){   // a popup opened while a retest is active keeps it fresh
+   (root||document).querySelectorAll('.fd-rt[data-active="1"]').forEach(function(b){
+     setTimeout(function(){ fdRetestReload(b); },3000); });
+ }
  function fdPackets(btn, page){   // load one page of a command's packet list
    var cap=btn.closest('.fd-cap'), box=cap.querySelector('.fd-pk');
    var show=cap.querySelector('.fd-actions button');
@@ -2612,10 +2843,10 @@ BASE = """
    var html=items.map(function(t){
      if((''+t.state).indexOf('running')===0)
        return '<li class="qrow running" data-tid="'+t.id+'"><span class="qgrip" style="visibility:hidden">⠿</span>'
-         +'<a href="/task/'+t.id+'">'+esc(t.title)+'</a>'
+         +'<a href="'+esc(t.href||('/task/'+t.id))+'">'+esc(t.title)+'</a>'
          +'<span class="st st-running" style="margin-left:auto">● running</span></li>';
      return '<li class="qrow queued" draggable="true" data-tid="'+t.id+'"><span class="qgrip" title="Drag to reorder">⠿</span>'
-       +'<a href="/task/'+t.id+'">'+esc(t.title)+'</a>'
+       +'<a href="'+esc(t.href||('/task/'+t.id))+'">'+esc(t.title)+'</a>'
        +'<span class="muted qpos" style="margin-left:auto">#'+t.queue_position+'</span>'+QMOVE+'</li>';
    }).join('');
    ul.innerHTML = html || '<li class="muted" style="border:0">Nothing running or queued.</li>';
@@ -2721,6 +2952,7 @@ BASE = """
      +'</td><td class="muted">'+esc(t.goal)+'</td></tr>';
  }
  function renderAllTasks(list){
+   list=list.filter(function(t){return t.kind!=='retest';});
    var rows=sortTasks(list).map(taskRowHTML).join('');
    setHTML('tasks-body','<tr><th>Title</th><th>Status</th><th>Goal</th></tr>'
      +(rows||'<tr><td colspan=3 class="muted">No tasks.</td></tr>'));
@@ -3421,11 +3653,11 @@ def _queue_li(item: dict) -> str:
     if item["state"] == "running":
         return (f"<li class='qrow running' data-tid='{item['id']}'>"
                 f"<span class='qgrip' style='visibility:hidden'>⠿</span>"
-                f"<a href='{url_for('task_view', tid=item['id'])}'>{_html_escape(item['title'])}</a>"
+                f"<a href='{_html_escape(item['href'])}'>{_html_escape(item['title'])}</a>"
                 f"<span class='st st-running' style='margin-left:auto'>● running</span></li>")
     return (f"<li class='qrow queued' draggable='true' data-tid='{item['id']}'>"
             f"<span class='qgrip' title='Drag to reorder'>⠿</span>"
-            f"<a href='{url_for('task_view', tid=item['id'])}'>{_html_escape(item['title'])}</a>"
+            f"<a href='{_html_escape(item['href'])}'>{_html_escape(item['title'])}</a>"
             f"<span class='muted qpos' style='margin-left:auto'>#{item['pos']}</span>"
             f"{_QMOVE_HTML}</li>")
 
@@ -5210,13 +5442,59 @@ def _finding_detail_html(d: dict, full_page: bool = False) -> str:
             f"<pre class='fd-out'>{_esc(tr['status_code'])}\n{_esc(_hdrs(tr['resp_headers']))}"
             f"\n\n{_esc(tr['resp_body'])}</pre>")
 
-    rt_rows = "".join(f"<tr><td>{_esc(_fmt_ts(r['created_at']))}</td><td>{_esc(r['result'])}"
-                      f"</td><td>{_esc(r['note'])}</td></tr>" for r in d["retests"])
-    retests_html = (f"<h3>Retest history</h3><table><tr><th>When</th><th>Result</th>"
-                    f"<th>Note</th></tr>{rt_rows}</table>" if rt_rows else
-                    "<h3>Retest history</h3><div class='muted'>No retests yet.</div>")
     return (f"<div class='fd' data-fid='{_esc(fid)}'>{head}{desc}{cmd_html}{others_html}"
-            f"{traffic_html}{retests_html}</div>")
+            f"{traffic_html}{_retests_html(fid, d['retests'], d.get('status'))}</div>")
+
+
+_RETEST_SOURCE = {"replay": "replay (no model)", "llm": "model", "manual": "manual"}
+
+
+def _retest_state_html(r: dict) -> str:
+    st = r["status"]
+    if st == "done":
+        cls = {"fixed": "st-done", "still_reproducible": "st-failed"}.get(r["result"] or "", "")
+        reg = " <span class='pill sev-high'>regressed</span>" if r["regressed"] else ""
+        return f"<span class='st {cls}'>{_esc(r['label'] or r['result'] or '—')}</span>{reg}"
+    if st in ("queued", "running"):
+        return f"<span class='st st-running'>● {_esc(st)}</span>"
+    return (f"<span class='st st-interrupted'>⚠ {_esc(st)}</span>"
+            + (f"<div class='muted'>{_esc(r['error'])}</div>" if r["error"] else ""))
+
+
+def _retests_html(fid: str, retests: list, finding_status: str | None = None) -> str:
+    """The Retest section: a Retest button (+ optional "what changed" note) and
+    the history, each retest's commands expandable like other commands. The
+    block reloads itself (JS fdRetestPoll) while a retest is queued/running."""
+    active = any(r["status"] in ("queued", "running") for r in retests)
+    fp = ("<div class='muted'>This finding is marked <b>false_positive</b>; a retest "
+          "records a verdict but won't change that status.</div>"
+          if finding_status == "false_positive" else "")
+    form = (f"<form method='post' action='{url_for('finding_retest', fid=fid)}' class='inline' "
+            f"onsubmit='return fdRetest(this)'>"
+            f"<div style='flex:1;min-width:180px'><label>What changed (optional)</label>"
+            f"<input name='note' maxlength='{RETEST_NOTE_MAX}' "
+            f"placeholder='e.g. patched in the latest release'></div>"
+            f"<button class='btn sm'{' disabled' if active else ''}>"
+            f"{'Retest queued…' if active else 'Retest'}</button></form>")
+    rows = []
+    for r in retests:
+        cmds = "".join(
+            f"<details class='fd-other' data-trace='{_esc(c['id'])}' data-fid='{_esc(fid)}' "
+            f"ontoggle='fdLoadTrace(this)'><summary><code>{_esc(_argv_str(c['argv'], c['tool']))}"
+            f"</code> <span class='muted'>· exit {_esc(c['exit_code'])}</span></summary>"
+            f"<div class='fd-trace-body muted'>loading…</div></details>" for c in r["commands"])
+        notes = "".join(
+            f"<div><span class='muted'>{label}:</span> {_esc(v)}</div>"
+            for label, v in (("what changed", r["fix_note"]), ("verdict note", r["note"])) if v)
+        rows.append(
+            f"<tr><td>{_esc(_fmt_ts(r['created_at']))}</td><td>{_retest_state_html(r)}</td>"
+            f"<td>{_esc(_RETEST_SOURCE.get(r['source'], r['source']) if r['status'] == 'done' else '')}"
+            f"</td><td>{notes}{cmds}</td><td>{r['tokens'] or ''}</td></tr>")
+    table = (f"<table><tr><th>When</th><th>Result</th><th>How</th><th>Notes / commands</th>"
+             f"<th>Tokens</th></tr>{''.join(rows)}</table>" if rows else
+             "<div class='muted'>No retests yet.</div>")
+    return (f"<div class='fd-rt' data-fid='{_esc(fid)}' data-active='{1 if active else 0}'>"
+            f"<h3>Retest</h3>{fp}{form}<div style='margin-top:8px'>{table}</div></div>")
 
 
 def _finding_link(f: dict) -> str:
@@ -5433,6 +5711,27 @@ def trace_output(trace_id):
                     headers={"Content-Disposition": f"attachment; filename={name}"})
 
 
+@app.route("/finding/<fid>/retest", methods=["POST"])
+def finding_retest(fid):
+    """No-JS form fallback; the popup posts to the API."""
+    try:
+        svc_retest_finding(fid, request.form.get("note") or "")
+        flash("Retest queued.")
+    except ServiceError as e:
+        flash(str(e))
+    return redirect(url_for("finding_view", fid=fid))
+
+
+@app.route("/finding/<fid>/retests/view")
+def finding_retests_view(fid):
+    """The Retest section alone (the popup reloads it while a retest runs)."""
+    try:
+        rts = svc_list_retests(fid)
+    except ServiceError as e:
+        return Response(_esc(e), status=e.status, mimetype="text/html")
+    return _retests_html(fid, rts, (g().get_finding(fid) or {}).get("status"))
+
+
 @app.route("/trace/<trace_id>/capture/<kind>")
 def trace_capture_file(trace_id, kind):
     try:
@@ -5487,11 +5786,19 @@ def api_task(tid):
 @app.route("/api/tasks")
 def api_tasks():
     db = g()
-    return jsonify([
+    out = [
         {"id": t["id"], "title": t["title"], "goal": t["goal"][:70],
          "state": _task_state(t), "queue_position": _queue_position(t["id"]),
          "updated_at": t.get("updated_at") or 0, "company_id": t["company_id"]}
-        for t in db.list_tasks()])
+        for t in db.list_tasks()]
+    # live retests (0.50.0), for the queue card only (kind=retest)
+    with _QLOCK:
+        live = [(e, st) for e, st in RUN_STATE.items() if _is_retest(e)]
+    for e, st in live:
+        if i := _retest_entry_info(db, e):
+            out.append({"id": e, "title": i["title"], "href": i["href"], "kind": "retest",
+                        "state": st, "queue_position": _queue_position(e)})
+    return jsonify(out)
 
 
 @app.route("/api/queue/reorder", methods=["POST"])
@@ -5581,6 +5888,15 @@ def settings():
           <span class="hint" title="{TIP['repeat_window']}">?</span></label>
           <input name="repeat_window_minutes" type="number" min="0"
             max="{uisettings.REPEAT_WINDOW_MAX}" value="{s['repeat_window_minutes']}"
+            style="max-width:120px"></div>
+        <button class="btn ghost sm">Save</button>
+      </form>
+      <form method="post" action="{url_for('settings_retest')}" class="inline"
+            style="margin-top:10px">
+        <div><label>Retest: most model turns per retest
+          <span class="hint" title="{TIP['retest_turns']}">?</span></label>
+          <input name="retest_max_turns" type="number" min="1"
+            max="{uisettings.RETEST_MAX_TURNS_MAX}" value="{s['retest_max_turns']}"
             style="max-width:120px"></div>
         <button class="btn ghost sm">Save</button>
       </form>
@@ -6200,6 +6516,16 @@ def settings_repeat():
     m = s["repeat_window_minutes"]
     flash(f"Identical tool calls within {m} min in the same task are not repeated."
           if m else "Repeat guard off: identical tool calls always run.")
+    return redirect(url_for("settings"))
+
+
+@app.route("/settings/retest", methods=["POST"])
+def settings_retest():
+    try:
+        s = svc_set_retest_turns(request.form.get("retest_max_turns"))
+    except ServiceError as e:
+        flash(str(e)); return redirect(url_for("settings"))
+    flash(f"A retest may take up to {s['retest_max_turns']} model turns.")
     return redirect(url_for("settings"))
 
 

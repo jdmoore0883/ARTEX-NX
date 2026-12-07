@@ -118,6 +118,18 @@ Flask UI: targets CRUD + tasks + findings + reports + playbooks + logs + Setting
 - **Repeat guard** (`svc_set_repeat_window`, route `settings_repeat`, form in the
   Settings → Tasks card; API `PATCH /settings/repeat-guard`): uisettings
   `repeat_window_minutes`; engine side in harness/CLAUDE.md.
+- **Retests** (0.50.0): queue entries are task ids OR `"retest:<id>"`
+  (`RETEST_PREFIX`, `_is_retest`, `enqueue_retest`, `_run_retest`); anything
+  iterating `RUN_STATE`/`_QUEUED` for TASKS must filter (`_task_entries`).
+  `_queue_items` / `/api/tasks` carry `kind` + `href` (JS `renderAllTasks` skips
+  kind=retest). `svc_retest_finding` (409 while one is active; calls
+  `_ensure_watchdog` FIRST), `svc_list_retests`; section `_retests_html` in the
+  details (reloaded by JS `fdRetestReload` every 3 s while active, then
+  `fdSyncStatus`); routes `finding_retest` (no-JS form), `finding_retests_view`;
+  API `POST|GET /findings/{fid}/retests`, `PATCH /settings/retest`. Restart:
+  clean stop marks retests interrupted with `RETEST_RESTART_NOTE`;
+  `_reconcile_retests` re-queues those when auto-resume is on and marks
+  leftovers (unclean stop) interrupted.
 - **Packet capture** (`svc_capture_settings` / `svc_set_capture_settings`, route
   `settings_capture`, form in the Settings → Tasks card; API `GET|PATCH
   /settings/capture`, the GET also asks the agent's `/health`): uisettings

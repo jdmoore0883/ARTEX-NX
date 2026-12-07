@@ -52,6 +52,10 @@ DEFAULTS = {
     # sends back a pcap (+ TLS keys). Kept: whole packets up to this many MB per
     # command; the agent also clamps to its own ARTEXNX_PCAP_MAX_MB.
     "capture_pcaps": True,
+    # ----- Retests (0.50.0) -----
+    # Most model turns one retest may take (one tool call per turn). A replay of
+    # the finding's own command runs first and costs no turn.
+    "retest_max_turns": 4,
     "pcap_cap_mb": 50,
     # ----- Automatic update CHECKS (never applied automatically) -----
     # off | hourly | daily | weekly. Off by default: no outbound call to GitHub
@@ -70,6 +74,7 @@ UPDATE_CHECK_DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
 REPEAT_WINDOW_MAX = 10_080   # one week
 PCAP_CAP_MAX_MB = 1024
+RETEST_MAX_TURNS_MAX = 20
 
 APPROVAL_MODES = ("off", "llm", "all")
 
@@ -123,6 +128,10 @@ def load_settings(cfg: dict) -> dict:
         s["repeat_window_minutes"] = max(0, min(REPEAT_WINDOW_MAX, int(s["repeat_window_minutes"])))
     except (TypeError, ValueError):
         s["repeat_window_minutes"] = 30
+    try:
+        s["retest_max_turns"] = max(1, min(RETEST_MAX_TURNS_MAX, int(s["retest_max_turns"])))
+    except (TypeError, ValueError):
+        s["retest_max_turns"] = 4
     s["capture_pcaps"] = bool(s.get("capture_pcaps", True))
     try:
         s["pcap_cap_mb"] = max(1, min(PCAP_CAP_MAX_MB, int(s["pcap_cap_mb"])))
