@@ -174,6 +174,34 @@ CREATE TABLE IF NOT EXISTS traces (
     created_at  REAL NOT NULL
 );
 
+-- per-command packet captures (0.48.0): one row per traced run that asked for
+-- one, whatever happened (captured / unavailable / failed / disabled), so pcap
+-- sizes can be analysed. Files live in the task's scans/ folder.
+CREATE TABLE IF NOT EXISTS pcap_captures (
+    id            TEXT PRIMARY KEY,
+    task_id       TEXT REFERENCES tasks(id) ON DELETE CASCADE,
+    trace_id      TEXT REFERENCES traces(id) ON DELETE CASCADE,
+    tool          TEXT DEFAULT '',
+    target        TEXT DEFAULT '',
+    status        TEXT NOT NULL,
+    reason        TEXT DEFAULT '',
+    bytes_total   INTEGER DEFAULT 0,
+    packets_total INTEGER DEFAULT 0,
+    bytes_kept    INTEGER DEFAULT 0,
+    packets_kept  INTEGER DEFAULT 0,
+    truncated     INTEGER DEFAULT 0,
+    cap_bytes     INTEGER DEFAULT 0,
+    keys_bytes    INTEGER DEFAULT 0,
+    dsb_bytes     INTEGER DEFAULT 0,
+    pcap_file     TEXT DEFAULT '',
+    keys_file     TEXT DEFAULT '',
+    dsb_file      TEXT DEFAULT '',
+    duration_ms   INTEGER DEFAULT 0,
+    created_at    REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pcap_trace ON pcap_captures(trace_id);
+CREATE INDEX IF NOT EXISTS idx_pcap_task ON pcap_captures(task_id);
+
 -- LLM accounting (turns driven through the local claude CLI, not an API)
 CREATE TABLE IF NOT EXISTS llm_calls (
     id          TEXT PRIMARY KEY,
@@ -939,6 +967,31 @@ class Graph:
                        status_code, json.dumps(resp_headers), resp_body, trace_id, now()))
         return tid
 
+    PCAP_FIELDS: ClassVar[tuple] = (
+        "status", "reason", "bytes_total", "packets_total", "bytes_kept",
+        "packets_kept", "truncated", "cap_bytes", "keys_bytes", "dsb_bytes",
+        "pcap_file", "keys_file", "dsb_file", "duration_ms")
+
+    def add_pcap_capture(self, task_id: str, trace_id: str, tool: str, target: str,
+                         info: dict) -> str:
+        cid = _id()
+        vals = [info.get(k, "" if k in ("status", "reason") or k.endswith("_file") else 0)
+                for k in self.PCAP_FIELDS]
+        vals[self.PCAP_FIELDS.index("truncated")] = 1 if info.get("truncated") else 0
+        with self.tx() as c:
+            c.execute("INSERT INTO pcap_captures(id,task_id,trace_id,tool,target,"
+                      + ",".join(self.PCAP_FIELDS) + ",created_at) VALUES("
+                      + ",".join("?" * (len(self.PCAP_FIELDS) + 6)) + ")",
+                      (cid, task_id, trace_id, tool or "", target or "",
+                       *[str(v or "") if isinstance(v, str) else int(v or 0) for v in vals],
+                       now()))
+        return cid
+
+    def get_pcap_capture(self, trace_id: str) -> dict | None:
+        r = self.one("SELECT * FROM pcap_captures WHERE trace_id=? ORDER BY created_at DESC"
+                     " LIMIT 1", (trace_id,))
+        return dict(r) if r else None
+
     def set_trace_scan_file(self, trace_id: str, name: str) -> None:
         """Remember which scans/ file holds this command's full output."""
         with self.tx() as c:
@@ -1139,6 +1192,7 @@ class Graph:
             "traffic": in_tasks("traffic"),
             "traces": in_tasks("traces"),
             "llm_calls": in_tasks("llm_calls"),
+            "pcap_captures": in_tasks("pcap_captures"),
             "retests": (rows("SELECT * FROM retests WHERE finding_id IN (%s)" %
                              ",".join("?" * len(finding_ids)), finding_ids)
                         if finding_ids else []),
@@ -1270,6 +1324,18 @@ class Graph:
                            lc.get("input_tokens", 0), lc.get("output_tokens", 0),
                            lc.get("cost_usd", 0), lc.get("created_at", now()),
                            lc.get("backend") or ""))
+            for pc in data.get("pcap_captures", []):
+                if pc.get("trace_id") not in trace_ids:
+                    continue
+                c.execute("INSERT INTO pcap_captures(id,task_id,trace_id,tool,target,"
+                          + ",".join(self.PCAP_FIELDS) + ",created_at) VALUES("
+                          + ",".join("?" * (len(self.PCAP_FIELDS) + 6)) + ")",
+                          (nid(pc["id"]), nid(pc["task_id"]), nid(pc["trace_id"]),
+                           pc.get("tool") or "", pc.get("target") or "",
+                           *[pc.get(k) if pc.get(k) is not None else
+                             ("" if k in ("status", "reason") or k.endswith("_file") else 0)
+                             for k in self.PCAP_FIELDS],
+                           pc.get("created_at", now())))
         return cid, idmap
 
     def delete_company(self, company_id: str) -> None:

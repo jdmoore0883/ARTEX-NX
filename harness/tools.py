@@ -11,9 +11,13 @@ the tools host playing the role of the execution environment.
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import tarfile
+import tempfile
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from scope import ScopeDecision, ScopeGate
 
@@ -56,6 +60,74 @@ class ToolResult:
     duration_ms: int
     traffic: dict | None = None   # for HTTP tools: method/url/status/headers/body
     error: str = ""
+    # Packet capture (0.48.0): the agent's capture report ({status, reason,
+    # bytes_*, packets_*, truncated, cap_bytes, keys_bytes, dsb_bytes, files})
+    # and the received files {bundle name: temp path}. capture_dir is a temp dir
+    # the caller removes (release()).
+    capture: dict | None = None
+    capture_files: dict = field(default_factory=dict)
+    capture_dir: str = ""
+    timed_out: bool = False
+
+    def release(self) -> None:
+        if self.capture_dir:
+            shutil.rmtree(self.capture_dir, ignore_errors=True)
+            self.capture_dir = ""
+            self.capture_files = {}
+
+
+# Files a tar result bundle may carry (anything else is skipped, never written).
+BUNDLE_FILES = ("capture.pcap", "tls-keys.log", "capture-keys.pcapng")
+BUNDLE_RESULT_MAX = 64 * 1024 * 1024
+BUNDLE_KEYS_MAX = 64 * 1024 * 1024
+
+
+def _copy_capped(src, dst_path: str, limit: int) -> int:
+    n = 0
+    with open(dst_path, "wb") as out:
+        os.chmod(dst_path, 0o600)
+        while True:
+            chunk = src.read(1 << 20)
+            if not chunk:
+                return n
+            n += len(chunk)
+            if n > limit:
+                raise ValueError(f"bundle member over {limit} bytes")
+            out.write(chunk)
+
+
+def read_bundle(fileobj, cap_bytes: int) -> tuple[dict, dict, str]:
+    """Stream-read a tar result bundle: (result, {name: path}, temp dir).
+    result.json must come first; only BUNDLE_FILES regular files are kept, each
+    size-limited (the pcap to the cap we asked for plus slack). The temp dir is
+    removed on any error."""
+    tmp = tempfile.mkdtemp(prefix="artexnx-bundle-")
+    os.chmod(tmp, 0o700)
+    files: dict = {}
+    result = None
+    limits = {"capture.pcap": cap_bytes + 1024 * 1024, "tls-keys.log": BUNDLE_KEYS_MAX,
+              "capture-keys.pcapng": cap_bytes + BUNDLE_KEYS_MAX + 4 * 1024 * 1024}
+    try:
+        with tarfile.open(fileobj=fileobj, mode="r|*") as tar:
+            for m in tar:
+                if result is None:
+                    if m.name != "result.json" or not m.isfile() or m.size > BUNDLE_RESULT_MAX:
+                        raise ValueError("bundle does not start with result.json")
+                    result = json.loads(tar.extractfile(m).read().decode())
+                    if not isinstance(result, dict):
+                        raise ValueError("result.json is not an object")
+                    continue
+                if m.name not in BUNDLE_FILES or not m.isfile() or m.name in files:
+                    continue
+                path = os.path.join(tmp, m.name)
+                _copy_capped(tar.extractfile(m), path, limits[m.name])
+                files[m.name] = path
+        if result is None:
+            raise ValueError("empty bundle")
+    except Exception:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    return result, files, tmp
 
 
 class ToolAgentClient:
@@ -64,15 +136,25 @@ class ToolAgentClient:
         self.token = token
         self.timeout = timeout
 
-    def _post(self, path: str, payload: dict) -> dict:
+    def _post(self, path: str, payload: dict, bundle_cap: int | None = None
+              ) -> tuple[dict, dict, str]:
+        """POST JSON. With bundle_cap, ask for a tar result bundle (old agents
+        just answer JSON). Returns (result, files, temp dir)."""
         data = json.dumps(payload).encode()
-        req = urllib.request.Request(
-            self.base_url + path, data=data, method="POST",
-            headers={"Content-Type": "application/json",
-                     "Authorization": f"Bearer {self.token}"})
+        headers = {"Content-Type": "application/json",
+                   "Authorization": f"Bearer {self.token}"}
+        if bundle_cap is not None:
+            headers["Accept"] = "application/x-tar, application/json;q=0.5"
+        req = urllib.request.Request(self.base_url + path, data=data, method="POST",
+                                     headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                return json.loads(resp.read().decode())
+                if "application/x-tar" in resp.headers.get("Content-Type", ""):
+                    try:
+                        return read_bundle(resp, bundle_cap or 0)
+                    except (ValueError, tarfile.TarError, OSError) as e:
+                        raise RuntimeError(f"tool-agent sent a bad result bundle: {e}")
+                return json.loads(resp.read().decode()), {}, ""
         except urllib.error.HTTPError as e:
             body = e.read().decode(errors="replace")
             raise RuntimeError(f"tool-agent HTTP {e.code}: {body[:300]}")
@@ -86,8 +168,21 @@ class ToolAgentClient:
         with urllib.request.urlopen(req, timeout=15) as resp:
             return json.loads(resp.read().decode())
 
-    def run(self, tool: str, args: dict) -> ToolResult:
-        resp = self._post("/run", {"tool": tool, "args": args})
+    def run(self, tool: str, args: dict, capture: dict | None = None) -> ToolResult:
+        """capture: {"enabled": bool, "cap_mb": int} from Settings, or None."""
+        payload: dict = {"tool": tool, "args": args}
+        cap_bytes = None
+        if capture is not None:
+            payload["capture"] = {"enabled": bool(capture.get("enabled")),
+                                  "cap_mb": int(capture.get("cap_mb", 50))}
+            cap_bytes = payload["capture"]["cap_mb"] * 1024 * 1024
+        resp, files, tmp = self._post("/run", payload, cap_bytes)
+        cap = resp.get("capture") if isinstance(resp.get("capture"), dict) else None
+        if capture is not None and cap is None:
+            cap = ({"status": "unavailable", "reason": "tool agent does not support "
+                    "capture (re-run install.sh --agent on the tools host)"}
+                   if capture.get("enabled") else
+                   {"status": "disabled", "reason": "capture is off in Settings"})
         return ToolResult(
             ok=resp.get("ok", False),
             tool=tool,
@@ -98,6 +193,8 @@ class ToolAgentClient:
             duration_ms=resp.get("duration_ms", 0),
             traffic=resp.get("traffic"),
             error=resp.get("error", ""),
+            capture=cap, capture_files=files, capture_dir=tmp,
+            timed_out=bool(resp.get("timed_out")),
         )
 
 
@@ -129,9 +226,11 @@ def args_shape_error(tool: str, args) -> str:
 class ToolDispatcher:
     """Scope-aware front door the worker loop uses."""
 
-    def __init__(self, agent: ToolAgentClient, scope: ScopeGate):
+    def __init__(self, agent: ToolAgentClient, scope: ScopeGate,
+                 capture: dict | None = None):
         self.agent = agent
         self.scope = scope
+        self.capture = capture      # {"enabled", "cap_mb"} from Settings, or None
 
     def precheck(self, tool: str, args: dict) -> str:
         """Every harness-side refusal, without running anything: "" if the call
@@ -169,6 +268,8 @@ class ToolDispatcher:
         if suitable and "exclude" not in args:
             args = {**args, "exclude": suitable}
         try:
-            return self.agent.run(tool, args)
+            if self.capture is None:
+                return self.agent.run(tool, args)
+            return self.agent.run(tool, args, capture=self.capture)
         except Exception as e:  # noqa: BLE001
             return ToolResult(False, tool, [], "", "", -1, 0, error=str(e))

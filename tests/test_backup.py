@@ -112,6 +112,23 @@ class BackupRestoreTest(unittest.TestCase):
             _write(os.path.join(self.a.root, "logs", "artexnx.log"), "old log")
             return cid
 
+    def test_captures_left_out_unless_asked(self):
+        """0.48.0: pcap / TLS key files under targets/ are big and sensitive;
+        a backup skips them unless include_captures."""
+        cid = self._populate_a()
+        scans = os.path.join(self.a.data, "targets", cid, "tasks", self.tid, "scans")
+        for n in ("abc.pcap", "abc.keys", "abc.dsb.pcapng"):
+            _write(os.path.join(scans, n), "capture")
+        with self.a.active() as cfg:
+            for inc in (False, True):
+                info = backup.create_backup(cfg, label=f"cap{int(inc)}", include_captures=inc)
+                with tarfile.open(os.path.join(backup.backups_dir(cfg), info["name"])) as t:
+                    names = t.getnames()
+                caps = [n for n in names if n.endswith((".pcap", ".keys", ".pcapng"))]
+                self.assertEqual(len(caps), 3 if inc else 0, caps)
+                self.assertTrue(any(n.endswith("001_nmap_acme.test.txt") for n in names))
+                self.assertEqual(info.get("include_captures"), inc)
+
     def test_roundtrip_into_other_instance(self):
         cid = self._populate_a()
         with self.a.active() as cfg:

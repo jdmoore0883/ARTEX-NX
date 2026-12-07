@@ -62,6 +62,14 @@ Flask UI: targets CRUD + tasks + findings + reports + playbooks + logs + Setting
   (`a.fd-link`, click delegated in `BASE`). Status dropdown PATCHes the API and
   syncs `[data-fid-status]` elements. All tool/model text goes through `_esc` /
   `_highlight` (escape per segment, then `<mark>`).
+  **Packet capture block** (0.49.0): `_capture_html()` at the end of
+  `_command_html` (so the popup, full page and lazy-loaded commands all get it)
+  over `svc_trace_capture()` (status message, files on disk via
+  `_capture_paths`: bare names, realpath under the task's scans/). Downloads
+  `/trace/<id>/capture/<pcap|keys|pcapng>` (`svc_capture_file`, send_file
+  attachment); packet list `/trace/<id>/packets/view?page=` (`svc_trace_packets`
+  → harness/pcaplist.py, 100 per page, server-side), loaded by JS `fdPackets`.
+  API: `/traces/{id}/capture[/{kind}]`, `/traces/{id}/packets`.
 - **Reports** tab lists saved reports grouped by target → task (`report_file` route
   serves them, path-guarded). Report HTML/PDF open in a new tab (`target=_blank`);
   PDF/MD download. Renderer/template details: `.claude/rules/reports.md`.
@@ -110,6 +118,12 @@ Flask UI: targets CRUD + tasks + findings + reports + playbooks + logs + Setting
 - **Repeat guard** (`svc_set_repeat_window`, route `settings_repeat`, form in the
   Settings → Tasks card; API `PATCH /settings/repeat-guard`): uisettings
   `repeat_window_minutes`; engine side in harness/CLAUDE.md.
+- **Packet capture** (`svc_capture_settings` / `svc_set_capture_settings`, route
+  `settings_capture`, form in the Settings → Tasks card; API `GET|PATCH
+  /settings/capture`, the GET also asks the agent's `/health`): uisettings
+  `capture_pcaps` / `pcap_cap_mb`. Export (target list "captures" checkbox,
+  `?include_captures=`) and backup ("include captures") leave captures out by
+  default.
 - **Paging** (any list that can grow): generic pager in `BASE` (`pgApply` /
   `pgInit`). Tag the `<table>`/`<ul>` with `_pg("<key>", "<noun>")` and put
   `_pg_ctl("<key>")` in the card `<h2>`; page size is saved per key in

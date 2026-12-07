@@ -29,12 +29,19 @@ Config via environment (see install.sh / artexnx-agent.env):
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
 import shlex
 import shutil
+import signal
+import struct
 import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -58,6 +65,13 @@ BIND = os.environ.get("ARTEXNX_AGENT_BIND", "0.0.0.0")
 PORT = int(os.environ.get("ARTEXNX_AGENT_PORT", "8799"))
 ALLOW_BASH = os.environ.get("ARTEXNX_ALLOW_BASH", "0") == "1"
 TIMEOUT = int(os.environ.get("ARTEXNX_TOOL_TIMEOUT", "900"))
+STDOUT_CAP = 400_000                 # bytes of a command's stdout returned
+STDERR_CAP = 50_000
+KILL_GRACE = 5                       # seconds between SIGTERM and SIGKILL
+# Per-command packet capture (0.48.0): each tool runs in its own network
+# namespace via pasta (package `passt`), unprivileged. "0" turns it off here.
+CAPTURE_ON = os.environ.get("ARTEXNX_CAPTURE", "1") != "0"
+PCAP_MAX_MB = int(os.environ.get("ARTEXNX_PCAP_MAX_MB", "200"))
 # ffuf's default wordlist: ARTEXNX_WORDLIST if that file exists, else the first
 # existing candidate. Hosts without the seclists package (it is Kali-only) get the
 # pinned copy tool-agent/install-tools.sh downloads. Resolved per call, because
@@ -639,52 +653,383 @@ def _host_port(target: str, default_port: int = 443) -> tuple[str, int]:
     return host, port
 
 
-def _fetch_tls_cert(host: str, port: int) -> dict:
+# --------------------------------------------------------------------------- #
+#  Running a command (0.48.0): own process group, capped streaming reads, and
+#  the WHOLE group killed on timeout and after exit, so tool sub-processes
+#  (sqlmap, nuclei workers, nmap scripts) never keep hitting the target.
+# --------------------------------------------------------------------------- #
+def _reader(stream, cap: int, out: dict) -> None:
+    buf, dropped = bytearray(), 0
+    try:
+        for chunk in iter(lambda: stream.read(65536), b""):
+            room = cap - len(buf)
+            if room > 0:
+                buf += chunk[:room]
+            dropped += max(0, len(chunk) - max(room, 0))
+    except (OSError, ValueError):
+        pass
+    out["data"], out["dropped"] = bytes(buf), dropped
+
+
+def _killpg(pgid: int, sig: int) -> None:
+    try:
+        os.killpg(pgid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _exec(argv: list, timeout: int | None = None, env: dict | None = None,
+          stdin_data: bytes | None = None, stdout_cap: int = STDOUT_CAP,
+          stderr_cap: int = STDERR_CAP) -> dict:
+    """Run argv in a new session. stdout/stderr are read as they come and capped
+    (the rest is counted, not kept); output is decoded with errors="replace".
+    On timeout the whole process group gets SIGTERM, then SIGKILL; after a normal
+    exit, leftovers in the group are killed too. Partial output is returned."""
+    timeout = TIMEOUT if timeout is None else timeout
+    start = time.time()
+    proc = subprocess.Popen(argv, stdin=subprocess.PIPE if stdin_data is not None
+                            else subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, env=env, start_new_session=True)
+    o, e = {}, {}
+    ts = [threading.Thread(target=_reader, args=(proc.stdout, stdout_cap, o), daemon=True),
+          threading.Thread(target=_reader, args=(proc.stderr, stderr_cap, e), daemon=True)]
+    for t in ts:
+        t.start()
+    if stdin_data is not None:
+        try:
+            proc.stdin.write(stdin_data)
+            proc.stdin.close()
+        except OSError:
+            pass
+    timed_out = False
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _killpg(proc.pid, signal.SIGTERM)
+        try:
+            proc.wait(timeout=KILL_GRACE)
+        except subprocess.TimeoutExpired:
+            _killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+    # leftovers: background children the tool started and didn't reap
+    _killpg(proc.pid, signal.SIGTERM)
+    for t in ts:
+        t.join(KILL_GRACE)
+    if any(t.is_alive() for t in ts):
+        _killpg(proc.pid, signal.SIGKILL)
+        for t in ts:
+            t.join(2)
+    return {"stdout": o.get("data", b"").decode("utf-8", "replace"),
+            "stderr": e.get("data", b"").decode("utf-8", "replace"),
+            "stdout_dropped": o.get("dropped", 0), "stderr_dropped": e.get("dropped", 0),
+            "exit_code": proc.returncode if not timed_out else -1,
+            "timed_out": timed_out, "duration_ms": int((time.time() - start) * 1000)}
+
+
+# --------------------------------------------------------------------------- #
+#  Per-command packet capture (0.48.0). pasta runs the tool in its own user +
+#  network namespace and writes that namespace's traffic to a pipe; _PcapCapper
+#  keeps whole packets up to the cap and only counts the rest.
+# --------------------------------------------------------------------------- #
+_PCAP_PROBE: dict = {}
+_PCAP_MAXREC = 262_144 + 64          # snaplen bound; bigger = corrupt stream
+# --no-map-gw: by default pasta maps the gateway address to the tools host's own
+# loopback, so a scan of an in-scope router would silently hit this host.
+# No port forwarding either (-t/-u/-T/-U none): that would bypass the capture.
+PASTA_NET_OPTS = ["--no-map-gw", "-t", "none", "-u", "none", "-T", "none", "-U", "none"]
+PASTA_NOISE = ("No routable interface for IPv", "Saving packet capture to ",
+               "Couldn't get any nameserver address")
+
+
+def capture_status() -> dict:
+    """{available, reason}: probed once (a no-op command inside pasta)."""
+    if _PCAP_PROBE:
+        return dict(_PCAP_PROBE)
+    if not CAPTURE_ON:
+        _PCAP_PROBE.update(available=False, reason="disabled on this agent (ARTEXNX_CAPTURE=0)")
+    elif not shutil.which("pasta"):
+        _PCAP_PROBE.update(available=False, reason="pasta not installed (package passt)")
+    elif not shutil.which("unshare"):
+        _PCAP_PROBE.update(available=False, reason="unshare not installed (util-linux)")
+    else:
+        try:
+            r = subprocess.run(["pasta", "--config-net", "-q", "-f", *PASTA_NET_OPTS,
+                                "--", "true"],
+                               capture_output=True, timeout=15, check=False)
+            ok = r.returncode == 0
+            _PCAP_PROBE.update(available=ok, reason="" if ok else
+                               "pasta failed: " + (r.stderr.decode("utf-8", "replace")
+                                                   .strip()[:300] or f"exit {r.returncode}")
+                               + " (are unprivileged user namespaces allowed? on Ubuntu"
+                               " 23.10+ see kernel.apparmor_restrict_unprivileged_userns"
+                               " and the passt AppArmor profile)")
+        except (OSError, subprocess.TimeoutExpired) as ex:
+            _PCAP_PROBE.update(available=False, reason=f"pasta failed: {ex}")
+    return dict(_PCAP_PROBE)
+
+
+class _PcapCapper(threading.Thread):
+    """Reads a pcap stream from `src` (a FIFO), writes whole packets to `dst`
+    until `cap` bytes, then keeps reading and counting. Totals cover everything
+    that passed, so truncation is measured exactly."""
+
+    def __init__(self, src: str, dst: str, cap: int):
+        super().__init__(daemon=True)
+        self.src, self.dst, self.cap = src, dst, cap
+        self.bytes_total = self.packets_total = 0
+        self.bytes_kept = self.packets_kept = 0
+        self.truncated = self.corrupt = False
+        self.opened = threading.Event()
+
+    def run(self):
+        try:
+            with open(self.src, "rb") as f, open(self.dst, "wb") as out:
+                self.opened.set()
+                self._copy(f, out)
+        except OSError:
+            self.corrupt = True
+        finally:
+            self.opened.set()
+
+    def _copy(self, f, out):
+        hdr = f.read(24)
+        if len(hdr) < 24:
+            self.corrupt = bool(hdr)
+            return
+        magic = struct.unpack("<I", hdr[:4])[0]
+        endian = "<" if magic in (0xA1B2C3D4, 0xA1B23C4D) else ">"
+        out.write(hdr)
+        self.bytes_total = self.bytes_kept = 24
+        while True:
+            rh = f.read(16)
+            if len(rh) < 16:
+                return
+            incl = struct.unpack(endian + "IIII", rh)[2]
+            if incl > _PCAP_MAXREC:            # not a pcap stream any more: drain only
+                self.corrupt = True
+                self.bytes_total += 16
+                for chunk in iter(lambda: f.read(65536), b""):
+                    self.bytes_total += len(chunk)
+                return
+            body = f.read(incl)
+            n = 16 + len(body)
+            self.bytes_total += n
+            self.packets_total += 1
+            if not self.truncated and self.bytes_kept + n <= self.cap:
+                out.write(rh + body)
+                self.bytes_kept += n
+                self.packets_kept += 1
+            else:
+                self.truncated = True
+
+
+def _cap_bytes(req: dict | None) -> int:
+    try:
+        mb = int((req or {}).get("cap_mb", 50))
+    except (TypeError, ValueError):
+        mb = 50
+    return max(1, min(mb, PCAP_MAX_MB)) * 1024 * 1024
+
+
+class _Capture:
+    """One run's capture: a private temp dir, the pasta-wrapped argv, the env
+    with SSLKEYLOGFILE, and the files + stats afterwards."""
+
+    def __init__(self, req: dict | None):
+        self.cap = _cap_bytes(req)
+        self.dir = tempfile.mkdtemp(prefix="artexnx-run-")
+        os.chmod(self.dir, 0o700)
+        self.fifo = os.path.join(self.dir, "pcap.fifo")
+        os.mkfifo(self.fifo, 0o600)
+        self.pcap = os.path.join(self.dir, "capture.pcap")
+        self.keys = os.path.join(self.dir, "tls-keys.log")
+        self.dsb = os.path.join(self.dir, "capture-keys.pcapng")
+        self.resolv = os.path.join(self.dir, "resolv.conf")
+        with open(self.resolv, "w") as fh:
+            fh.write("nameserver 169.254.1.1\n")
+        self.capper = _PcapCapper(self.fifo, self.pcap, self.cap)
+        self.capper.start()
+
+    def wrap(self, argv: list) -> tuple[list, dict]:
+        # DNS goes through the captured interface to pasta's forwarder via a
+        # private resolv.conf bind-mounted in a mount namespace.
+        wrapped = ["pasta", "--config-net", "-q", "-f", "-l", os.path.join(self.dir, "pasta.log"),
+                   "-p", self.fifo, "--dns-forward", "169.254.1.1", *PASTA_NET_OPTS, "--",
+                   "unshare", "-m", "sh", "-c",
+                   'mount --bind "$0" /etc/resolv.conf 2>/dev/null; exec "$@"',
+                   self.resolv, *argv]
+        env = {**os.environ, "SSLKEYLOGFILE": self.keys}
+        return wrapped, env
+
+    def finish(self) -> dict:
+        if not self.capper.opened.wait(0.1):     # pasta never opened the pipe
+            try:
+                fd = os.open(self.fifo, os.O_WRONLY | os.O_NONBLOCK)
+                os.close(fd)
+            except OSError:
+                pass
+        self.capper.join(30)
+        c = self.capper
+        info = {"status": "captured" if c.bytes_total else "failed",
+                "reason": "" if c.bytes_total else "no packets were captured",
+                "bytes_total": c.bytes_total, "packets_total": c.packets_total,
+                "bytes_kept": c.bytes_kept, "packets_kept": c.packets_kept,
+                "truncated": c.truncated, "corrupt": c.corrupt, "cap_bytes": self.cap,
+                "keys_bytes": 0, "dsb_bytes": 0, "files": []}
+        if c.bytes_kept:
+            info["files"].append("capture.pcap")
+        if os.path.isfile(self.keys) and os.path.getsize(self.keys):
+            info["keys_bytes"] = os.path.getsize(self.keys)
+            info["files"].append("tls-keys.log")
+            if c.bytes_kept and shutil.which("editcap"):
+                r = _exec(["editcap", "--inject-secrets", f"tls,{self.keys}", self.pcap,
+                           self.dsb], timeout=120)
+                if r["exit_code"] == 0 and os.path.isfile(self.dsb):
+                    info["dsb_bytes"] = os.path.getsize(self.dsb)
+                    info["files"].append("capture-keys.pcapng")
+        return info
+
+    def path(self, name: str) -> str:
+        return {"capture.pcap": self.pcap, "tls-keys.log": self.keys,
+                "capture-keys.pcapng": self.dsb}[name]
+
+    def cleanup(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+def _strip_pasta_noise(stderr: str) -> str:
+    return "\n".join(ln for ln in stderr.split("\n")
+                     if not ln.startswith(PASTA_NOISE)).lstrip("\n")
+
+
+class RunCtx:
+    """One /run request's capture context. The capture is created lazily, on
+    the first command that actually runs, so refusals produce no capture."""
+
+    def __init__(self, req: dict | None = None):
+        self.req = req if isinstance(req, dict) else {}
+        self.cap: _Capture | None = None
+        self.info: dict | None = None
+        self.bundle_dir: str | None = None
+        if not self.req.get("enabled"):
+            if self.req:
+                self.info = {"status": "disabled", "reason": "capture is off in Settings"}
+            return
+        st = capture_status()
+        if not st["available"]:
+            self.info = {"status": "unavailable", "reason": st["reason"]}
+
+    @property
+    def wanted(self) -> bool:
+        return bool(self.req.get("enabled")) and self.info is None
+
+    def capture(self) -> _Capture | None:
+        if self.cap is None and self.wanted:
+            try:
+                self.cap = _Capture(self.req)
+            except OSError as ex:
+                self.info = {"status": "failed", "reason": f"capture setup failed: {ex}"}
+        return self.cap
+
+    def finish(self) -> dict | None:
+        if self.cap is not None:
+            self.info = self.cap.finish()
+        elif self.wanted:
+            self.info = {"status": "failed", "reason": "no command was run"}
+        return self.info
+
+    def cleanup(self):
+        if self.cap is not None:
+            self.cap.cleanup()
+        if self.bundle_dir:
+            shutil.rmtree(self.bundle_dir, ignore_errors=True)
+
+
+def _run(argv: list, ctx: RunCtx | None, timeout: int | None = None,
+         stdin_data: bytes | None = None, stdout_cap: int = STDOUT_CAP) -> dict:
+    """_exec, inside pasta when this request is capturing."""
+    cap = ctx.capture() if ctx is not None else None
+    if cap is None:
+        return _exec(argv, timeout, stdin_data=stdin_data, stdout_cap=stdout_cap)
+    wrapped, env = cap.wrap(argv)
+    r = _exec(wrapped, timeout, env=env, stdin_data=stdin_data, stdout_cap=stdout_cap)
+    r["stderr"] = _strip_pasta_noise(r["stderr"])
+    return r
+
+
+def _fail(error: str, argv: list | None = None, exit_code: int = -1, **extra) -> dict:
+    return {"ok": False, "error": error, "argv": argv or [], "stdout": "", "stderr": "",
+            "exit_code": exit_code, "duration_ms": 0, **extra}
+
+
+def _timeout_result(r: dict, argv: list, timeout: int) -> dict:
+    """A timed-out run: ok=False, but the partial output is kept (0.48.0)."""
+    return {"ok": False, "error": f"timeout after {timeout}s (process group killed)",
+            "argv": argv, "stdout": r["stdout"], "stderr": r["stderr"],
+            "exit_code": -1, "duration_ms": r["duration_ms"], "timed_out": True}
+
+
+def _fetch_tls_cert(host: str, port: int, ctx: RunCtx | None = None) -> dict:
     """Fetch the server's leaf certificate and parse it, without a shell.
 
     Two vetted argv invocations (no shell, no interpolation of untrusted text into
     a command string): `openssl s_client` to capture the PEM, then `openssl x509`
-    fed that PEM on stdin. Empty stdin ("") gives s_client an immediate EOF so it
-    doesn't hang waiting for request data after the handshake.
+    fed that PEM on stdin. Empty stdin gives s_client an immediate EOF so it
+    doesn't hang waiting for request data after the handshake. Only s_client
+    touches the network, so only it runs inside the capture.
     """
-    start = time.time()
-    s_argv = ["openssl", "s_client", "-connect", f"{host}:{port}",
-              "-servername", host]
-    def dur() -> int:
-        return int((time.time() - start) * 1000)
-    try:
-        s = subprocess.run(s_argv, input="", capture_output=True, text=True,
-                           timeout=min(TIMEOUT, 60), check=False)
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "error": f"tls handshake timeout to {host}:{port}",
-                "argv": s_argv, "stdout": "", "stderr": "", "exit_code": -1,
-                "duration_ms": dur()}
+    s_argv = ["openssl", "s_client", "-connect", f"{host}:{port}", "-servername", host]
+    s = _run(s_argv, ctx, timeout=min(TIMEOUT, 60), stdin_data=b"")
+    if s["timed_out"]:
+        out = _timeout_result(s, s_argv, min(TIMEOUT, 60))
+        out["error"] = f"tls handshake timeout to {host}:{port}"
+        return out
     m = re.search(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----",
-                  s.stdout, re.DOTALL)
+                  s["stdout"], re.DOTALL)
     if not m:
-        detail = ((s.stderr or s.stdout).strip() or "no certificate")[:500]
+        detail = ((s["stderr"] or s["stdout"]).strip() or "no certificate")[:500]
         return {"ok": False, "error": f"no certificate from {host}:{port}: {detail}",
-                "argv": s_argv, "stdout": s.stdout[:4000], "stderr": s.stderr[:4000],
-                "exit_code": s.returncode, "duration_ms": dur()}
+                "argv": s_argv, "stdout": s["stdout"][:4000], "stderr": s["stderr"][:4000],
+                "exit_code": s["exit_code"], "duration_ms": s["duration_ms"]}
     x_argv = ["openssl", "x509", "-noout", "-subject", "-issuer", "-dates",
               "-ext", "subjectAltName"]
-    try:
-        x = subprocess.run(x_argv, input=m.group(0), capture_output=True, text=True,
-                           timeout=30, check=False)
-    except subprocess.TimeoutExpired:
+    x = _exec(x_argv, 30, stdin_data=m.group(0).encode())
+    dur = s["duration_ms"] + x["duration_ms"]
+    if x["timed_out"]:
         return {"ok": False, "error": "openssl x509 parse timeout", "argv": x_argv,
-                "stdout": "", "stderr": "", "exit_code": -1, "duration_ms": dur()}
-    return {"ok": True, "argv": [*s_argv, "|", *x_argv],
-            "stdout": x.stdout[:400000], "stderr": x.stderr[:50000],
-            "exit_code": x.returncode, "duration_ms": dur(), "error": ""}
+                "stdout": "", "stderr": "", "exit_code": -1, "duration_ms": dur}
+    return {"ok": True, "argv": [*s_argv, "|", *x_argv], "stdout": x["stdout"],
+            "stderr": x["stderr"], "exit_code": x["exit_code"], "duration_ms": dur,
+            "error": ""}
 
 
-def run_tool(tool: str, args: dict) -> dict:
+def _api_probe_captured(target: str, ctx: RunCtx) -> dict:
+    """api-probe is in-process urllib; to capture it, run this same file as a
+    child (`--internal-api-probe <target>`) inside pasta and read its JSON."""
+    argv = [sys.executable, os.path.abspath(__file__), "--internal-api-probe", target]
+    r = _run(argv, ctx, stdout_cap=8_000_000)
+    if r["timed_out"]:
+        return _timeout_result(r, ["api-probe", target], TIMEOUT)
+    try:
+        out = json.loads(r["stdout"])
+        if not isinstance(out, dict):
+            raise ValueError("not an object")
+        return out
+    except ValueError:
+        return {"ok": False, "error": "api-probe child failed: "
+                + (r["stderr"].strip()[-500:] or f"exit {r['exit_code']}"),
+                "argv": ["api-probe", target], "stdout": "", "stderr": r["stderr"][-4000:],
+                "exit_code": r["exit_code"], "duration_ms": r["duration_ms"]}
+
+
+def run_tool(tool: str, args: dict, ctx: RunCtx | None = None) -> dict:
     if tool == "api-probe":
         target = str(args.get("target", "")).strip()
         if not target:
-            return {"ok": False, "error": "missing target", "argv": [], "stdout": "",
-                    "stderr": "", "exit_code": -1, "duration_ms": 0}
+            return _fail("missing target")
+        if ctx is not None and ctx.wanted:
+            return _api_probe_captured(target, ctx)
         return _api_probe(target)
     if tool == "tls-cert":
         host, port = _host_port(str(args.get("target", "")), 443)
@@ -692,43 +1037,65 @@ def run_tool(tool: str, args: dict) -> dict:
         if isinstance(raw_port, (int, str)) and str(raw_port).isdigit():
             port = int(raw_port)
         if not host:
-            return {"ok": False, "error": "missing target", "argv": [], "stdout": "",
-                    "stderr": "", "exit_code": -1, "duration_ms": 0}
+            return _fail("missing target")
         if shutil.which("openssl") is None:
-            return {"ok": False, "error": "openssl not installed on this host",
-                    "argv": ["openssl"], "stdout": "", "stderr": "", "exit_code": 127,
-                    "duration_ms": 0}
-        return _fetch_tls_cert(host, port)
+            return _fail("openssl not installed on this host", ["openssl"], 127)
+        return _fetch_tls_cert(host, port, ctx)
 
     try:
         argv, traffic_spec = build_argv(tool, args)
     except (PermissionError, ValueError) as e:
-        return {"ok": False, "error": str(e), "argv": [], "stdout": "",
-                "stderr": "", "exit_code": -1, "duration_ms": 0}
+        return _fail(str(e))
 
     binary = argv[0]
     if binary != "bash" and shutil.which(binary) is None:
-        return {"ok": False, "error": f"{binary} not installed on this host",
-                "argv": argv, "stdout": "", "stderr": "", "exit_code": 127,
-                "duration_ms": 0}
+        return _fail(f"{binary} not installed on this host", argv, 127)
 
-    start = time.time()
+    r = _run(argv, ctx)
+    if r["timed_out"]:
+        return _timeout_result(r, argv, TIMEOUT)
+    result = {"ok": True, "argv": argv, "stdout": r["stdout"], "stderr": r["stderr"],
+              "exit_code": r["exit_code"], "duration_ms": r["duration_ms"], "error": ""}
+    if r["stdout_dropped"]:
+        result["stdout_dropped"] = r["stdout_dropped"]
+    if traffic_spec is not None:
+        result["traffic"] = parse_curl_evidence(r["stdout"], traffic_spec)
+    return result
+
+
+def execute(tool: str, args: dict, capture_req: dict | None = None) -> tuple[dict, RunCtx]:
+    """run_tool + capture bookkeeping. The caller must call ctx.cleanup()."""
+    ctx = RunCtx(capture_req)
     try:
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT,
-                              check=False)   # tool exit code is reported, not raised
-        dur = int((time.time() - start) * 1000)
-        result = {
-            "ok": True, "argv": argv, "stdout": proc.stdout[:400000],
-            "stderr": proc.stderr[:50000], "exit_code": proc.returncode,
-            "duration_ms": dur, "error": "",
-        }
-        if traffic_spec is not None:
-            result["traffic"] = parse_curl_evidence(proc.stdout, traffic_spec)
-        return result
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "error": f"timeout after {TIMEOUT}s", "argv": argv,
-                "stdout": "", "stderr": "", "exit_code": -1,
-                "duration_ms": int((time.time() - start) * 1000)}
+        result = run_tool(tool, args, ctx)
+    except Exception as ex:  # noqa: BLE001 - a crash is a result, not a dead request
+        result = _fail(f"agent error: {type(ex).__name__}: {ex}")
+    info = ctx.finish()
+    if info is not None:
+        result["capture"] = info
+    return result, ctx
+
+
+TAR_MEMBERS = ("result.json", "capture.pcap", "tls-keys.log", "capture-keys.pcapng")
+
+
+def build_bundle(result: dict, ctx: RunCtx, compress: bool = False) -> str:
+    """Write the tar result bundle (result.json first, then the capture files)
+    into a temp file and return its path. Caller deletes it (ctx.cleanup() does
+    when there's a capture dir)."""
+    base = ctx.cap.dir if ctx.cap is not None else tempfile.mkdtemp(prefix="artexnx-run-")
+    if ctx.cap is None:
+        ctx.bundle_dir = base
+    path = os.path.join(base, "bundle.tar")
+    data = json.dumps(result).encode()
+    with tarfile.open(path, "w:gz" if compress else "w") as tar:
+        ti = tarfile.TarInfo("result.json")
+        ti.size, ti.mtime, ti.mode = len(data), int(time.time()), 0o600
+        tar.addfile(ti, io.BytesIO(data))
+        for name in (result.get("capture") or {}).get("files", []):
+            if ctx.cap is not None and name in TAR_MEMBERS[1:]:
+                tar.add(ctx.cap.path(name), arcname=name, recursive=False)
+    return path
 
 
 AVAILABLE_TOOLS = ["nmap", "httpx", "nuclei", "katana", "ffuf", "dalfox",
@@ -767,8 +1134,11 @@ class Handler(BaseHTTPRequestHandler):
                          or t == "api-probe"
                          or (t == "tls-cert" and shutil.which("openssl"))
                          or shutil.which(t)]
+            cap = capture_status()
             return self._send(200, {"ok": True, "version": VERSION, "tools": installed,
-                                    "bash_enabled": ALLOW_BASH})
+                                    "bash_enabled": ALLOW_BASH,
+                                    "capture": {**cap, "max_mb": PCAP_MAX_MB},
+                                    "bundle": True})
         self._send(404, {"error": "not found"})
 
     def do_POST(self):
@@ -787,18 +1157,64 @@ class Handler(BaseHTTPRequestHandler):
         if len(args_s) > 2000:
             args_s = args_s[:2000] + "...(truncated)"
         print(f"[tool-agent] run {tool} {args_s}", flush=True)
-        result = run_tool(tool, args)
-        if not result.get("ok"):
-            # Refusals (bash disabled, deny rule, not allowlisted, not installed,
-            # timeout) never reach a process, so say so next to the request.
-            print(f"[tool-agent] refused/failed {tool}: {result.get('error', '')} "
-                  f"args={args_s}", flush=True)
-        self._send(200, result)
+        capture_req = body.get("capture") if isinstance(body.get("capture"), dict) else None
+        wants_tar = "application/x-tar" in self.headers.get("Accept", "")
+        if not wants_tar:
+            capture_req = None   # an old harness can't receive files: don't capture
+        result, ctx = execute(tool, args, capture_req)
+        try:
+            if not result.get("ok"):
+                # Refusals (bash disabled, deny rule, not allowlisted, not installed,
+                # timeout) never reach a process, so say so next to the request.
+                print(f"[tool-agent] refused/failed {tool}: {result.get('error', '')} "
+                      f"args={args_s}", flush=True)
+            if wants_tar:
+                self._send_bundle(result, ctx, bool((capture_req or {}).get("compress")))
+            else:
+                self._send(200, result)
+        finally:
+            ctx.cleanup()
+
+    def _send_bundle(self, result: dict, ctx: RunCtx, compress: bool):
+        """The tar result bundle (0.48.0): result.json, then the raw capture
+        files. No base64, and the agent pushes it on the reply it already sends."""
+        path = build_bundle(result, ctx, compress)
+        size = os.path.getsize(path)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-tar")
+        self.send_header("Content-Length", str(size))
+        self.end_headers()
+        with open(path, "rb") as fh:
+            shutil.copyfileobj(fh, self.wfile, 1 << 20)
+
+
+def _sweep_stale_runs() -> None:
+    """Remove capture dirs a killed agent left behind (own, older than the tool
+    timeout + 1 h, so another agent's live run is never touched)."""
+    tmp, cutoff = tempfile.gettempdir(), time.time() - TIMEOUT - 3600
+    try:
+        names = os.listdir(tmp)
+    except OSError:
+        return
+    for n in names:
+        p = os.path.join(tmp, n)
+        try:
+            st = os.lstat(p)
+            if (n.startswith("artexnx-run-") and os.path.isdir(p) and not os.path.islink(p)
+                    and st.st_uid == os.getuid() and st.st_mtime < cutoff):
+                shutil.rmtree(p, ignore_errors=True)
+        except OSError:
+            pass
 
 
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--internal-api-probe":
+        # child mode for a captured api-probe (see _api_probe_captured)
+        print(json.dumps(_api_probe(sys.argv[2])), flush=True)
+        return
     if not TOKEN:
         raise SystemExit("ARTEXNX_AGENT_TOKEN is required (see install.sh)")
+    _sweep_stale_runs()
     srv = ThreadingHTTPServer((BIND, PORT), Handler)
     print(f"[tool-agent] listening on {BIND}:{PORT}  bash={'on' if ALLOW_BASH else 'off'}",
           flush=True)

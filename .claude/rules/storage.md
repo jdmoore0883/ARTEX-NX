@@ -22,6 +22,15 @@ target-level `uploads/` + `export/`, and PER-TASK `tasks/<tid>/{scans,evidence,r
   `(data, extract_dir, task_folders)`; `install_task_files` copies per-task files
   to the remapped task folders, `install_uploads` restores the logo.
 
+# Packet captures (0.48.0)
+
+`storage.save_capture()` moves a run's received files into the task's `scans/`
+as `<trace_id>.pcap` / `.keys` / `.dsb.pcapng` (mode 600: the keys decrypt
+TLS). The `pcap_captures` row (stats + file names) is the link; it travels in
+`task.json` and import keeps it (file names are not remapped). Exports and
+backups SKIP `storage.is_capture_file()` files unless `include_captures`
+(WebUI checkbox, API flag, backup CLI `--captures`); the rows always go.
+
 # Whole-instance backup / restore (0.32)
 
 `harness/backup.py` (CLI `scripts/artexnx-backup.py`, WebUI Settings card, API

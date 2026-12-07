@@ -30,6 +30,9 @@ playbooks.py      Pack engine (load/parse/write packs, normalization, rule match
                   arg templating, fingerprint, seeding, promotion).
 learning.py       Candidate promotion/dismiss + guardrailed auto-promotion (auto mode).
 playbooks_default/  Shipped default packs, SEEDED into the data-dir playbooks/.
+pcaplist.py       Shallow packet list of a pcap (0.49.0): Ethernet/SLL/raw IP, IPv4/6,
+                  TCP/UDP/ICMP/ARP headers, protocol from ports; no payload decoding.
+                  packet_page() skips records before the page; never raises on bad data.
 evidence.py       Locate a finding's evidence quote in tool output (whole quote, then
                   per line, case-insensitive): engine finding links + WebUI highlights.
 orchestrator.py   Engine: the loop. run_task / run_worker / run_retester. The only
@@ -67,6 +70,14 @@ updater.py        WebUI side of self-update: GitHub branch/VERSION check, reques
   tests/test_finding_links.py (`STUB_WORKER_TURNS` scripts the stub per turn).
 - `traces.scan_file` (0.47.0) = the task's `scans/` file with the full output (DB
   keeps 200 KB). Findings table queries: `Graph.query_findings` / `finding_facets`.
+- `pcap_captures` (0.48.0) = one row per traced run that got a capture report
+  (captured / unavailable / failed / disabled) with true + kept sizes, for
+  analytics; files `<trace_id>.pcap|.keys|.dsb.pcapng` in `scans/`
+  (`storage.save_capture`). `Engine._dispatcher` passes uisettings
+  `capture_pcaps` / `pcap_cap_mb` to `ToolDispatcher(capture=)`; the client
+  asks the agent for a tar result bundle (`tools.read_bundle`) and
+  `_exec_tool` → `_store_capture` saves it and ALWAYS `result.release()`s the
+  temp dir. A timed-out run shows the model its partial output.
 - A "target/engagement" in the UI == a `company` with scope + assets.
 
 ## Scope exclusions & tool suitability (0.13)

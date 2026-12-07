@@ -24,6 +24,29 @@ recommended deployment and the one documented first below. A split deployment
 | **logrotate** | daily rotation + compression of the app log | installer runs `apt install logrotate` |
 | **WeasyPrint** (optional) | PDF report export | installer runs `apt install weasyprint` (wkhtmltopdf only where WeasyPrint is not packaged; headless Chromium also works) |
 | scanner toolchain (nmap, httpx, nuclei, ffuf, sqlmap, …) | the worker's tools | `tool-agent/install-tools.sh` (sources: `tool-agent/tool-packages.conf`) |
+| **passt** (`pasta`) + **wireshark-common** (`editcap`) | per-command packet capture (0.48.0) | installed with the toolchain; needs unprivileged user namespaces (on by default on Debian, Ubuntu, Kali) |
+
+### Packet capture on the tools host
+
+Each command runs in its own unprivileged network namespace (`pasta`, from the
+`passt` package) and its traffic comes back to the main server with the
+result: a pcap, the TLS session keys, and a copy with the keys built in. The
+agent stays a normal user. Check it as the agent's user with
+`pasta --config-net -- true`; the agent's `/health` reports `capture`. Turn it
+off on one agent with `ARTEXNX_CAPTURE=0`; cap what the agent will keep per
+command with `ARTEXNX_PCAP_MAX_MB` (default 200). In Settings, the operator sets
+on/off and the per-command cap (default 50 MB).
+
+Inside the namespace the tool sees uid 0, so nmap uses SYN scans by default.
+pasta re-originates each connection from the tools host, so the pcap shows the
+tool's side of the traffic (TTLs, sequence numbers and spoofing options differ
+from the wire), and a connect scan (`-sT`) reports closed ports as filtered.
+A tools host can't target its own IP from inside the namespace.
+
+If `/health` says capture is unavailable, the reason is in it. On Ubuntu 23.10+
+unprivileged user namespaces are restricted by AppArmor
+(`kernel.apparmor_restrict_unprivileged_userns`); the `passt` package ships a
+profile that allows pasta. Commands still run without a capture.
 
 ### Debian and other non-Kali hosts
 

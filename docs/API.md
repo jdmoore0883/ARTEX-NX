@@ -77,6 +77,10 @@ curl -s $AUTH $API/findings/$FID
 curl -s $AUTH -X PATCH -H 'Content-Type: application/json' \
   -d '{"status":"verified"}' $API/findings/$FID
 curl -s $AUTH -o output.txt $API/traces/$TRACE_ID/output
+# packet capture of that command (0.49.0): stats, a page of the packet list, files
+curl -s $AUTH $API/traces/$TRACE_ID/capture
+curl -s $AUTH "$API/traces/$TRACE_ID/packets?page=1&per_page=100"
+curl -s $AUTH -OJ $API/traces/$TRACE_ID/capture/pcap     # also: keys, pcapng
 
 # bounty import: list programs (background job), export two, create a target
 JOB=$(curl -s $AUTH -H 'Content-Type: application/json' -d '{}' \
@@ -126,12 +130,14 @@ curl -s $AUTH -H 'Content-Type: application/json' \
   -d '{"ref":"main","run_at":"2026-12-01T02:00:00Z"}' $API/updates/apply
 ```
 
+`GET /targets/{cid}/export?include_captures=true` adds the packet captures to a target export (left out by default).
+
 ### Backup endpoints
 
 | Endpoint | Does |
 |---|---|
 | `GET /backups` | list stored whole-instance backups (+ `backups_dir`) |
-| `POST /backups` | `{"include_logs": false, "label": "before-upgrade"}` → create one (201) |
+| `POST /backups` | `{"include_logs": false, "include_captures": false, "label": "before-upgrade"}` → create one (201). Packet captures (pcap + TLS keys) are left out unless `include_captures` |
 | `GET /backups/{name}` | download the archive |
 | `POST /backups/upload` | multipart `backup` → store + verify an archive (not applied) |
 | `POST /backups/{name}/restore` | `{"confirm": true, "restore_connection": false}` → REPLACE all data; 409 while tasks are queued/running or for a newer-version backup. Returns what was restored + the `safety_backup` name |
@@ -162,6 +168,8 @@ curl -s $AUTH -OJ $API/backups/artexnx-backup-20261129-020000-nightly.tar.gz
 | `GET /approvals` | every pending tool call across tasks (`task_id`, `tool`, `args`, `source`) |
 | `GET /tasks/{tid}/approvals` | a task's approvals, newest first (`?status=pending` …) |
 | `POST /tasks/{tid}/approvals/{aid}` | `{"decision": "approve"\|"deny", "note": "…"}`; 409 if already decided/expired |
+| `GET /settings/capture` | packet capture settings (`capture_pcaps`, `pcap_cap_mb`) plus the tool agent's view: `agent: {available, reason, max_mb}` (or `agent_error`) |
+| `PATCH /settings/capture` | `{"capture_pcaps": true, "pcap_cap_mb": 50}` (1..1024; the agent clamps to its `ARTEXNX_PCAP_MAX_MB`). Applies to the next tool call |
 | `PATCH /settings/repeat-guard` | `{"repeat_window_minutes": 30}`: within one task, identical model-proposed tool calls / planner intents inside the window are not repeated (0 = off, max 10080). Also in `GET /settings` |
 
 `GET /tasks/{tid}` also returns `llm_backends`: calls and tokens per backend

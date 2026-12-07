@@ -4,6 +4,72 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.49.0 — 2026-12-07
+
+- **Packet capture in the finding details.** Under each command (the popup,
+  the full finding page, and other commands opened from it) a "Packet capture"
+  line shows the size, and when truncated, how much was kept of the true size.
+  Downloads: **.pcap**, **TLS keys** and **.pcapng with keys** (opens decrypted
+  in Wireshark). When there is no capture it says why: none recorded, capture
+  was off, the agent couldn't capture (with the reason), the capture failed, or
+  the file is not in this copy (export/backup without captures).
+- **Show packets**: a Wireshark-style packet list (No., Time since the first
+  packet, Source, Destination, Protocol, Length, Info), 100 per page with
+  First/Prev/Next/Last, read on the server. Shallow on purpose: Ethernet /
+  Linux cooked / raw IP, IPv4/IPv6, TCP/UDP/ICMP/ARP headers; protocol is
+  guessed from well-known ports and Info shows ports, TCP flags and lengths; no
+  payload decoding. A packet that can't be read shows as "malformed".
+- **API**: `GET /api/v1/traces/{id}/capture` (stats, which files exist),
+  `GET /traces/{id}/capture/{pcap|keys|pcapng}` (attachments) and
+  `GET /traces/{id}/packets?page=&per_page=`. `GET /traces/{id}` and
+  `GET /findings/{fid}` (its `command`) now include `capture`.
+- Capture file names are checked: bare names inside the task's `scans/` only.
+
+## 0.48.0 — 2026-12-07
+
+**Tools hosts must re-run `install.sh --agent`** (new packages `passt` and
+`wireshark-common`, new agent code). Until then, runs work as before and
+their captures show as "unavailable".
+
+- **Per-command packet capture.** The tool agent runs each command in its own
+  unprivileged network namespace (`pasta`) and records its traffic: a pcap,
+  the TLS session keys (`SSLKEYLOGFILE`) and a pcapng with the keys built in
+  (`editcap --inject-secrets`). The agent stays a normal user. Whole packets are
+  kept up to a cap; true totals are always counted. api-probe is captured too
+  (it runs as a child process), and so is tls-cert's handshake. pasta runs with
+  `--no-map-gw`: by default it maps the gateway address to the tools host's own
+  loopback, so a scan of an in-scope router would have hit the tools host.
+- **Tar result bundle.** When the harness asks for it (`Accept:
+  application/x-tar`), `/run` answers with a tar: `result.json` first, then the
+  raw capture files. There is no base64, and the agent pushes the files on the
+  reply it already sends, so this keeps working once agents sit behind NAT.
+  Old agents and old harnesses fall back to plain JSON. `/health` reports
+  `capture` (available / reason / max_mb).
+- **Storage.** Files go to the task's `scans/` as `<trace>.pcap`, `.keys`
+  (mode 600) and `.dsb.pcapng`. A new `pcap_captures` table keeps one row per
+  run (status, reason, bytes/packets total and kept, truncated, cap, key and
+  pcapng sizes, file names) for later analysis. The rows travel in exports and
+  survive import.
+- **Settings.** In Settings → Tasks you can turn capture on/off (default on)
+  and set MB kept per command (default 50). API: `GET|PATCH
+  /api/v1/settings/capture`. The agent clamps the cap to `ARTEXNX_PCAP_MAX_MB`
+  (default 200); `ARTEXNX_CAPTURE=0` turns capture off on one agent.
+- **Exports and backups leave captures out by default.** Use the "captures"
+  checkbox by Export on the Targets page or `?include_captures=true` on the API.
+  For backups, use "include captures", the `include_captures` API flag, or
+  `artexnx-backup.py create --captures`.
+- **Fix: tool timeouts leaked processes.** Every command now runs in its own
+  process group. On timeout the whole group is terminated, then killed, so
+  sqlmap/nuclei children no longer keep hitting the target. Leftover children
+  are killed after a normal exit too. A timed-out command now returns what it
+  printed before the timeout, and the model is shown that partial output. A
+  crash inside a tool run is returned as a failed result, not a dropped request.
+  On startup the agent removes run folders that a killed agent left in /tmp
+  (only its own, and only if older than the tool timeout plus an hour).
+- Inside the capture namespace the tool sees uid 0: nmap defaults to SYN scans,
+  and a connect scan (`-sT`) reports closed ports as filtered. The pcap shows
+  the tool's side of each connection (pasta re-originates it from the host).
+
 ## 0.47.0 — 2026-12-07
 
 - **Findings table with spreadsheet-style filters.** The Findings page, every

@@ -363,9 +363,12 @@ def delete_target(cid):
 
 
 @op("GET", "/targets/{cid}/export", "Download a full export bundle", "Targets",
-    ui=["export_target"], responses=binary("application/gzip", "tar.gz export bundle"))
+    ui=["export_target"], responses=binary("application/gzip", "tar.gz export bundle"),
+    query=[{"name": "include_captures", "in": "query", "schema": BOOL,
+            "description": "Also include packet captures (pcap + TLS keys); default false"}])
 def export_target(cid):
-    name, blob = M.svc_export_target(cid)
+    inc = (request.args.get("include_captures") or "").lower() in ("1", "true", "yes")
+    name, blob = M.svc_export_target(cid, inc)
     return file_response(blob, "application/gzip", name)
 
 
@@ -771,6 +774,38 @@ def get_trace(trace_id):
 def get_trace_output(trace_id):
     data, name = M.svc_trace_output(trace_id)
     return file_response(data, "text/plain; charset=utf-8", name)
+
+
+@op("GET", "/traces/{trace_id}/capture", "A command's packet capture (sizes, files)",
+    "Findings")
+def get_trace_capture(trace_id):
+    """`status` = none | captured | disabled | unavailable | failed; true and
+    kept sizes; `truncated`; `files` = which of pcap / keys / pcapng are on disk
+    (an export without captures has the stats but no files); `message`."""
+    return ok(M.svc_trace_capture(trace_id))
+
+
+@op("GET", "/traces/{trace_id}/capture/{kind}", "Download a capture file", "Findings",
+    ui=["trace_capture_file"],
+    responses=binary("application/octet-stream",
+                     "kind = pcap (the capture), keys (TLS key log) or pcapng (keys built in)"))
+def get_trace_capture_file(trace_id, kind):
+    path, name, mime = M.svc_capture_file(trace_id, kind)
+    return M.send_file(path, mimetype=mime, as_attachment=True, download_name=name)
+
+
+@op("GET", "/traces/{trace_id}/packets", "A command's packet list, one page", "Findings",
+    ui=["trace_packets_view"],
+    query=[{"name": "page", "in": "query", "schema": {"type": "integer", "default": 1}},
+           {"name": "per_page", "in": "query",
+            "schema": {"type": "integer", "default": 100, "minimum": 1, "maximum": 1000}}])
+def get_trace_packets(trace_id):
+    """Shallow, like Wireshark's packet list: no., time since the first packet,
+    source, destination, protocol (from well-known ports), length, info (ports,
+    TCP flags, lengths). No payload decoding. `complete` false = the count is a
+    lower bound (reading stopped early)."""
+    return ok(M.svc_trace_packets(trace_id, request.args.get("page") or 1,
+                                  request.args.get("per_page") or 100))
 
 
 @op("PATCH", "/findings/{fid}", "Set a finding's status", "Findings",
@@ -1260,6 +1295,32 @@ def update_approval_settings():
                                           d.get("approval_timeout_minutes")))
 
 
+@op("GET", "/settings/capture", "Packet capture settings", "Settings")
+def get_capture_settings():
+    """Also reports what the tool agent says about capture (`agent`: available /
+    reason / max_mb), or `agent_error` when it can't be reached."""
+    out = M.svc_capture_settings()
+    try:
+        from tools import ToolAgentClient
+        h = ToolAgentClient(M.CFG["agent_url"], M.CFG.get("agent_token", "")).health()
+        out["agent"] = h.get("capture") or {"available": False,
+                                            "reason": "tool agent too old (no capture support)"}
+    except Exception as e:  # noqa: BLE001
+        out["agent_error"] = str(e)[:300]
+    return ok(out)
+
+
+@op("PATCH", "/settings/capture", "Packet capture: on/off and per-command cap",
+    "Settings", ui=["settings_capture"], json_body=obj({
+        "capture_pcaps": {**BOOL, "description": "capture each tool command's traffic"},
+        "pcap_cap_mb": {"type": "integer", "minimum": 1, "maximum": 1024,
+                        "description": "whole packets kept per command, in MB; the "
+                        "agent clamps to its ARTEXNX_PCAP_MAX_MB"}}))
+def update_capture_settings():
+    d = body()
+    return ok(M.svc_set_capture_settings(d.get("capture_pcaps"), d.get("pcap_cap_mb")))
+
+
 @op("PATCH", "/settings/repeat-guard", "Repeat guard: window for identical tool calls",
     "Settings", ui=["settings_repeat"], json_body=obj({
         "repeat_window_minutes": {"type": "integer", "minimum": 0, "maximum": 10080,
@@ -1415,13 +1476,16 @@ def list_backups():
 
 @op("POST", "/backups", "Create a whole-instance backup", "Backup", ui=["backup_create"],
     status=201, json_body=obj({"include_logs": BOOL,
+                               "include_captures": {**BOOL, "description":
+                                                    "Include packet captures (pcap + TLS keys)"},
                                "label": {**STR, "description": "Short label for the file name"}}))
 def create_backup():
     """Database + every instance file (settings, login, playbooks, per-target files,
     config.json, custom templates/themes/importers). Root-only service files are CLI-only
     (`sudo scripts/artexnx-backup.py create --system`)."""
     d = body()
-    return ok(M.svc_backup_create(bool(d.get("include_logs")), str(d.get("label") or "")), 201)
+    return ok(M.svc_backup_create(bool(d.get("include_logs")), str(d.get("label") or ""),
+                                  bool(d.get("include_captures"))), 201)
 
 
 @op("GET", "/backups/{name}", "Download a backup archive", "Backup", ui=["backup_download"],

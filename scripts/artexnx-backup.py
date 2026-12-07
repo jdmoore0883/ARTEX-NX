@@ -43,6 +43,8 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("create", help="write a backup into the backups dir")
     c.add_argument("--logs", action="store_true", help="include application logs")
+    c.add_argument("--captures", action="store_true",
+                   help="include packet captures (pcap + TLS keys) under targets/")
     c.add_argument("--system", action="store_true",
                    help="include root-only files: /etc/artexnx-*.env/conf + systemd units (root)")
     c.add_argument("--label", default="", help="short label added to the file name")
@@ -75,7 +77,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if a.cmd == "create":
             info = backup.create_backup(cfg, include_logs=a.logs, include_system=a.system,
-                                        label=a.label, out_dir=a.out)
+                                        label=a.label, out_dir=a.out,
+                                        include_captures=a.captures)
             where = os.path.join(a.out or backup.backups_dir(cfg), info["name"])
             print(f"Backup written: {where} ({_human(info['bytes'])})")
             print("It contains password hashes and tokens: store it somewhere safe.")

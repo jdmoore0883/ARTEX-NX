@@ -207,15 +207,17 @@ def _snapshot_db(db_path: str, dest: str) -> None:
         src.close()
 
 
-def _add_tree(tar: tarfile.TarFile, path: str, arcbase: str, skip: set[str]) -> int:
-    """Add regular files and dirs under `path` (symlinks and specials skipped)."""
+def _add_tree(tar: tarfile.TarFile, path: str, arcbase: str, skip: set[str],
+              drop=None) -> int:
+    """Add regular files and dirs under `path` (symlinks and specials skipped).
+    `drop(name)` -> True leaves a file out (packet captures, 0.48.0)."""
     n = 0
     for dirpath, dirnames, filenames in os.walk(path):
         dirnames[:] = sorted(d for d in dirnames if d != "__pycache__"
                              and not os.path.islink(os.path.join(dirpath, d)))
         rel = os.path.relpath(dirpath, path)
         for f in sorted(filenames):
-            if rel == "." and f in skip:
+            if (rel == "." and f in skip) or (drop is not None and drop(f)):
                 continue
             full = os.path.join(dirpath, f)
             if os.path.islink(full) or not os.path.isfile(full):
@@ -257,8 +259,10 @@ def _chown_like(path: str, ref: str) -> None:
 #  Create / list / delete
 # --------------------------------------------------------------------------- #
 def create_backup(cfg: dict, *, include_logs: bool = False, include_system: bool = False,
-                  label: str = "", out_dir: str | None = None) -> dict:
-    """Write a backup archive; returns its info dict (see `info_for`)."""
+                  label: str = "", out_dir: str | None = None,
+                  include_captures: bool = False) -> dict:
+    """Write a backup archive; returns its info dict (see `info_for`). Packet
+    captures under targets/ (pcap, TLS keys) are left out unless include_captures."""
     out_dir = out_dir or backups_dir(cfg)
     os.makedirs(out_dir, mode=0o700, exist_ok=True)
     if include_system:
@@ -280,6 +284,7 @@ def create_backup(cfg: dict, *, include_logs: bool = False, include_system: bool
         "created_at": int(time.time()), "label": label or "",
         "data_root": storage.data_root(cfg), "components": {},
         "include_logs": bool(include_logs), "include_system": False,
+        "include_captures": bool(include_captures),
     }
     try:
         with tempfile.TemporaryDirectory(dir=out_dir, prefix=".snap-") as td, \
@@ -303,7 +308,9 @@ def create_backup(cfg: dict, *, include_logs: bool = False, include_system: bool
                     skip = _SHIPPED_SKIP.get(c.name, set())
                     if os.path.abspath(c.path) == os.path.abspath(out_dir):
                         continue
-                    entry.update(present=True, files=_add_tree(tar, c.path, arc, skip))
+                    drop = (storage.is_capture_file
+                            if c.name == "targets" and not include_captures else None)
+                    entry.update(present=True, files=_add_tree(tar, c.path, arc, skip, drop))
                 manifest["components"][c.name] = entry
             if include_system:
                 sysfiles = []
@@ -346,6 +353,7 @@ def info_for(path: str) -> dict:
     return {"name": os.path.basename(path), "bytes": os.path.getsize(path),
             "created_at": m.get("created_at"), "app_version": m.get("app_version", ""),
             "label": m.get("label", ""), "include_logs": m.get("include_logs", False),
+            "include_captures": m.get("include_captures", False),
             "include_system": m.get("include_system", False),
             "components": sorted(k for k, v in m.get("components", {}).items()
                                  if v.get("present"))}

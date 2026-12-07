@@ -188,7 +188,9 @@ class Engine:
     def _dispatcher(self, company_id: str) -> ToolDispatcher:
         scope = ScopeGate.from_rows(self.g.list_scope(company_id))
         agent = ToolAgentClient(self.cfg.agent_url, self.cfg.agent_token)
-        return ToolDispatcher(agent, scope)
+        st = uisettings.load_settings(self.cfg_dict)
+        return ToolDispatcher(agent, scope, capture={"enabled": st["capture_pcaps"],
+                                                     "cap_mb": st["pcap_cap_mb"]})
 
     # ---------- planner ----------
     def run_planner(self, task_id: str) -> dict:
@@ -579,6 +581,7 @@ class Engine:
                 result.duration_ms, error=result.error, args=args)
             if scan_file:
                 self.g.set_trace_scan_file(trace_id, scan_file)
+        self._store_capture(task_id, cid, trace_id, tool, args, result)
         ctx = logkit.kv(task=task_id[:8], tool=tool, exit=result.exit_code,
                         ms=result.duration_ms, argv=" ".join(result.argv))
         if not result.ok:
@@ -608,12 +611,47 @@ class Engine:
         if runs is not None:
             runs.append({"trace_id": trace_id, "traffic_id": traffic_id,
                          "ok": bool(result.ok)})
-        if not result.ok:
+        if not result.ok and result.timed_out and (result.stdout or result.stderr):
+            # 0.48.0: a timeout keeps what the tool printed before it was killed
+            body = (f"TOOL {tool} TIMED OUT: {result.error}\n$ {' '.join(result.argv)}\n"
+                    f"(partial output before the timeout)\n"
+                    f"{result.stdout[:max(500, self.cfg.tool_output_chars)]}"
+                    + (f"\n-- stderr --\n{result.stderr[:2000]}" if result.stderr else ""))
+        elif not result.ok:
             body = f"TOOL {tool} FAILED: {result.error}\n{result.stderr[:2000]}"
         else:
             body = (f"$ {' '.join(result.argv)}\n(exit {result.exit_code}, "
                     f"{result.duration_ms}ms)\n{result.stdout[:max(500, self.cfg.tool_output_chars)]}")
         return frame_untrusted(body) if self.cfg.untrusted_boundary else body
+
+    def _store_capture(self, task_id: str, cid: str | None, trace_id: str, tool: str,
+                       args: dict, result) -> None:
+        """Save a run's packet capture (files into scans/, stats into
+        pcap_captures). Runs refused before reaching the agent have no capture
+        report and get no row. Temp files are always released."""
+        info = getattr(result, "capture", None)
+        try:
+            if not info:
+                return
+            names = {}
+            if cid and result.capture_files:
+                names = storage.save_capture({"db_path": self.cfg.db_path}, cid,
+                                             task_id, trace_id, result.capture_files)
+            self.g.add_pcap_capture(task_id, trace_id, tool, str(args.get("target", "")),
+                                    {**info, **names, "duration_ms": result.duration_ms})
+            if info.get("status") == "failed":
+                log.warning("packet capture failed — %s", logkit.kv(
+                    task=task_id[:8], tool=tool, reason=info.get("reason"),
+                    hint="check pasta on the tools host: `pasta --config-net -- true` "
+                         "as the agent user; see the agent /health capture field"))
+        except Exception as e:   # a capture problem must not fail the run
+            log.error("storing packet capture failed — %s", logkit.kv(
+                task=task_id[:8], tool=tool, error=e,
+                hint="check disk space and permissions on the task's scans/ folder"),
+                exc_info=True)
+        finally:
+            if hasattr(result, "release"):
+                result.release()
 
     def _finding_link(self, runs: list[dict], evidence: str) -> tuple:
         """(trace_id, traffic_id) for a finding the worker records: the newest

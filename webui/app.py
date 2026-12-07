@@ -306,14 +306,15 @@ def svc_rename_target(cid: str, name: str) -> None:
         c.execute("UPDATE companies SET name=? WHERE id=?", (name, cid))
 
 
-def svc_export_target(cid: str) -> tuple[str, bytes]:
-    """Build the export bundle; returns (download_filename, gzip_bytes)."""
+def svc_export_target(cid: str, include_captures: bool = False) -> tuple[str, bytes]:
+    """Build the export bundle; returns (download_filename, gzip_bytes). Packet
+    captures (pcap + TLS keys) only with include_captures."""
     import storage
     db = g()
     _need_company(db, cid)
     try:
         data = db.export_target(cid)
-        path = storage.export_bundle(CFG, data, cid)
+        path = storage.export_bundle(CFG, data, cid, include_captures=include_captures)
         with open(path, "rb") as f:
             blob = f.read()
     except Exception as e:
@@ -595,7 +596,8 @@ def svc_get_finding(fid: str) -> dict:
         "assets": [{"kind": a["kind"], "value": a["value"]} for a in db.finding_assets(fid)],
         "command_source": source,
         "best_guess_reason": reason,
-        "command": _trace_out(tr) if tr else None,
+        "command": ({**_trace_out(tr), "capture": svc_trace_capture(tr["id"])}
+                    if tr else None),
         "evidence_ranges": _ranges(f["evidence"], tr),
         "intent_commands": [{**_trace_out(x), "is_command": bool(tr and x["id"] == tr["id"])}
                             for x in others],
@@ -612,6 +614,7 @@ def svc_get_trace(trace_id: str, finding_id: str | None = None) -> dict:
     if not tr:
         raise ServiceError("No such command.", 404)
     out = _trace_out(tr)
+    out["capture"] = svc_trace_capture(trace_id)
     if finding_id:
         f = db.get_finding(finding_id)
         if f:
@@ -735,6 +738,123 @@ def svc_trace_output(trace_id: str) -> tuple[bytes, str]:
             f"--- stderr ---\n{tr['stderr']}\n")
     tool = re.sub(r"[^A-Za-z0-9_-]", "", tr["tool"] or "tool") or "tool"
     return text.encode("utf-8", "replace"), f"{tool}-{trace_id[:8]}-output.txt"
+
+
+# ---- packet captures (0.49.0): stats, downloads, packet list -----------------
+CAPTURE_KINDS = {   # kind -> (pcap_captures column, download suffix, mimetype)
+    "pcap": ("pcap_file", ".pcap", "application/vnd.tcpdump.pcap"),
+    "keys": ("keys_file", "-tls-keys.log", "text/plain"),
+    "pcapng": ("dsb_file", "-with-keys.pcapng", "application/octet-stream"),
+}
+PACKETS_PER_PAGE = 100
+
+
+def _human_bytes(n) -> str:
+    n = int(n or 0)
+    for unit, size in (("GB", 1 << 30), ("MB", 1 << 20), ("KB", 1 << 10)):
+        if n >= size:
+            return f"{n / size:.1f} {unit}"
+    return f"{n} B"
+
+
+def _capture_paths(row: dict) -> dict:
+    """{kind: absolute path} for the capture files that exist on disk. File
+    names must be bare names inside the task's scans/ (no traversal)."""
+    import storage
+    t = g().get_task(row["task_id"]) or {}
+    if not t.get("company_id"):
+        return {}
+    base = os.path.realpath(storage.scans_dir(CFG, t["company_id"], row["task_id"]))
+    out = {}
+    for kind, (col, _sfx, _mime) in CAPTURE_KINDS.items():
+        name = row.get(col) or ""
+        if not name or os.path.basename(name) != name or name in (".", ".."):
+            continue
+        path = os.path.realpath(os.path.join(base, name))
+        if path.startswith(base + os.sep) and os.path.isfile(path):
+            out[kind] = path
+    return out
+
+
+def _capture_message(c: dict) -> str:
+    st, reason = c["status"], c.get("reason") or ""
+    if st == "none":
+        return "No PCAP captured."
+    if st == "disabled":
+        return "No PCAP captured: capture was off (Settings → Tasks)."
+    if st == "unavailable":
+        return "No PCAP captured: the tool agent couldn't capture" + (f" ({reason})." if reason else ".")
+    if st == "failed":
+        return "No PCAP captured: the capture failed" + (f" ({reason})." if reason else ".")
+    size = f"{_human_bytes(c['bytes_kept'])}, {c['packets_kept']:,} packets"
+    if not c["files"].get("pcap"):
+        return (f"Captured ({size}), but the file is not in this copy (exported or "
+                "backed up without captures).")
+    if c["truncated"]:
+        size += (f" · truncated: kept {_human_bytes(c['bytes_kept'])} of "
+                 f"{_human_bytes(c['bytes_total'])} ({c['packets_total']:,} packets)")
+    return size
+
+
+def svc_trace_capture(trace_id: str) -> dict:
+    """A command's packet capture: status (none | captured | disabled |
+    unavailable | failed), sizes, which files are on disk, and a one-line
+    message for the UI."""
+    db = g()
+    if not db.get_trace(trace_id):
+        raise ServiceError("No such command.", 404)
+    row = db.get_pcap_capture(trace_id)
+    if not row:
+        c = {"status": "none", "reason": "", "files": {k: False for k in CAPTURE_KINDS}}
+    else:
+        paths = _capture_paths(row)
+        c = {k: row[k] for k in ("status", "reason", "bytes_total", "packets_total",
+                                 "bytes_kept", "packets_kept", "cap_bytes", "keys_bytes",
+                                 "dsb_bytes", "duration_ms", "created_at")}
+        c["truncated"] = bool(row["truncated"])
+        c["files"] = {k: k in paths for k in CAPTURE_KINDS}
+    c["message"] = _capture_message(c)
+    return c
+
+
+def svc_capture_file(trace_id: str, kind: str) -> tuple[str, str, str]:
+    """(path, download name, mimetype) of one capture file."""
+    if kind not in CAPTURE_KINDS:
+        raise ServiceError("kind must be pcap, keys or pcapng", 400)
+    db = g()
+    tr = db.get_trace(trace_id)
+    row = db.get_pcap_capture(trace_id) if tr else None
+    path = _capture_paths(row).get(kind) if row else None
+    if not path:
+        raise ServiceError("No such capture file for this command.", 404)
+    tool = re.sub(r"[^A-Za-z0-9_-]", "", tr["tool"] or "tool") or "tool"
+    _col, sfx, mime = CAPTURE_KINDS[kind]
+    return path, f"{tool}-{trace_id[:8]}{sfx}", mime
+
+
+def svc_trace_packets(trace_id: str, page=1, per_page=PACKETS_PER_PAGE) -> dict:
+    """One page of the packet list (shallow: addresses, ports, flags; no
+    decoding). {items, page, per_page, total, pages, complete, error}."""
+    import pcaplist
+    try:
+        page, per_page = int(page or 1), int(per_page or PACKETS_PER_PAGE)
+    except (TypeError, ValueError):
+        raise ServiceError("page and per_page must be whole numbers", 400)
+    if page < 1 or not 1 <= per_page <= 1000:
+        raise ServiceError("page must be ≥ 1 and per_page 1..1000", 400)
+    path, _name, _mime = svc_capture_file(trace_id, "pcap")
+    try:
+        r = pcaplist.packet_page(path, page, per_page)
+    except OSError as e:
+        LOG.error("packet list failed — %s", logkit.kv(
+            trace=trace_id[:8], error=str(e), hint="check the task's scans/ file permissions"),
+            exc_info=True)
+        raise ServiceError(f"Could not read the capture: {e}", 500)
+    row = g().get_pcap_capture(trace_id) or {}
+    total = r["seen"] if r["complete"] else max(r["seen"], row.get("packets_kept") or 0)
+    return {"items": r["items"], "page": page, "per_page": per_page, "total": total,
+            "pages": max(1, -(-total // per_page)), "complete": r["complete"],
+            "error": r["error"]}
 
 
 def svc_candidates_action(action: str, items: list) -> dict:
@@ -871,6 +991,35 @@ def svc_set_repeat_window(minutes) -> dict:
     LOG.info("repeat window changed — %s", logkit.kv(
         minutes=s["repeat_window_minutes"], user=_display_user()))
     return {"repeat_window_minutes": s["repeat_window_minutes"]}
+
+
+def svc_capture_settings() -> dict:
+    s = uisettings.load_settings(CFG)
+    return {"capture_pcaps": s["capture_pcaps"], "pcap_cap_mb": s["pcap_cap_mb"]}
+
+
+def svc_set_capture_settings(capture_pcaps=None, pcap_cap_mb=None) -> dict:
+    """Per-command packet capture: on/off and the per-command cap in MB.
+    Applies to the next tool call (each run reads Settings when it starts)."""
+    upd: dict = {}
+    if capture_pcaps is not None:
+        if not isinstance(capture_pcaps, bool):
+            raise ServiceError("capture_pcaps must be true or false")
+        upd["capture_pcaps"] = capture_pcaps
+    if pcap_cap_mb is not None:
+        try:
+            mb = int(str(pcap_cap_mb).strip())
+        except (TypeError, ValueError):
+            raise ServiceError("pcap_cap_mb must be a whole number")
+        if not 1 <= mb <= uisettings.PCAP_CAP_MAX_MB:
+            raise ServiceError(f"pcap_cap_mb must be 1..{uisettings.PCAP_CAP_MAX_MB}")
+        upd["pcap_cap_mb"] = mb
+    if not upd:
+        raise ServiceError("nothing to change (capture_pcaps, pcap_cap_mb)")
+    s = uisettings.save_settings(CFG, upd)
+    LOG.info("capture settings changed — %s", logkit.kv(
+        capture=s["capture_pcaps"], cap_mb=s["pcap_cap_mb"], user=_display_user()))
+    return {"capture_pcaps": s["capture_pcaps"], "pcap_cap_mb": s["pcap_cap_mb"]}
 
 
 def _ser_approval(a: dict) -> dict:
@@ -1266,9 +1415,11 @@ def svc_backup_list() -> list[dict]:
     return backup.list_backups(CFG)
 
 
-def svc_backup_create(include_logs: bool = False, label: str = "") -> dict:
+def svc_backup_create(include_logs: bool = False, label: str = "",
+                      include_captures: bool = False) -> dict:
     try:
-        info = backup.create_backup(CFG, include_logs=include_logs, label=label)
+        info = backup.create_backup(CFG, include_logs=include_logs, label=label,
+                                    include_captures=include_captures)
     except backup.BackupError as e:
         LOG.error("instance backup failed — %s", logkit.kv(
             error=str(e), hint="check free disk space and permissions on the backups "
@@ -1579,6 +1730,11 @@ TIP = {
                            "pending calls). Denied or timed-out calls are reported back "
                            "to the model as not run. Scope checks still apply first: "
                            "an out-of-scope call is refused without asking you."),
+    "capture": ("The tool agent runs each command in its own network namespace "
+                "(pasta) and records its traffic: a pcap, the TLS session keys and a "
+                "copy with the keys built in, saved in the task's scans/ folder. Whole "
+                "packets are kept up to the cap; the true size is always recorded. "
+                "The agent may clamp the cap lower (ARTEXNX_PCAP_MAX_MB)."),
     "repeat_window": ("Within one task, a tool call the model repeats with exactly the "
                       "same tool and arguments inside this window is not run again: the "
                       "model gets the earlier output instead. The planner likewise can't "
@@ -1751,6 +1907,21 @@ runs fighting over the tool agent, runs are <b>serialized</b>: starting a task w
 another is running <b>queues</b> it, and it begins automatically when the current
 run finishes. A task's status moves <code>queued → running → done</code> (or
 <code>failed</code>). Pages update <b>live</b> — you don't need to refresh.</p></div>
+
+<div class="card" id="captures"><h2>Packet captures</h2>
+<p>When <b>Settings → Tasks → Capture each command's traffic</b> is on, the tool
+agent runs each command in its own network namespace and sends back what it sent
+and received: a <b>pcap</b>, the <b>TLS session keys</b> and a copy with the keys
+built in (opens decrypted in Wireshark). They are saved next to the command's
+output in the task's <code>scans/</code> folder. Whole packets are kept up to the
+cap you set (default 50 MB per command); the true size is always recorded. The
+pcap shows the tool's side of each connection, not raw wire packets. In a
+finding's details each command shows its capture size, the downloads and
+<b>Show packets</b>: a Wireshark-style packet list (addresses, protocol guessed
+from the port, TCP flags), 100 per page, no payload decoding. Exports and
+backups leave captures out unless you tick <b>captures</b>. The tools host needs
+the <code>passt</code> package (re-run <code>install.sh --agent</code>).</p>
+</div>
 
 <div class="card" id="findings"><h2>Finding workflow: open → verified → fixed / false positive</h2>
 <p>Every finding moves through a small lifecycle. You change status from the
@@ -2015,6 +2186,9 @@ STRUCTURAL_CSS = """
  details.fd-other{border:1px solid var(--line);border-radius:8px;padding:6px 10px;margin:6px 0}
  details.fd-other summary{cursor:pointer}
  .fd-jump{font-size:12px;font-weight:400;margin-left:8px}
+ table.fd-pkt{font-family:monospace;font-size:12px;min-width:100%}
+ table.fd-pkt td,table.fd-pkt th{padding:2px 6px;white-space:nowrap}
+ table.fd-pkt tr.fd-bad td{color:var(--warn)}
  /* ---- Findings table (0.47.0) ---- */
  .ft-bar{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:8px 0}
  .ft-bar .pgctl{margin-left:auto;float:none}
@@ -2206,6 +2380,19 @@ BASE = """
  });
  document.addEventListener('DOMContentLoaded',function(){
    var fd=document.querySelector('.card > .fd'); if(fd) fdScrollMarks(fd); });
+ function fdPackets(btn, page){   // load one page of a command's packet list
+   var cap=btn.closest('.fd-cap'), box=cap.querySelector('.fd-pk');
+   var show=cap.querySelector('.fd-actions button');
+   if(page===1 && box.getAttribute('data-open') && btn===show){   // toggle off
+     box.innerHTML=''; box.removeAttribute('data-open'); show.textContent='Show packets'; return; }
+   box.setAttribute('data-open','1'); show.textContent='Hide packets';
+   box.innerHTML='<div class="muted">Loading packets…</div>';
+   fetch('/trace/'+encodeURIComponent(box.getAttribute('data-trace'))+'/packets/view?page='+page,
+         {headers:{'Accept':'text/html'}})
+     .then(function(r){return r.text();})
+     .then(function(h){ box.innerHTML=h; })
+     .catch(function(){ box.textContent='Could not load the packet list.'; });
+ }
  function fdJump(a){   // scroll the details to the first highlighted evidence
    var m=a.closest('.fd').querySelector('pre.fd-out mark');
    if(m) m.scrollIntoView({block:'center',behavior:'smooth'}); return false; }
@@ -2743,8 +2930,10 @@ def index():
     rows = "".join(
         f"<tr><td><a href='{url_for('target', cid=c['id'])}'>{_html_escape(c['name'])}</a></td>"
         f"<td class='muted'>{c['id'][:8]}</td>"
-        f"<td><a class='btn sm ghost' href='{url_for('export_target', cid=c['id'])}'"
-        f" title='Download a full plaintext export of this target'>export</a>"
+        f"<td><form method='get' action='{url_for('export_target', cid=c['id'])}' style='display:inline'>"
+        f"<label class='muted' style='display:inline' title='Also include packet captures (pcap + TLS keys); they can be large'>"
+        f"<input type='checkbox' name='captures' value='1' style='width:auto'> captures</label> "
+        f"<button class='btn sm ghost' title='Download a full plaintext export of this target'>export</button></form>"
         f" <form method='post' action='{url_for('delete_target', cid=c['id'])}' "
         f"style='display:inline' onsubmit=\"return confirm('Delete target &quot;{_html_escape(c['name'])}&quot; and ALL its data? This cannot be undone.');\">"
         f"<button class='btn sm ghost' title='Delete this target and all its data'>delete</button>"
@@ -2789,7 +2978,7 @@ def create_target():
 @app.route("/target/<cid>/export")
 def export_target(cid):
     try:
-        name, blob = svc_export_target(cid)
+        name, blob = svc_export_target(cid, request.args.get("captures") == "1")
     except ServiceError as e:
         flash(str(e))
         return redirect(url_for("index") if e.status == 404 else url_for("target", cid=cid))
@@ -4884,7 +5073,64 @@ def _command_html(cmd: dict, ranges: dict | None) -> str:
         f"<a class='btn ghost sm' href='{url_for('trace_output', trace_id=cmd['id'])}'>"
         f"Download output</a></div>"
         f"{trunc}<pre class='fd-out'>{_highlight(stdout, ranges.get('stdout') or []) or '(no output)'}</pre>"
-        f"{err_block}")
+        f"{err_block}{_capture_html(cmd)}")
+
+
+def _capture_html(cmd: dict) -> str:
+    """Packet capture block under a command: sizes, downloads, and a "Show
+    packets" button that loads the list page by page."""
+    c = cmd.get("capture")
+    if c is None:
+        try:
+            c = svc_trace_capture(cmd["id"])
+        except ServiceError:
+            return ""
+    tid = cmd["id"]
+    if not c["files"].get("pcap"):
+        return (f"<div class='fd-cap muted' style='margin-top:8px'><b>Packet capture:</b> "
+                f"{_esc(c['message'])}</div>")
+    labels = (("pcap", "Download .pcap"), ("keys", "TLS keys"),
+              ("pcapng", ".pcapng with keys"))
+    keys_tip = " title='Decrypts the TLS traffic in this capture'"
+    links = " ".join(
+        f"<a class='btn ghost sm' href='{url_for('trace_capture_file', trace_id=tid, kind=k)}'"
+        f"{keys_tip if k == 'keys' else ''}>{label}</a>"
+        for k, label in labels if c["files"].get(k))
+    return (f"<div class='fd-cap' style='margin-top:8px'><div class='muted'><b>Packet capture:</b> "
+            f"{_esc(c['message'])}</div><div class='fd-actions' style='margin-top:4px'>{links}"
+            f" <button type='button' class='btn ghost sm' onclick=\"fdPackets(this,1)\">"
+            f"Show packets</button></div>"
+            f"<div class='fd-pk' data-trace='{_esc(tid)}'></div></div>")
+
+
+def _packets_html(trace_id: str, d: dict) -> str:
+    """One page of the packet list as a table, with a pager."""
+    bad = " class='fd-bad'"
+    rows = "".join(
+        f"<tr{bad if p['malformed'] else ''}>"
+        f"<td>{p['no']}</td><td>{p['time']:.6f}</td><td>{_esc(p['src'])}</td>"
+        f"<td>{_esc(p['dst'])}</td><td>{_esc(p['proto'])}</td><td>{p['length']}</td>"
+        f"<td>{_esc(p['info'])}</td></tr>" for p in d["items"])
+    first = (d["page"] - 1) * d["per_page"] + 1
+    last = first + len(d["items"]) - 1
+    span = (f"packets {first:,}–{last:,} of {d['total']:,}" if d["items"]
+            else f"no packets on this page (of {d['total']:,})")
+    if not d["complete"]:
+        span += "+"
+
+    def nav(p, label, ok):
+        return (f"<button type='button' class='btn ghost sm' onclick=\"fdPackets(this,{p})\""
+                f"{'' if ok else ' disabled'}>{label}</button>")
+    pager = (f"<div class='fd-actions' style='margin:4px 0'>"
+             f"{nav(1, '« First', d['page'] > 1)}{nav(d['page'] - 1, '‹ Prev', d['page'] > 1)}"
+             f"<span class='muted' style='align-self:center'>{span} · page {d['page']} of "
+             f"{d['pages']}</span>"
+             f"{nav(d['page'] + 1, 'Next ›', d['page'] < d['pages'])}"
+             f"{nav(d['pages'], 'Last »', d['page'] < d['pages'])}</div>")
+    note = (f"<div class='muted'>{_esc(d['error'])}</div>" if d.get("error") else "")
+    return (f"{pager}<table class='fd-pkt'><tr><th>No.</th><th>Time</th><th>Source</th>"
+            f"<th>Destination</th><th>Protocol</th><th>Length</th><th>Info</th></tr>"
+            f"{rows}</table>{note}")
 
 
 _GUESS_REASON = {
@@ -5187,6 +5433,26 @@ def trace_output(trace_id):
                     headers={"Content-Disposition": f"attachment; filename={name}"})
 
 
+@app.route("/trace/<trace_id>/capture/<kind>")
+def trace_capture_file(trace_id, kind):
+    try:
+        path, name, mime = svc_capture_file(trace_id, kind)
+    except ServiceError as e:
+        return Response(_esc(e), status=e.status, mimetype="text/plain")
+    return send_file(path, mimetype=mime, as_attachment=True, download_name=name)
+
+
+@app.route("/trace/<trace_id>/packets/view")
+def trace_packets_view(trace_id):
+    """One page of the packet list (HTML fragment for the details popup)."""
+    try:
+        d = svc_trace_packets(trace_id, request.args.get("page") or 1)
+    except ServiceError as e:
+        return Response(f"<div class='muted'>{_esc(e)}</div>", status=e.status,
+                        mimetype="text/html")
+    return _packets_html(trace_id, d)
+
+
 # ---- JSON API for live updates (polled by the pages; no full reloads) --------
 @app.route("/api/task/<tid>")
 def api_task(tid):
@@ -5316,6 +5582,17 @@ def settings():
           <input name="repeat_window_minutes" type="number" min="0"
             max="{uisettings.REPEAT_WINDOW_MAX}" value="{s['repeat_window_minutes']}"
             style="max-width:120px"></div>
+        <button class="btn ghost sm">Save</button>
+      </form>
+      <form method="post" action="{url_for('settings_capture')}" class="inline"
+            style="margin-top:10px">
+        <label style="display:inline"><input type="checkbox" name="capture_pcaps" value="1"
+          style="width:auto" {'checked' if s['capture_pcaps'] else ''}>
+          Capture each command's traffic (pcap + TLS keys)
+          <span class="hint" title="{TIP['capture']}">?</span></label>
+        <div><label>Keep up to (MB per command)</label>
+          <input name="pcap_cap_mb" type="number" min="1" max="{uisettings.PCAP_CAP_MAX_MB}"
+            value="{s['pcap_cap_mb']}" style="max-width:120px"></div>
         <button class="btn ghost sm">Save</button>
       </form>
     </div>"""
@@ -5724,6 +6001,7 @@ def _backup_card() -> str:
             continue
         size = f"{b['bytes'] / 1048576:.1f} MB" if b["bytes"] >= 104858 else f"{b['bytes'] // 1024} KB"
         extra = " · logs" if b.get("include_logs") else ""
+        extra += " · captures" if b.get("include_captures") else ""
         extra += " · system files" if b.get("include_system") else ""
         n = esc(b["name"])
         rows.append(f"""<tr><td><code>{n}</code>{f"<div class='muted'>{esc(b['label'])}</div>" if b.get('label') else ''}</td>
@@ -5753,6 +6031,8 @@ def _backup_card() -> str:
         <div><label>Label (optional)</label><input name="label" maxlength="40" placeholder="before-upgrade"></div>
         <label style="display:inline"><input type="checkbox" name="include_logs" value="1"
           style="width:auto"> include logs</label>
+        <label style="display:inline" title="Packet captures (pcap + TLS keys) under the per-target files; can be large">
+          <input type="checkbox" name="include_captures" value="1" style="width:auto"> include captures</label>
         <button class="btn sm">Create backup</button>
       </form>
       <div style="margin-top:12px">{table}</div>
@@ -5775,7 +6055,8 @@ def _backup_card() -> str:
 def backup_create():
     try:
         info = svc_backup_create(request.form.get("include_logs") == "1",
-                                 request.form.get("label") or "")
+                                 request.form.get("label") or "",
+                                 request.form.get("include_captures") == "1")
         flash(f"Backup created: {info['name']}")
     except ServiceError as e:
         flash(str(e))
@@ -5919,6 +6200,18 @@ def settings_repeat():
     m = s["repeat_window_minutes"]
     flash(f"Identical tool calls within {m} min in the same task are not repeated."
           if m else "Repeat guard off: identical tool calls always run.")
+    return redirect(url_for("settings"))
+
+
+@app.route("/settings/capture", methods=["POST"])
+def settings_capture():
+    try:
+        s = svc_set_capture_settings(request.form.get("capture_pcaps") == "1",
+                                     request.form.get("pcap_cap_mb"))
+    except ServiceError as e:
+        flash(str(e)); return redirect(url_for("settings"))
+    flash(f"Packet capture on: up to {s['pcap_cap_mb']} MB per command."
+          if s["capture_pcaps"] else "Packet capture off.")
     return redirect(url_for("settings"))
 
 

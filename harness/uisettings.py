@@ -47,6 +47,12 @@ DEFAULTS = {
     # output is returned), and an identical planner intent is not re-dispatched.
     # Older calls, other tasks, playbook rules and retests always run. 0 = off.
     "repeat_window_minutes": 30,
+    # ----- Per-command packet capture (0.48.0) -----
+    # The tool agent runs each command in its own network namespace (pasta) and
+    # sends back a pcap (+ TLS keys). Kept: whole packets up to this many MB per
+    # command; the agent also clamps to its own ARTEXNX_PCAP_MAX_MB.
+    "capture_pcaps": True,
+    "pcap_cap_mb": 50,
     # ----- Automatic update CHECKS (never applied automatically) -----
     # off | hourly | daily | weekly. Off by default: no outbound call to GitHub
     # unless the operator turns it on (or clicks "Check for updates").
@@ -63,6 +69,7 @@ UPDATE_CHECK_SCHEDULES = ("off", "hourly", "daily", "weekly")
 UPDATE_CHECK_DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
 REPEAT_WINDOW_MAX = 10_080   # one week
+PCAP_CAP_MAX_MB = 1024
 
 APPROVAL_MODES = ("off", "llm", "all")
 
@@ -116,6 +123,11 @@ def load_settings(cfg: dict) -> dict:
         s["repeat_window_minutes"] = max(0, min(REPEAT_WINDOW_MAX, int(s["repeat_window_minutes"])))
     except (TypeError, ValueError):
         s["repeat_window_minutes"] = 30
+    s["capture_pcaps"] = bool(s.get("capture_pcaps", True))
+    try:
+        s["pcap_cap_mb"] = max(1, min(PCAP_CAP_MAX_MB, int(s["pcap_cap_mb"])))
+    except (TypeError, ValueError):
+        s["pcap_cap_mb"] = 50
     if s.get("update_check_schedule") not in UPDATE_CHECK_SCHEDULES:
         s["update_check_schedule"] = "off"
     t = str(s.get("update_check_time") or "")

@@ -149,6 +149,41 @@ def save_scan(cfg: dict, cid: str, task_id: str, tool: str, target: str,
         return ""
 
 
+CAPTURE_EXTS = (".pcap", ".pcapng", ".keys")
+CAPTURE_NAMES = {"capture.pcap": ".pcap", "tls-keys.log": ".keys",
+                 "capture-keys.pcapng": ".dsb.pcapng"}
+
+
+def is_capture_file(name: str) -> bool:
+    """Packet-capture artefacts (pcap, TLS keys, keys-embedded pcapng): left out
+    of exports and backups unless captures are asked for."""
+    return name.lower().endswith(CAPTURE_EXTS)
+
+
+def save_capture(cfg: dict, cid: str, task_id: str, trace_id: str,
+                 files: dict) -> dict:
+    """Move received capture files ({bundle name: temp path}) into the task's
+    scans/ as <trace_id>.pcap / .keys / .dsb.pcapng (mode 600; the keys decrypt
+    the TLS traffic). Returns {"pcap_file", "keys_file", "dsb_file"} names."""
+    out = {"pcap_file": "", "keys_file": "", "dsb_file": ""}
+    col = {"capture.pcap": "pcap_file", "tls-keys.log": "keys_file",
+           "capture-keys.pcapng": "dsb_file"}
+    try:
+        ensure_task(cfg, cid, task_id)
+        d = scans_dir(cfg, cid, task_id)
+        for name, src in files.items():
+            if name not in CAPTURE_NAMES:
+                continue
+            fname = f"{trace_id}{CAPTURE_NAMES[name]}"
+            dst = os.path.join(d, fname)
+            shutil.move(src, dst)
+            os.chmod(dst, 0o600)
+            out[col[name]] = fname
+    except OSError:
+        pass
+    return out
+
+
 def write_evidence(cfg: dict, cid: str, task_id: str, traffic_id: str,
                    exchange: dict) -> None:
     try:
@@ -225,10 +260,11 @@ def _add_text(tar, arcname, text):
     tar.addfile(info, _io.BytesIO(blob))
 
 
-def export_bundle(cfg: dict, data: dict, cid: str) -> str:
+def export_bundle(cfg: dict, data: dict, cid: str, include_captures: bool = False) -> str:
     """Write a navigable .tar.gz: a top folder named after the target, with
     target.json, one folder per task (task.json + scans/evidence/reports), and
-    uploads/. Returns the archive path."""
+    uploads/. Packet captures (is_capture_file) only with include_captures.
+    Returns the archive path."""
     ensure_target(cfg, cid)
     comp = data["company"]
     root = slug(comp.get("name", "target"))
@@ -270,6 +306,7 @@ def export_bundle(cfg: dict, data: dict, cid: str) -> str:
                 "traffic": by_task("traffic", tid),
                 "traces": by_task("traces", tid),
                 "llm_calls": by_task("llm_calls", tid),
+                "pcap_captures": by_task("pcap_captures", tid),
                 "retests": [r for r in data.get("retests", []) if r["finding_id"] in fids],
                 "anchors": [a for a in data.get("anchors", []) if a["node_id"] in nodes],
             })
@@ -279,6 +316,8 @@ def export_bundle(cfg: dict, data: dict, cid: str) -> str:
                 if os.path.isdir(src):
                     for r, _d, files in os.walk(src):
                         for fn in files:
+                            if not include_captures and is_capture_file(fn):
+                                continue
                             fp = os.path.join(r, fn)
                             tar.add(fp, arcname=f"{root}/tasks/{tslug}/{os.path.relpath(fp, tfs)}")
         up = target_uploads(cfg, cid)
@@ -333,6 +372,7 @@ def read_bundle(raw: bytes) -> tuple[dict, str, dict]:
             "contact_methods": tj.get("contact_methods", []),
             "tasks": [], "intents": [], "facts": [], "findings": [],
             "traffic": [], "traces": [], "llm_calls": [], "retests": [], "anchors": [],
+            "pcap_captures": [],
         }
         task_folders: dict[str, str] = {}
         tasks_root = os.path.join(root, "tasks")
@@ -345,7 +385,7 @@ def read_bundle(raw: bytes) -> tuple[dict, str, dict]:
                     tj2 = json.load(f)
                 data["tasks"].append(tj2["task"])
                 for k in ("intents", "facts", "findings", "traffic", "traces",
-                          "llm_calls", "retests", "anchors"):
+                          "llm_calls", "retests", "anchors", "pcap_captures"):
                     data[k].extend(tj2.get(k, []))
                 task_folders[tj2["task"]["id"]] = os.path.join(tasks_root, tslug)
         # stash uploads path for the caller
