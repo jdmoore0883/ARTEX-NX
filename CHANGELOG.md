@@ -4,6 +4,31 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.45.1 — 2026-12-07
+
+Fixes from the first real task on the local Bimo-7B reasoner, where one planner
+reply ran into a repetition loop until the 2048-token reply cap (about 12 minutes
+on CPU). The cut-off JSON failed the whole task.
+
+- **Length caps in the `json_schema` grammar.** Every free-text field has a
+  `maxLength` (e.g. thought 400, evidence 1500 chars), and `actions`,
+  `asset_ids` and `assets` have a `maxItems`. llama-server forces each string and
+  list to close, so a decision always ends well inside `max_tokens`. Tool `args`
+  stay free-form.
+- **One re-ask on an unusable reply** (local reasoner). A malformed, cut-off or
+  unknown-action reply is asked again once, with the error appended to the
+  prompt. Both calls count toward the token budget. A second failure raises an
+  error that shows both errors. Server errors are not retried.
+- **Cut-off replies are named.** When llama-server reports
+  `finish_reason = length`, the error says the reply was cut off at
+  `max_tokens` (often a repetition loop) instead of "unbalanced JSON".
+- **Fix: the JSON reader no longer miscounts braces inside strings** (e.g. a
+  planner `detail` mentioning `/api/{id}`), for both reasoners. It now parses
+  the whole reply first and never falls back to an inner object, which would
+  hide a truncated reply.
+- Tests: the reasoner-settings test no longer assumes nothing listens on the
+  default model-server port 8798.
+
 ## 0.45.0 — 2026-12-07
 
 The default local model, **Bimo-7B-CyberAgent**, is now pinned and downloadable,

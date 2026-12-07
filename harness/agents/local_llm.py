@@ -114,6 +114,36 @@ def _open_objects(schema):
     return schema
 
 
+# Length caps for the json_schema grammar. A small local model can get stuck
+# repeating text inside one string until it hits max_tokens, which cuts the JSON
+# off mid-way (seen live: a planner reply ran 2048 tokens / 12 min). llama.cpp
+# honours maxLength/maxItems, so the grammar forces each string and list to close
+# and a whole decision stays well under max_tokens. Free-form tool `args` stay open.
+_MAX_LEN = {"thought": 400, "summary": 200, "title": 200, "detail": 800,
+            "description": 800, "evidence": 1500, "rationale": 600, "reason": 300,
+            "note": 400, "value": 256, "asset_ids": 64}
+_MAX_LEN_DEFAULT = 300
+_MAX_ITEMS = {"actions": 4, "asset_ids": 20, "assets": 30}
+
+
+def _cap_lengths(schema, name: str = ""):
+    if not isinstance(schema, dict):
+        return schema
+    out = dict(schema)
+    if out.get("type") == "string" and "enum" not in out and "const" not in out:
+        out.setdefault("maxLength", _MAX_LEN.get(name, _MAX_LEN_DEFAULT))
+    if out.get("type") == "array":
+        if name in _MAX_ITEMS:
+            out.setdefault("maxItems", _MAX_ITEMS[name])
+        if "items" in out:
+            out["items"] = _cap_lengths(out["items"], name)
+    if "properties" in out:
+        out["properties"] = {k: _cap_lengths(v, k) for k, v in out["properties"].items()}
+    if "anyOf" in out:
+        out["anyOf"] = [_cap_lengths(v, name) for v in out["anyOf"]]
+    return out
+
+
 def decision_schema(role: str, tool_names: list[str] | None = None) -> dict:
     """JSON schema of one decision for `role`: each action is one anyOf branch
     with `type` fixed to the action name and that action's real fields. Every
@@ -126,11 +156,18 @@ def decision_schema(role: str, tool_names: list[str] | None = None) -> dict:
             "type": "object",
             "properties": {"type": {"const": fn["name"]}, **params["properties"]},
             "required": ["type", *params.get("required", [])]}))
-    return {"type": "object",
-            "properties": {"thought": _STR,
-                           "actions": {"type": "array", "minItems": 1,
-                                       "items": {"anyOf": branches}}},
-            "required": ["thought", "actions"]}
+    return _cap_lengths({"type": "object",
+                         "properties": {"thought": _STR,
+                                        "actions": {"type": "array", "minItems": 1,
+                                                    "items": {"anyOf": branches}}},
+                         "required": ["thought", "actions"]})
+
+REASK = """
+
+## Your previous reply could not be used
+Error: {error}
+Reply again with ONE complete, valid JSON decision. Keep strings short and do
+not repeat text."""
 
 _TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
 _FENCE_RE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL)
@@ -282,10 +319,11 @@ class LocalLLMDriver:
         except json.JSONDecodeError as e:
             raise LLMError(f"local LLM server returned non-JSON: {e}")
 
-    def _call(self, system: str, user: str) -> tuple[dict, LLMResult]:
+    def _call(self, system: str, user: str) -> tuple[dict, LLMResult, str]:
         resp = self._post(self._payload(system, user))
         try:
-            msg = resp["choices"][0]["message"]
+            choice = resp["choices"][0]
+            msg = choice["message"]
         except (KeyError, IndexError, TypeError):
             raise LLMError(f"unexpected local LLM response shape: {str(resp)[:300]}")
         usage = resp.get("usage") or {}
@@ -293,14 +331,36 @@ class LocalLLMDriver:
                         input_tokens=int(usage.get("prompt_tokens", 0) or 0),
                         output_tokens=int(usage.get("completion_tokens", 0) or 0),
                         backend=self.label)
-        return msg, res
+        return msg, res, str(choice.get("finish_reason") or "")
 
     def complete(self, system: str, user: str) -> LLMResult:
         return self._call(system, user)[1]
 
+    def _decision(self, msg: dict, finish: str) -> dict:
+        try:
+            return decision_from_reply(msg, self.role)
+        except LLMError as e:
+            if finish == "length":
+                raise LLMError(f"model reply was cut off at max_tokens={self.max_tokens} "
+                               f"(often a repetition loop): {e}")
+            raise
+
     def decide(self, system: str, user: str) -> tuple[dict, LLMResult]:
-        msg, res = self._call(system, user)
-        return decision_from_reply(msg, self.role), res
+        """One decision. A reply that can't be used (malformed, cut off, unknown
+        action) is re-asked ONCE with the error appended; both calls' tokens are
+        counted. Server errors (unavailable, HTTP) are not retried here."""
+        msg, res, finish = self._call(system, user)
+        try:
+            return self._decision(msg, finish), res
+        except LLMError as e:
+            first = e
+        msg, res2, finish = self._call(system, user + REASK.format(error=str(first)[:300]))
+        res2.input_tokens += res.input_tokens
+        res2.output_tokens += res.output_tokens
+        try:
+            return self._decision(msg, finish), res2
+        except LLMError as e:
+            raise LLMError(f"{e} (after one re-ask; first error: {first})")
 
     def health(self) -> dict:
         req = urllib.request.Request(self.url + "/health", headers=(

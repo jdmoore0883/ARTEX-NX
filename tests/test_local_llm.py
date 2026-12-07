@@ -43,6 +43,7 @@ from orchestrator import Engine, EngineConfig  # noqa: E402
 
 class _Stub(BaseHTTPRequestHandler):
     reply: ClassVar[dict] = {}
+    replies: ClassVar[list] = []     # if set, served in order before `reply`
     status = 200
     seen: ClassVar[list] = []
 
@@ -52,7 +53,7 @@ class _Stub(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         _Stub.seen.append({"body": body, "auth": self.headers.get("Authorization")})
-        data = json.dumps(_Stub.reply).encode()
+        data = json.dumps(_Stub.replies.pop(0) if _Stub.replies else _Stub.reply).encode()
         self.send_response(_Stub.status)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
@@ -64,11 +65,12 @@ class _Stub(BaseHTTPRequestHandler):
         self.wfile.write(b'{"status":"ok"}')
 
 
-def _msg(content="", tool_calls=None):
+def _msg(content="", tool_calls=None, finish="stop"):
     m = {"role": "assistant", "content": content}
     if tool_calls is not None:
         m["tool_calls"] = tool_calls
-    return {"choices": [{"message": m}], "usage": {"prompt_tokens": 120, "completion_tokens": 30}}
+    return {"choices": [{"message": m, "finish_reason": finish}],
+            "usage": {"prompt_tokens": 120, "completion_tokens": 30}}
 
 
 def _tc(name, args):
@@ -88,6 +90,7 @@ class StubServer(unittest.TestCase):
 
     def setUp(self):
         _Stub.seen.clear()
+        _Stub.replies.clear()
         _Stub.status = 200
 
 
@@ -169,6 +172,40 @@ class Translation(unittest.TestCase):
                    decision_schema("planner")["properties"]["actions"]["items"]["anyOf"]}
         self.assertEqual(planner, {"dispatch_intent", "prove_goal", "done"})
 
+    def test_braces_inside_strings(self):
+        # the old brace counter ignored strings and called this "unbalanced"
+        d = decision_from_reply({"content": '{"thought": "probe /api/{id} and the } char", '
+                                 '"actions": [{"type": "dispatch_intent", "summary": '
+                                 '"GET /items/{id}"}]}'}, "planner")
+        self.assertEqual(d["actions"][0]["summary"], "GET /items/{id}")
+        d = decision_from_reply({"content": 'Plan:\n```json\n{"thought": "a {b", "actions": '
+                                 '[{"type": "done"}]}\n```\nend'}, "planner")
+        self.assertEqual(d["actions"], [{"type": "done"}])
+
+    def test_truncated_reply_rejected_not_salvaged(self):
+        # an inner, complete action object must not be mistaken for the decision
+        with self.assertRaises(LLMError) as cm:
+            decision_from_reply({"content": '{"thought": "t", "actions": [{"type": "done"}, '
+                                 '{"type": "dispatch_intent", "summary": "aaaa'}, "planner")
+        self.assertIn("incomplete", str(cm.exception))
+
+    def test_decision_schema_caps_lengths(self):
+        # a looping model must be forced to close strings/lists (live failure:
+        # a planner reply ran to max_tokens and was cut off mid-JSON)
+        sch = decision_schema("worker", ["nmap"])
+        self.assertEqual(sch["properties"]["thought"]["maxLength"], 400)
+        self.assertEqual(sch["properties"]["actions"]["maxItems"], 4)
+        br = {b["properties"]["type"]["const"]: b["properties"]
+              for b in sch["properties"]["actions"]["items"]["anyOf"]}
+        self.assertEqual(br["record_finding"]["evidence"]["maxLength"], 1500)
+        self.assertNotIn("maxLength", br["record_finding"]["severity"])     # enum
+        self.assertNotIn("maxLength", br["run_tool"]["tool"])               # enum
+        self.assertNotIn("maxLength", br["run_tool"]["type"])               # const
+        self.assertEqual(br["insert_assets"]["assets"]["maxItems"], 30)
+        self.assertEqual(br["insert_assets"]["assets"]["items"]["properties"]["value"]
+                         ["maxLength"], 256)
+        self.assertEqual(br["record_fact"]["asset_ids"]["items"]["maxLength"], 64)
+
     def test_role_tools_enum(self):
         names = {t["function"]["name"] for t in role_tools("worker", ["nmap", "curl"])}
         self.assertIn("run_tool", names)
@@ -211,6 +248,27 @@ class Driver(StubServer):
         body = _Stub.seen[-1]["body"]
         self.assertNotIn("tools", body)
         self.assertEqual(body["response_format"]["type"], "json_schema")
+
+    def test_bad_reply_is_reasked_once(self):
+        cut = '{"thought": "t", "actions": [{"type": "dispatch_intent", "summary": "aaaa'
+        _Stub.replies[:] = [_msg(cut, finish="length"),
+                            _msg('{"thought": "t", "actions": [{"type": "done"}]}')]
+        decision, res = LocalLLMDriver(self.url, role="planner").decide("SYS", "USER")
+        self.assertEqual(decision["actions"], [{"type": "done"}])
+        self.assertEqual((res.input_tokens, res.output_tokens), (240, 60))  # both calls
+        self.assertEqual(len(_Stub.seen), 2)
+        retry_user = _Stub.seen[1]["body"]["messages"][1]["content"]
+        self.assertTrue(retry_user.startswith("USER"))
+        self.assertIn("could not be used", retry_user)
+        self.assertIn("cut off at max_tokens", retry_user)
+
+    def test_second_bad_reply_fails_with_both_errors(self):
+        _Stub.reply = _msg('{"thought": "t", "actions": [{"type": "x', finish="length")
+        with self.assertRaises(LLMError) as cm:
+            LocalLLMDriver(self.url, role="planner").decide("SYS", "USER")
+        self.assertIn("after one re-ask", str(cm.exception))
+        self.assertIn("cut off", str(cm.exception))
+        self.assertEqual(len(_Stub.seen), 2)               # exactly one re-ask
 
     def test_503_is_unavailable(self):
         _Stub.status = 503

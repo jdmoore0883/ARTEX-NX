@@ -18,7 +18,9 @@ agents/local_llm.py  LocalLLMDriver: llama-server (OpenAI API) via urllib. Defau
                   llama.cpp treats missing additionalProperties as false, so every
                   field is listed and free-form objects are opened). hermes:
                   tool_calls / <tool_call> / bare {"name","arguments"} -> the SAME
-                  decision JSON (decision_from_reply).
+                  decision JSON (decision_from_reply). Schema strings/lists are
+                  length-capped (_MAX_LEN/_MAX_ITEMS) against repetition loops;
+                  decide() re-asks ONCE on an unusable reply.
 agents/routing.py make_driver(role, cfg): claude | local per role; FallbackDriver applies
                   Settings `llm_unavailable_action` (pause | fallback_claude) per call.
 agents/rules.py   RuleDriver: the DETERMINISTIC reasoner. Emits the SAME JSON decisions

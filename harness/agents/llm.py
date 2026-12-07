@@ -70,34 +70,31 @@ class LLMResult:
 
 def _extract_json(text: str) -> dict:
     """Pull the first JSON object out of a model response. Tolerates fenced code
-    blocks and leading prose."""
+    blocks and leading/trailing prose. String-aware: braces inside JSON strings
+    (e.g. a path like /api/{id}) do not confuse it."""
     text = text.strip()
-    # fenced ```json ... ```
-    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
-    if fence:
-        candidate = fence.group(1)
-    else:
-        start = text.find("{")
-        if start == -1:
-            raise LLMError(f"no JSON object in model output: {text[:300]!r}")
-        # balance braces
-        depth = 0
-        end = None
-        for i in range(start, len(text)):
-            if text[i] == "{":
-                depth += 1
-            elif text[i] == "}":
-                depth -= 1
-                if depth == 0:
-                    end = i + 1
-                    break
-        if end is None:
-            raise LLMError("unbalanced JSON in model output")
-        candidate = text[start:end]
+    # a fenced ```json ... ``` block, then the whole text, then the first "{"
+    fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.DOTALL)
+    for candidate in ([fence.group(1)] if fence else []) + [text]:
+        try:
+            obj = json.loads(candidate)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+    start = text.find("{")
+    if start == -1:
+        raise LLMError(f"no JSON object in model output: {text[:300]!r}")
+    # only the FIRST object: never fall back to an inner one, which would hide a
+    # reply that was cut off mid-way
     try:
-        return json.loads(candidate)
+        obj, _ = json.JSONDecoder().raw_decode(text, start)
     except json.JSONDecodeError as e:
-        raise LLMError(f"invalid JSON from model: {e}: {candidate[:300]!r}")
+        raise LLMError(f"invalid or incomplete JSON from model: {e}: "
+                       f"{text[:200]!r} ... {text[-100:]!r}")
+    if not isinstance(obj, dict):
+        raise LLMError(f"no JSON object in model output: {text[:300]!r}")
+    return obj
 
 
 class ClaudeDriver:

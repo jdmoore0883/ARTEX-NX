@@ -20,6 +20,8 @@ _ENV = {
     "ARTEXNX_UI_SETTINGS": os.path.join(_TMP, "webui_settings.json"),
     "ARTEXNX_LOG_DIR": os.path.join(_TMP, "logs"),
     "ARTEXNX_AGENT_URL": "http://127.0.0.1:9",
+    # never the default 8798: a real artexnx-llm may be running on this host
+    "ARTEXNX_LLM_URL": "http://127.0.0.1:9",
     "ARTEXNX_WEB_BIND": "127.0.0.1",
 }
 sys.path.insert(0, os.path.join(ROOT, "harness"))
