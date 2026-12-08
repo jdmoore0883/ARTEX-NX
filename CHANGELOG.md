@@ -4,6 +4,36 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.52.0 — 2026-12-07
+
+- **One local model list in Settings → Reasoner.** The model and Bimo size
+  selects are now a single list with a line for every model and size, grouped
+  by model. Each line shows the download size, quality, whether it fits this
+  host (and at which context) and its state: **● active**, **✓ downloaded**,
+  **◐ partial NN%**, plus **★ recommended** for the size Auto would pick. A size
+  that may not fit is still selectable, with a **⚠ may not fit** warning (and a
+  confirmation on switch). The "running" label now names the model the server
+  actually loads.
+- **Download only.** A new **Download** button fetches and SHA-256-verifies a
+  model without switching to it. Nothing restarts, so running tasks keep going.
+  **Switch to this model** works as before (and downloads first if needed).
+- **Delete.** Removes a downloaded or partial model to free disk space. The
+  active model can't be deleted.
+- **Progress bar.** While a model job runs, the card shows the phase
+  (preparing, downloading with MB / speed / time left, verifying, restarting)
+  and updates every 2 s. The page refreshes when it finishes.
+- **API.** `POST /settings/reasoner/model` takes `action` (`switch` default,
+  `download`, `delete`). `GET /settings/reasoner/models` adds `options`,
+  `has_server` and `progress`. New `GET /settings/reasoner/model/progress`.
+- **Updater.** A request may carry `llm_action` (`download` | `delete`, needs
+  the test model or a Bimo size), mapped to fixed installer flags. The status
+  file records `llm_model` / `llm_quant` / `llm_action`. A download or delete
+  doesn't install code, so the version doesn't change.
+- **install.sh.** `--llm-fetch-only` and `--llm-delete-model` (with
+  `--llm-model` / `--llm-quant`) touch only that model file in the existing model
+  server's directory and return before any other step. The model download now
+  records its expected size (`<file>.part.total`) for the progress bar.
+
 ## 0.51.0 — 2026-12-07
 
 - **Pick the Bimo size in Settings.** Settings → Reasoner has a **Bimo size**

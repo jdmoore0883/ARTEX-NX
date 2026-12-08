@@ -43,7 +43,8 @@ _spec.loader.exec_module(root_updater)
 def _conf(tmp: str) -> dict:
     req_dir = os.path.join(tmp, "req")
     os.makedirs(req_dir, exist_ok=True)
-    return {"REPO": "acme/artex-nx", "REF": "dev", "PREFIX": tmp, "REQUEST_DIR": req_dir}
+    return {"REPO": "acme/artex-nx", "REF": "dev", "PREFIX": tmp, "REQUEST_DIR": req_dir,
+            "STATUS_FILE": os.path.join(tmp, "status.json")}
 
 
 class HarnessWriteRequest(unittest.TestCase):
@@ -191,7 +192,7 @@ class WebUIModelSwitch(unittest.TestCase):
                 with open(updater.request_path(conf)) as f:
                     self.assertEqual(json.load(f)["llm_model"], "test")
                 html = c.get("/settings").get_data(as_text=True)
-                self.assertIn("Install / switch", html)
+                self.assertIn("Switch to this model", html)
                 self.assertEqual(c.post("/api/v1/settings/reasoner/model",
                                         json={"model": "evil"}).status_code, 400)
 
@@ -242,7 +243,7 @@ class WebUIModelSwitch(unittest.TestCase):
                     req = json.load(f)
                 self.assertEqual((req["llm_model"], req.get("llm_quant")), ("test", None))
                 html = c.get("/settings").get_data(as_text=True)
-                self.assertIn("Bimo size", html)
+                self.assertIn("llm-choice", html)
                 self.assertIn("Q4_0 (download not configured yet)", html)
 
 

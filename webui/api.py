@@ -1286,26 +1286,49 @@ def update_reasoner():
 def get_llm_models():
     """Each model, whether its download is configured yet, the installed one (and
     Bimo size), Bimo's sizes with whether each fits this host, and whether the
-    root updater can apply a change here."""
+    root updater can apply a change here. `options` lists every model + size as
+    the Settings select does (`id` bimo:<size> | test, `downloaded`,
+    `partial_pct`, `active`, `fits`, `recommended`), and `progress` is the same
+    as GET /settings/reasoner/model/progress."""
     return ok(M.svc_llm_models())
 
 
-@op("POST", "/settings/reasoner/model", "Install / switch the local model on this host",
+@op("GET", "/settings/reasoner/model/progress", "Progress of a local model job",
+    "Settings")
+def get_llm_model_progress():
+    """state idle | queued | running. Running: `action` (switch | download |
+    delete), `phase` (preparing | downloading | verifying | installing |
+    finishing | deleting), `bytes` / `total` / `pct` while downloading. Idle:
+    `last` = the previous model job's result."""
+    return ok(M.svc_llm_progress())
+
+
+@op("POST", "/settings/reasoner/model", "Switch to, download or delete a local model",
     "Settings", ui=["settings_llm_model"], json_body=obj({
         "model": {"type": "string", "enum": ["bimo", "test"]},
         "quant": {"type": "string", "enum": ["", "auto", "Q4_0", "Q4_K_M", "Q5_K_M", "Q8_0"],
-                  "description": "Bimo size (bimo only); empty/auto = the largest that "
-                  "fits this host"},
-        "force": {**BOOL, "description": "Interrupt running/queued tasks (the services "
-                  "restart)"}}, ["model"]))
+                  "description": "Bimo size (bimo only). switch: empty/auto = the largest "
+                  "that fits this host; download: empty = that same size; delete: "
+                  "required"},
+        "action": {"type": "string", "enum": ["switch", "download", "delete"],
+                   "description": "switch (default): install it and make it the model "
+                   "the server runs (services restart). download: only download + "
+                   "verify it; nothing restarts. delete: remove a downloaded model "
+                   "that is not active"},
+        "force": {**BOOL, "description": "switch: interrupt running/queued tasks (the "
+                  "services restart)"}}, ["model"]))
 def request_llm_model():
-    """Asks the root updater to re-run the installer (installed branch) with
-    `--reasoner local --llm-model <model>` (and `--llm-quant <quant>` for bimo).
-    409 while tasks run unless force, or when that download is not configured
-    yet; 503 without the updater."""
+    """Asks the root updater to act: switch re-runs the installer (installed
+    branch) with `--reasoner local --llm-model <model>` (and `--llm-quant`);
+    download / delete run it with `--llm-fetch-only` / `--llm-delete-model`,
+    which touch that one model file only. 409 while tasks run (switch, unless
+    force), when the download is not configured, already downloaded (download),
+    active or absent (delete), or another update is pending/running; 503
+    without the updater."""
     d = body()
     return ok(M.svc_llm_model_request(d.get("model", ""), force=bool(d.get("force")),
-                                      quant=str(d.get("quant") or "")))
+                                      quant=str(d.get("quant") or ""),
+                                      action=str(d.get("action") or "switch")))
 
 
 _APPROVAL_SCHEMA = {"type": "string", "enum": ["off", "llm", "all"],

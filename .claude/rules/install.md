@@ -49,6 +49,12 @@ paths:
   A request may carry `llm_model` (only `test`|`bimo`, validated as a str in
   `read_request`) and, with `bimo`, `llm_quant` (Q4_0|Q4_K_M|Q5_K_M|Q8_0); the
   updater appends FIXED flags from `LLM_MODEL_FLAGS` / `LLM_QUANT_FLAGS`.
+  `llm_action` (download|delete, 0.52.0; needs test, or bimo WITH a size) maps
+  to `--llm-fetch-only` / `--llm-delete-model` (`LLM_ACTION_FLAGS`, no
+  `--reasoner`): `main` runs `llm_model_action` right after `detect_existing`
+  and returns, so ONE model file changes, no code is installed and nothing
+  restarts; delete refuses the unit's active `-m` file. `fetch_model` writes
+  `<file>.part.total` (bytes, from a HEAD) for the WebUI progress bar.
   `--llm-quant` implies `--llm-model bimo`. `choose_fit`'s auto order is
   mirrored in webui/app.py `_LLM_FIT_AUTO`: change both together. Never
   pass request content to install.sh any other way: the request dir is

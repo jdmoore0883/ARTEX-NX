@@ -108,6 +108,15 @@ Flask UI: targets CRUD + tasks + findings + reports + playbooks + logs + Setting
   whitelisted `llm_model` (test|bimo); the ROOT updater maps it to fixed
   installer flags (`LLM_MODEL_FLAGS` in scripts/artexnx-updater.py). Availability
   comes from `scripts/llm-pins.conf` (placeholders = not installable).
+  (0.52.0) ONE select of every model + size (`_llm_options`, ids `bimo:<Q>` |
+  `test`); state from the installed server's models dir (`_llm_unit` →
+  WorkingDirectory): bare file = downloaded (install.sh moves it in only after
+  the SHA-256 matched), `<f>.part` + `<f>.part.total` = partial / in progress,
+  unit `-m` = active. `action` switch | download | delete (`llm_action` in the
+  request; download/delete never restart anything, never need force, and refuse
+  while another request is pending). Progress: `svc_llm_progress` (status file
+  `llm_*` fields + `.part` size), polled by the card's JS from `GET
+  /api/v1/settings/reasoner/model/progress`; the page reloads when it goes idle.
 - **Tool-call approvals** (`svc_set_approval_settings`, `svc_decide_approval`,
   `_approvals_html`, routes `settings_approvals`, `task_approval`, `approvals_page`;
   API `/settings/approvals`, `/approvals`, `/tasks/{tid}/approvals[/{aid}]`): the

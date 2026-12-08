@@ -1272,19 +1272,94 @@ def _llm_mem_budget_mb() -> int:
     return _HOST_MEM["budget"]
 
 
+def _llm_unit() -> dict:
+    """The local model server on THIS host, from its artexnx-llm unit: its
+    directory and the model file (bare name) it loads. {} if there is none."""
+    try:
+        with open(LLM_UNIT) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return {}
+    out = {"dir": "", "model_file": ""}
+    for line in lines:
+        if line.startswith("WorkingDirectory="):
+            out["dir"] = line.partition("=")[2].strip()
+        elif line.startswith("ExecStart="):
+            words = line.split()
+            if "-m" in words[:-1]:
+                out["model_file"] = os.path.basename(words[words.index("-m") + 1])
+    return out
+
+
+def _llm_models_dir(unit: dict | None = None) -> str:
+    unit = _llm_unit() if unit is None else unit
+    return os.path.join(unit.get("dir") or os.path.join(ROOT, "llm"), "models")
+
+
 def _llm_installed_quant(pins: dict) -> str:
     """The Bimo size the model server runs now: the artexnx-llm unit's `-m` file
     matched against the pinned file names ("" if unknown / not Bimo)."""
-    try:
-        with open(LLM_UNIT) as f:
-            line = next((x for x in f if x.startswith("ExecStart=")), "")
-    except OSError:
-        return ""
-    words = line.split()
-    path = words[words.index("-m") + 1] if "-m" in words[:-1] else ""
-    name = os.path.basename(path)
+    name = _llm_unit().get("model_file", "")
     return next((q for q in _LLM_QUANT_NOTES
                  if name and pins.get(f"ARTEXNX_LLM_GGUF_FILE_{q}") == name), "")
+
+
+def _llm_file_state(mdir: str, name: str, mb: int) -> dict:
+    """One model file in the models dir. The installer moves a download into
+    place only after its SHA-256 matched, so the bare file == downloaded and
+    verified; `<name>.part` is a download in progress / interrupted, and
+    `<name>.part.total` its size in bytes (written by install.sh fetch_model)."""
+    st = {"downloaded": False, "part_bytes": 0, "total_bytes": 0, "partial_pct": None}
+    if not name or not _pinned(name) or "/" in name or name.startswith("."):
+        return st
+    path = os.path.join(mdir, name)
+    st["downloaded"] = os.path.isfile(path)
+    try:
+        st["part_bytes"] = os.path.getsize(path + ".part")
+    except OSError:
+        return st
+    total = 0
+    try:
+        with open(path + ".part.total") as f:
+            total = int(f.read().strip() or 0)
+    except (OSError, ValueError):
+        pass
+    st["total_bytes"] = total if total > 0 else mb * 1024 * 1024   # pins: MiB, approx.
+    st["partial_pct"] = (min(100, st["part_bytes"] * 100 // st["total_bytes"])
+                         if st["total_bytes"] else 0)
+    return st
+
+
+def _llm_options(pins: dict, quants: list, auto_quant: str, mdir: str,
+                 active_file: str) -> list:
+    """Every installable model + size as ONE list (the Settings select): what it
+    is, whether it fits this host, and whether it is downloaded / partial / the
+    one the model server runs now."""
+    bname = pins.get("ARTEXNX_LLM_MODEL_NAME", "Bimo-7B-CyberAgent")
+    out = []
+    for q in quants:
+        name = pins.get(f"ARTEXNX_LLM_GGUF_FILE_{q['id']}", "") if q["available"] else ""
+        out.append({"id": f"bimo:{q['id']}", "model": "bimo", "quant": q["id"],
+                    "group": bname, "name": f"{bname} {q['id']}", "note": q["note"],
+                    "mb": q["mb"], "available": q["available"], "fits_ctx": q["fits_ctx"],
+                    "fits": bool(q["fits_ctx"]), "recommended": q["id"] == auto_quant,
+                    "file": name, "active": bool(name) and name == active_file,
+                    **_llm_file_state(mdir, name, q["mb"])})
+    test_ok = (_pinned(pins.get("ARTEXNX_LLM_TEST_URL", "")) and
+               _pinned(pins.get("ARTEXNX_LLM_TEST_SHA256", "")))
+    try:
+        tmb = int(pins.get("ARTEXNX_LLM_TEST_MB") or 0)
+    except ValueError:
+        tmb = 0
+    tname = pins.get("ARTEXNX_LLM_TEST_FILE", "") if test_ok else ""
+    out.append({"id": "test", "model": "test", "quant": "", "group": "Test",
+                "name": pins.get("ARTEXNX_LLM_TEST_NAME", "tiny test model"),
+                "note": "TEST ONLY: exercises the whole path on small boxes",
+                "mb": tmb, "available": test_ok, "fits_ctx": None, "fits": True,
+                "recommended": False, "file": tname,
+                "active": bool(tname) and tname == active_file,
+                **_llm_file_state(mdir, tname, tmb)})
+    return out
 
 
 def _llm_quants(pins: dict) -> tuple[list, str]:
@@ -1319,21 +1394,32 @@ def _llm_quants(pins: dict) -> tuple[list, str]:
 
 def svc_llm_models() -> dict:
     """Which local models can be installed from the WebUI (via the root updater),
-    whether each download is configured yet, the installed one, and Bimo's sizes."""
+    whether each download is configured yet, the installed one, Bimo's sizes,
+    every model + size as one list (`options`: downloaded / partial / active /
+    fits) and the progress of a model download / switch / delete."""
+    info = _llm_models_info()
+    return {**info, "progress": svc_llm_progress(info)}
+
+
+def _llm_models_info() -> dict:
     pins = _llm_pins()
     quants, auto_quant = _llm_quants(pins)
     bimo_ok = any(q["available"] for q in quants if q["id"] != "Q4_0")
     test_ok = (_pinned(pins.get("ARTEXNX_LLM_TEST_URL", "")) and
                _pinned(pins.get("ARTEXNX_LLM_TEST_SHA256", "")))
     llama_ok = _pinned(pins.get("ARTEXNX_LLAMACPP_TAG", ""))
+    unit = _llm_unit()
     installed = ""
-    try:
-        with open(os.path.join(ROOT, "llm", "models", ".active")) as f:
+    try:          # the installed server's dir (the unit), else <prefix>/llm
+        with open(os.path.join(_llm_models_dir(unit), ".active")) as f:
             installed = f.read().strip()
     except OSError:
         pass
     avail = updater.availability()
     return {
+        "has_server": bool(unit),        # an artexnx-llm model server on THIS host
+        "options": _llm_options(pins, quants, auto_quant, _llm_models_dir(unit),
+                                unit.get("model_file", "")),
         "installed": installed,          # bimo | test | file | "" (none on this host)
         "installed_quant": _llm_installed_quant(pins) if installed == "bimo" else "",
         "quants": quants,                # Bimo sizes; fits_ctx 0 = too big for this host
@@ -1350,23 +1436,83 @@ def svc_llm_models() -> dict:
     }
 
 
+LLM_MODEL_ACTIONS = ("switch", "download", "delete")
+
+
+def svc_llm_progress(info: dict | None = None) -> dict:
+    """What the root updater is doing with a local model, for the progress bar.
+    state: idle | queued | running. While running, `phase`: preparing (fetching
+    the installer) | downloading | verifying (SHA-256) | installing (switch:
+    services restart) | finishing | deleting, with bytes / total / pct while the
+    `.part` file grows. idle carries `last` (the previous model job's result)."""
+    info = info or _llm_models_info()
+    st = updater.read_status()
+    pend = updater.read_request()
+
+    def find(model: str, quant: str) -> dict:
+        if model == "bimo" and not quant:
+            quant = info.get("auto_quant", "")
+        oid = "test" if model == "test" else f"bimo:{quant}"
+        return next((o for o in info["options"] if o["id"] == oid), {})
+
+    if st.get("state") == "running" and st.get("llm_model"):
+        action = st.get("llm_action") or "switch"
+        o = find(st["llm_model"], st.get("llm_quant") or "")
+        part, total = o.get("part_bytes", 0), o.get("total_bytes", 0)
+        if action == "delete":
+            phase = "deleting"
+        elif part:
+            phase = "downloading" if part < total else "verifying"
+        elif o.get("downloaded"):
+            phase = "finishing" if action == "download" else "installing"
+        else:
+            phase = "preparing"
+        return {"state": "running", "action": action, "id": o.get("id", ""),
+                "name": o.get("name", st["llm_model"]), "phase": phase,
+                "bytes": part, "total": total,
+                "pct": min(100, part * 100 // total) if part and total else None,
+                "started_at": st.get("started_at") or 0}
+    if pend.get("llm_model"):
+        o = find(pend["llm_model"], pend.get("llm_quant") or "")
+        return {"state": "queued", "action": pend.get("llm_action") or "switch",
+                "id": o.get("id", ""), "name": o.get("name", pend["llm_model"])}
+    last = ({k: st.get(k) for k in ("state", "message", "finished_at", "llm_action")}
+            if st.get("llm_model") else {})
+    return {"state": "idle", "last": last}
+
+
 def svc_llm_model_request(model: str, force: bool = False, user: str = "",
-                          quant: str = "") -> dict:
-    """Install / switch the local model on THIS host. The WebUI is unprivileged:
-    it asks the root updater to re-run the installer for the installed branch
-    with fixed, whitelisted flags (--reasoner local --llm-model test|bimo, and
-    for bimo --llm-quant <size>; no size = the largest that fits this host).
-    That restarts the services, so running/queued tasks block it unless force."""
+                          quant: str = "", action: str = "") -> dict:
+    """Switch to / download / delete a local model on THIS host. The WebUI is
+    unprivileged: it asks the root updater, which maps the request to fixed,
+    whitelisted installer flags.
+
+    switch (default): re-run the installer for the installed branch with
+      --reasoner local --llm-model test|bimo (and --llm-quant <size>; no size =
+      the largest that fits). That restarts the services, so running/queued
+      tasks block it unless force.
+    download: only download + verify that model file (bimo: a size; none = the
+      recommended one). Nothing restarts, so tasks keep running.
+    delete: remove that downloaded (or partial) file; never the active one."""
     model = (model or "").strip().lower()
     quant = (quant or "").strip().upper()
+    action = (action or "switch").strip().lower()
     if quant == "AUTO":
         quant = ""
-    info = svc_llm_models()
+    if action not in LLM_MODEL_ACTIONS:
+        raise ServiceError("Choose switch, download or delete.")
+    info = _llm_models_info()
     m = next((x for x in info["models"] if x["id"] == model), None)
     if not m:
         raise ServiceError("Choose bimo or test.")
     if quant and model != "bimo":
         raise ServiceError("The model size applies to Bimo only.")
+    if action != "switch" and model == "bimo" and not quant:
+        if action == "delete":
+            raise ServiceError("Choose which Bimo size to delete.")
+        quant = info["auto_quant"]
+        if not quant:
+            raise ServiceError("Choose a Bimo size to download.")
     q = next((x for x in info["quants"] if x["id"] == quant), None)
     if quant and not q:
         raise ServiceError("Choose a size: auto, " +
@@ -1377,26 +1523,44 @@ def svc_llm_model_request(model: str, force: bool = False, user: str = "",
     if q and not q["available"]:
         raise ServiceError(f"The {m['name']} {quant} download is not configured yet "
                            "(scripts/llm-pins.conf).", 409)
+    opt = next((o for o in info["options"]
+                if o["id"] == ("test" if model == "test" else f"bimo:{quant}")), None)
+    if action != "switch":
+        if not info["has_server"]:
+            raise ServiceError("There is no local model server on this host yet; "
+                               "use Switch to install one.", 409)
+        if action == "download" and opt and opt["downloaded"]:
+            raise ServiceError(f"{opt['name']} is already downloaded.", 409)
+        if action == "delete" and opt:
+            if opt["active"]:
+                raise ServiceError(f"{opt['name']} is the model the server runs now; "
+                                   "switch to another model first.", 409)
+            if not opt["downloaded"] and opt["partial_pct"] is None:
+                raise ServiceError(f"{opt['name']} is not downloaded.", 409)
     if not info["can_apply"]:
         raise ServiceError(f"The updater is not available here: {info['reason']}", 503)
     if updater.read_status().get("state") == "running":
         raise ServiceError("An update is already running.", 409)
-    if _active_runs() and not force:
+    if action != "switch" and updater.read_request():
+        raise ServiceError("Another update request is pending; wait for it, or cancel it "
+                           "under Software updates.", 409)
+    if action == "switch" and _active_runs() and not force:
         raise ServiceError(
             f"{len(_active_runs())} task(s) are running or queued; installing a model "
             "restarts the services and interrupts them. Confirm interrupting them.", 409)
     try:
         req = updater.write_request(updater.installed_ref(), int(_time.time()),
                                     user or _display_user(), RUNNING_VERSION,
-                                    llm_model=model, llm_quant=quant)
+                                    llm_model=model, llm_quant=quant,
+                                    llm_action="" if action == "switch" else action)
     except (updater.UpdateError, OSError) as e:
         LOG.error("local model request failed — %s", logkit.kv(
-            model=model, quant=quant or "auto", error=str(e),
+            model=model, quant=quant or "auto", action=action, error=str(e),
             hint="re-run install.sh to (re)install the updater"), exc_info=True)
-        raise ServiceError(f"Could not request the model install: {e}", 503)
-    LOG.warning("local model install requested — %s", logkit.kv(
+        raise ServiceError(f"Could not request the model {action}: {e}", 503)
+    LOG.warning("local model %s requested — %s", action, logkit.kv(
         model=model, quant=quant or "auto", user=req["requested_by"], forced=bool(force)))
-    return {**req, "model": model, "quant": quant}
+    return {**req, "model": model, "quant": quant, "action": action}
 
 
 def svc_set_log_level(level: str) -> None:
@@ -2029,17 +2193,17 @@ TIP = {
                       "re-dispatch the same intent. Anything older than the window, a new "
                       "task, playbook rules and retests always run, so re-scans still "
                       "work. 0 = off."),
-    "llm_model": ("Installs or switches the local model on this host through the "
-                  "updater (the WebUI cannot do it itself): it re-runs the installer "
-                  "for the installed branch, downloads and verifies the model, sets "
-                  "the reasoner to local and restarts the services. The test model "
-                  "is only for checking that everything works on small boxes."),
-    "llm_quant": ("Bimo size (quantization). Smaller files run faster, mostly on CPU, "
-                  "and use less memory, at some cost in accuracy. Auto picks the largest "
-                  "that fits this host's RAM/VRAM, at the largest context that fits. "
-                  "Q4_0 is never picked automatically. Earlier downloads stay in the "
-                  "models folder, so switching back needs no new download. Ignored for "
-                  "the test model."),
+    "llm_model": ("Every local model and size in one list. Download only fetches "
+                  "and verifies the file (nothing restarts, running tasks keep going). "
+                  "Switch makes it the model the server runs: through the updater it "
+                  "re-runs the installer for the installed branch, downloads the model "
+                  "if needed, sets the reasoner to local and restarts the services. "
+                  "Delete removes a downloaded model that is not in use. Smaller sizes "
+                  "run faster, mostly on CPU, and use less memory, at some cost in "
+                  "accuracy; ★ marks the largest that fits this host. A size marked "
+                  "'may not fit' can still be used, but expect it to be very slow or "
+                  "to swap. The test model is only for checking that everything works "
+                  "on small boxes."),
     "llm_unavailable": ("If the local model server is down or busy: Pause keeps the "
                         "task resumable and sends nothing elsewhere. Fall back retries "
                         "that call on Claude and logs it, so its prompt leaves your "
@@ -6073,6 +6237,63 @@ _CMP_BADGE = {"newer": "<span class='st st-done'>newer</span>",
               "unknown": "<span class='st'>?</span>"}
 
 
+def _llm_opt_label(o: dict) -> str:
+    """One line of the local model select: size, quality, fit, and status."""
+    head = o["quant"] or o["name"]
+    if not o["available"]:
+        return f"{head} (download not configured yet)"
+    parts = [head]
+    if o["mb"]:
+        parts.append(f"{o['mb'] / 1024:.1f} GB")
+    if o["model"] == "bimo":
+        parts.append(o["note"])
+    if o["model"] == "bimo":
+        parts.append(f"fits, {o['fits_ctx'] // 1024}k context" if o["fits"]
+                     else "⚠ may not fit this host")
+    if o["active"]:
+        parts.append("● active")
+    elif o["downloaded"]:
+        parts.append("✓ downloaded")
+    elif o["partial_pct"] is not None:
+        parts.append(f"◐ partial {o['partial_pct']}%")
+    if o["recommended"]:
+        parts.append("★ recommended")
+    return " · ".join(parts)
+
+
+_LLM_PHASE_TEXT = {"preparing": "Preparing (fetching the installer)…",
+                   "downloading": "Downloading…",
+                   "verifying": "Verifying the SHA-256 checksum…",
+                   "installing": "Switching: the installer is restarting the services…",
+                   "finishing": "Finishing…",
+                   "deleting": "Deleting…"}
+
+
+def _llm_progress_html(p: dict) -> str:
+    """The model job status line + progress bar (the card's JS re-renders it live)."""
+    esc = _html_escape
+    if p["state"] == "queued":
+        return (f"<div>{esc(p['action'].capitalize())} of <b>{esc(p['name'])}</b> "
+                "requested; the updater picks it up within a minute…</div>"
+                "<progress style='width:100%'></progress>")
+    if p["state"] == "running":
+        txt = _LLM_PHASE_TEXT.get(p["phase"], "Working…")
+        size = (f" {p['bytes'] / 1048576:,.0f} of {p['total'] / 1048576:,.0f} MB"
+                if p["phase"] == "downloading" and p["total"] else "")
+        bar = (f"<progress style='width:100%' max='100' value='{p['pct']}'></progress>"
+               if p["pct"] is not None and p["phase"] == "downloading"
+               else "<progress style='width:100%'></progress>")
+        return (f"<div>{esc(p['action'].capitalize())} <b>{esc(p['name'])}</b>: "
+                f"{esc(txt)}{esc(size)}</div>{bar}")
+    last = p.get("last") or {}
+    if last.get("state") == "failed":
+        return ("<div class='st st-failed'>Last model job failed: "
+                f"{esc(last.get('message') or '')}</div>")
+    if last.get("state") == "success" and last.get("llm_action"):
+        return f"<div class='muted'>Last model job: {esc(last.get('message') or '')}</div>"
+    return ""
+
+
 def _llm_model_form() -> str:
     info = svc_llm_models()
     esc = _html_escape
@@ -6080,46 +6301,140 @@ def _llm_model_form() -> str:
         info["installed"], "none on this host")
     if info["installed_quant"]:
         cur += f" {info['installed_quant']}"
-    any_ok = any(m["available"] for m in info["models"])
-    # With nothing installable, still SHOW the first option's label (a select whose
-    # options are all disabled renders blank) and disable the button instead.
-    opts = "".join(
-        f"<option value='{m['id']}' "
-        f"{'' if m['available'] else 'disabled'}{' selected' if not any_ok and i == 0 else ''}>"
-        f"{esc(m['name'])}{'' if m['available'] else ' (download not configured yet)'}</option>"
-        for i, m in enumerate(info["models"]))
-    def qlabel(q: dict) -> str:
-        if not q["available"]:
-            return f"{q['id']} (download not configured yet)"
-        fit = (f"fits, {q['fits_ctx'] // 1024}k context" if q["fits_ctx"]
-               else "too big for this host")
-        return f"{q['id']} · {q['mb'] / 1000:.1f} GB · {q['note']} · {fit}"
-    auto = (f"Auto: largest that fits ({info['auto_quant']})" if info["auto_quant"]
-            else "Auto: largest that fits (nothing fits comfortably)")
-    qopts = f"<option value=''>{esc(auto)}</option>" + "".join(
-        f"<option value='{q['id']}' {'' if q['available'] else 'disabled'}>"
-        f"{esc(qlabel(q))}</option>" for q in info["quants"])
-    disabled = "" if info["can_apply"] and any_ok else "disabled"
+    opts = info["options"]
+    act = next((o for o in opts if o["active"]), None)
+    if act:                                  # what the server actually loads
+        cur = act["name"]
+    prog = info["progress"]
+    busy = prog["state"] != "idle" or updater.read_status().get("state") == "running"
+    usable = [o for o in opts if o["available"]]
+    pick = (next((o for o in usable if o["active"]), None)
+            or next((o for o in usable if o["recommended"]), None)
+            or (usable[0] if usable else (opts[0] if opts else None)))
+
+    def option(o: dict) -> str:
+        data = (f"data-dl='{int(o['downloaded'])}' data-act='{int(o['active'])}' "
+                f"data-part='{int(o['partial_pct'] is not None)}' "
+                f"data-fit='{int(o['fits'])}' data-name='{esc(o['name'])}'")
+        # A select whose options are all disabled renders blank: keep the pick enabled
+        # (the buttons stay disabled through data-can).
+        dis = "" if o["available"] or o is pick else "disabled"
+        sel = " selected" if o is pick else ""
+        return f"<option value='{o['id']}' {data} {dis}{sel}>{esc(_llm_opt_label(o))}</option>"
+
+    groups: dict = {}
+    for o in opts:
+        groups.setdefault(o["group"], []).append(option(o))
+    sel_html = "".join(f"<optgroup label='{esc(g)}'>{''.join(v)}</optgroup>"
+                       for g, v in groups.items())
+    can = info["can_apply"] and bool(usable)
     why = ("" if info["can_apply"] else
            f"<div class='muted'>Not available here: {esc(info['reason'])}</div>")
     warn = ("" if info["llama_cpp_pinned"] else
             "<div class='muted'>llama.cpp is not pinned yet in "
             "<code>scripts/llm-pins.conf</code>, so the installer cannot fetch "
             "<code>llama-server</code> itself.</div>")
+    no_srv = ("" if info["has_server"] else
+              "<div class='muted'>No local model server on this host yet: Switch installs "
+              "one. Download and Delete need it.</div>")
     return f"""
-      <form method="post" action="{url_for('settings_llm_model')}" class="inline"
-            style="margin-top:12px">
+      <form method="post" action="{url_for('settings_llm_model')}" id="llm-form"
+            style="margin-top:12px" data-can="{int(can)}" data-busy="{int(busy)}"
+            data-srv="{int(info['has_server'])}">
         <div><label>Local model on this host
           <span class="hint" title="{TIP['llm_model']}">?</span>
-          <span class="muted">(installed: <b>{esc(cur)}</b>)</span></label>
-          <select name="model">{opts}</select></div>
-        <div><label>Bimo size
-          <span class="hint" title="{TIP['llm_quant']}">?</span></label>
-          <select name="quant">{qopts}</select></div>
-        <label style="display:inline"><input type="checkbox" name="force" value="1"
-          style="width:auto"> interrupt running tasks</label>
-        <button class="btn ghost sm" {disabled}>Install / switch</button>
-      </form>{why}{warn}"""
+          <span class="muted">(running: <b>{esc(cur)}</b>)</span></label>
+          <select name="choice" id="llm-choice">{sel_html}</select></div>
+        <div class="muted" style="margin-top:4px">● active · ✓ downloaded ·
+          ◐ partly downloaded (Download resumes it) · ★ recommended for this host ·
+          ⚠ may not fit: usable, but expect it to be very slow or to swap</div>
+        <div id="llm-note" class="muted" style="margin-top:4px"></div>
+        <div class="inline" style="margin-top:8px">
+          <button class="btn ghost sm" name="action" value="download" id="llm-dl">Download</button>
+          <button class="btn ghost sm" name="action" value="switch" id="llm-sw">Switch to this model</button>
+          <label style="display:inline"><input type="checkbox" name="force" value="1"
+            style="width:auto"> interrupt running tasks (switch)</label>
+          <button class="btn ghost sm" name="action" value="delete" id="llm-del">Delete</button>
+        </div>
+      </form>
+      <div id="llm-prog" data-state="{esc(prog['state'])}" style="margin-top:8px">{_llm_progress_html(prog)}</div>
+      {why}{warn}{no_srv}
+      <script>
+      (function(){{
+        var f=document.getElementById('llm-form'); if(!f) return;
+        var sel=document.getElementById('llm-choice'), note=document.getElementById('llm-note');
+        var dl=document.getElementById('llm-dl'), sw=document.getElementById('llm-sw'),
+            del=document.getElementById('llm-del');
+        var can=f.dataset.can==='1', busy=f.dataset.busy==='1', srv=f.dataset.srv==='1';
+        function sync(){{
+          var o=sel.options[sel.selectedIndex]; if(!o) return; var d=o.dataset;
+          var off=!can||busy||o.disabled;
+          dl.disabled=off||!srv||d.dl==='1'||d.act==='1';
+          sw.disabled=off||d.act==='1';
+          del.disabled=off||!srv||d.act==='1'||!(d.dl==='1'||d.part==='1');
+          var t=d.act==='1'?'The model server runs this model now.':
+                d.dl==='1'?'Downloaded: switching to it needs no new download.':
+                d.part==='1'?'Partly downloaded: Download resumes it.':
+                'Not downloaded: Download fetches it without switching; Switch downloads it first.';
+          if(d.fit==='0') t+=' ⚠ It may not fit this host: expect it to be very slow or to swap.';
+          if(busy) t+=' (a model or software update job is in progress)';
+          note.textContent=t;
+        }}
+        sel.addEventListener('change',sync); sync();
+        del.addEventListener('click',function(e){{
+          var o=sel.options[sel.selectedIndex];
+          if(!confirm('Delete the downloaded '+(o?o.dataset.name:'model')+'?')) e.preventDefault(); }});
+        sw.addEventListener('click',function(e){{
+          var o=sel.options[sel.selectedIndex];
+          if(o&&o.dataset.fit==='0'&&!confirm(o.dataset.name+' may not fit this host and '+
+             'could be very slow or swap. Switch anyway?')) e.preventDefault(); }});
+        var box=document.getElementById('llm-prog'), last=null;
+        var txt={{preparing:'Preparing (fetching the installer)…',downloading:'Downloading…',
+          verifying:'Verifying the SHA-256 checksum…',
+          installing:'Switching: the installer is restarting the services…',
+          finishing:'Finishing…',deleting:'Deleting…'}};
+        function fmt(s){{ s=Math.max(0,Math.round(s)); var m=Math.floor(s/60);
+          return m>=60?Math.floor(m/60)+'h '+(m%60)+'m':m+'m '+(s%60)+'s'; }}
+        function mb(n){{ return Math.round(n/1048576).toLocaleString(); }}
+        function render(p){{
+          if(p.state==='idle'){{ location.reload(); return false; }}
+          var act=(p.action||'').charAt(0).toUpperCase()+(p.action||'').slice(1);
+          var head=document.createElement('div'), b=document.createElement('b');
+          b.textContent=p.name||'';
+          var bar=document.createElement('progress'); bar.style.width='100%';
+          var line;
+          if(p.state==='queued'){{
+            head.appendChild(document.createTextNode(act+' of '));
+            line=' requested; the updater picks it up within a minute…';
+          }} else {{
+            head.appendChild(document.createTextNode(act+' '));
+            line=': '+(txt[p.phase]||'Working…');
+            if(p.phase==='downloading'&&p.total){{
+              line+=' '+mb(p.bytes)+' of '+mb(p.total)+' MB';
+              var now=Date.now();
+              if(last&&p.bytes>last.b){{
+                var rate=(p.bytes-last.b)/((now-last.t)/1000);
+                line+=' · '+(rate/1048576).toFixed(1)+' MB/s · about '+
+                      fmt((p.total-p.bytes)/rate)+' left';
+              }}
+              last={{b:p.bytes,t:now}};
+              if(p.pct!==null&&p.pct!==undefined){{ bar.max=100; bar.value=p.pct; }}
+            }}
+          }}
+          head.appendChild(b); head.appendChild(document.createTextNode(line));
+          box.replaceChildren(head,bar);
+          return true;
+        }}
+        function poll(){{
+          fetch('/api/v1/settings/reasoner/model/progress',{{headers:{{'Accept':'application/json'}}}})
+            .then(function(r){{ if(!r.ok) throw r; return r.json(); }})
+            .then(function(j){{ if(render(j.data||j)) setTimeout(poll,2000); }})
+            // the WebUI itself restarts during a switch: keep trying
+            .catch(function(){{ setTimeout(poll,3000); }});
+        }}
+        if(box.dataset.state!=='idle') setTimeout(poll,1500);
+      }})();
+      </script>"""
 
 
 def _reasoner_card() -> str:
@@ -6612,16 +6927,25 @@ def task_approval(tid, aid):
 
 @app.route("/settings/reasoner/model", methods=["POST"])
 def settings_llm_model():
+    choice = request.form.get("choice", "")
+    if choice:                                   # "bimo:Q5_K_M" | "test"
+        model, _, quant = choice.partition(":")
+    else:                                        # older form: model + size selects
+        model = request.form.get("model", "")
+        # the size select is ignored for the test model
+        quant = request.form.get("quant", "") if model == "bimo" else ""
+    action = request.form.get("action", "switch")
     try:
-        svc_llm_model_request(request.form.get("model", ""),
-                              force=request.form.get("force") == "1",
-                              # the size select is ignored for the test model
-                              quant=(request.form.get("quant", "")
-                                     if request.form.get("model") == "bimo" else ""))
+        svc_llm_model_request(model, force=request.form.get("force") == "1",
+                              quant=quant, action=action)
     except ServiceError as e:
         flash(str(e)); return redirect(url_for("settings"))
-    flash("Local model install requested. The updater re-runs the installer now and "
-          "restarts the services; progress shows under Software updates.")
+    flash({"download": "Model download requested. Progress shows under Reasoner; the "
+                       "model server keeps running and nothing restarts.",
+           "delete": "Model delete requested; the list updates when the updater has "
+                     "run (within a minute)."}.get(
+        action, "Local model switch requested. The updater re-runs the installer now and "
+                "restarts the services; progress shows under Reasoner."))
     return redirect(url_for("settings"))
 
 

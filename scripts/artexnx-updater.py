@@ -70,6 +70,14 @@ LLM_QUANT_FLAGS = {
     "Q5_K_M": ["--llm-quant", "Q5_K_M"],
     "Q8_0": ["--llm-quant", "Q8_0"],
 }
+# ...and what to do with that model. "" = install / switch (the full installer,
+# services restart). download / delete touch ONE model file and change nothing
+# else: install.sh returns before any other step (no code update, no restarts).
+LLM_ACTION_FLAGS = {
+    "": [],
+    "download": ["--llm-fetch-only"],
+    "delete": ["--llm-delete-model"],
+}
 
 
 def valid_ref(ref) -> bool:
@@ -170,8 +178,13 @@ def read_request(path: str) -> dict | None:
         raise ValueError("invalid llm_quant in request")
     if llm_quant and llm_model != "bimo":
         raise ValueError("llm_quant needs llm_model bimo")
+    llm_action = data.get("llm_action") or ""
+    if not isinstance(llm_action, str) or llm_action not in LLM_ACTION_FLAGS:
+        raise ValueError("invalid llm_action in request")
+    if llm_action and not (llm_model == "test" or (llm_model == "bimo" and llm_quant)):
+        raise ValueError("llm_action needs llm_model test, or bimo with llm_quant")
     return {"ref": ref, "run_at": run_at, "requested_by": who, "llm_model": llm_model,
-            "llm_quant": llm_quant}
+            "llm_quant": llm_quant, "llm_action": llm_action}
 
 
 # --------------------------------------------------------------------------- #
@@ -225,9 +238,12 @@ def read_version(path: str) -> str:
 
 
 def run_install(src: str, repo: str, ref: str, log_file: str, llm_model: str = "",
-                llm_quant: str = "") -> int:
+                llm_quant: str = "", llm_action: str = "") -> int:
+    model_flags = LLM_MODEL_FLAGS[llm_model]
+    if llm_action:   # one model file only: the model, never --reasoner
+        model_flags = [*LLM_ACTION_FLAGS[llm_action], *model_flags[2:]]
     cmd = ["bash", os.path.join(src, "install.sh"), "--update", "--yes",
-           "--source", src, "--ref", ref, "--repo", repo, *LLM_MODEL_FLAGS[llm_model],
+           "--source", src, "--ref", ref, "--repo", repo, *model_flags,
            *(LLM_QUANT_FLAGS[llm_quant] if llm_model == "bimo" else [])]
     fd = os.open(log_file, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "a") as lf:
@@ -283,11 +299,14 @@ def main() -> int:
     os.unlink(req_path)                            # consume it (unlinks a link, never follows)
     from_v = read_version(os.path.join(prefix, "VERSION"))
     ref = req["ref"]
+    action = req["llm_action"]
+    model = " ".join(x for x in (req["llm_model"], req["llm_quant"]) if x)
     write_status(status_file, state="running", phase="downloading", ref=ref, repo=repo,
                  from_version=from_v, to_version="", requested_by=req["requested_by"],
-                 started_at=int(time.time()), finished_at=0, message="", log_file=log_file)
-    log(log_file, f"update starting: {repo}@{ref} (installed {from_v}) "
-                  f"requested_by={req['requested_by'] or '-'}"
+                 started_at=int(time.time()), finished_at=0, message="", log_file=log_file,
+                 llm_model=req["llm_model"], llm_quant=req["llm_quant"], llm_action=action)
+    log(log_file, f"{'model ' + action if action else 'update'} starting: {repo}@{ref} "
+                  f"(installed {from_v}) requested_by={req['requested_by'] or '-'}"
                   + (f" llm_model={req['llm_model']}" if req["llm_model"] else "")
                   + (f" llm_quant={req['llm_quant']}" if req["llm_quant"] else ""))
 
@@ -301,20 +320,26 @@ def main() -> int:
             write_status(status_file, state="failed", phase="", message=msg,
                          finished_at=int(time.time()))
             return 1
-        new_v = read_version(os.path.join(src, "VERSION"))
-        write_status(status_file, phase="installing", to_version=new_v)
+        # a model download / delete installs no code: the version stays
+        new_v = from_v if action else read_version(os.path.join(src, "VERSION"))
+        write_status(status_file, phase="model" if action else "installing", to_version=new_v)
         if a.no_install:
             log(log_file, f"downloaded {repo}@{ref} ({new_v}); --no-install, stopping")
             write_status(status_file, state="success", phase="", finished_at=int(time.time()),
                          message="download validated (--no-install; nothing changed)")
             return 0
         log(log_file, f"downloaded {repo}@{ref} ({new_v}); running install.sh --update")
-        rc = run_install(src, repo, ref, log_file, req["llm_model"], req["llm_quant"])
+        rc = run_install(src, repo, ref, log_file, req["llm_model"], req["llm_quant"],
+                         action)
         installed = read_version(os.path.join(prefix, "VERSION"))
         if rc == 0:
-            model = " ".join(x for x in (req["llm_model"], req["llm_quant"]) if x)
-            msg = f"updated {from_v} -> {installed}; services restarted" + (
-                f"; local model: {model}" if model else "")
+            if action:
+                msg = (f"local model {model} downloaded and verified (not switched; "
+                       "nothing restarted)" if action == "download"
+                       else f"local model {model} deleted")
+            else:
+                msg = f"updated {from_v} -> {installed}; services restarted" + (
+                    f"; local model: {model}" if model else "")
             log(log_file, msg)
             write_status(status_file, state="success", phase="", to_version=installed,
                          message=msg, finished_at=int(time.time()))

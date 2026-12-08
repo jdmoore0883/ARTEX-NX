@@ -295,14 +295,18 @@ def read_request(conf: dict | None = None) -> dict:
 
 LLM_MODELS = ("test", "bimo")
 LLM_QUANTS = ("Q4_0", "Q4_K_M", "Q5_K_M", "Q8_0")   # Bimo sizes; "" = auto
+# "" = install / switch; download / delete touch one model file, nothing else.
+LLM_ACTIONS = ("download", "delete")
 
 
 def write_request(ref: str, run_at: int, requested_by: str, from_version: str,
                   conf: dict | None = None, llm_model: str = "",
-                  llm_quant: str = "") -> dict:
+                  llm_quant: str = "", llm_action: str = "") -> dict:
     """Atomically write the request file (replaces any pending request).
     `llm_model` ("test" | "bimo") also installs/switches the local model;
-    `llm_quant` (one of LLM_QUANTS, bimo only; "" = auto) picks Bimo's size."""
+    `llm_quant` (one of LLM_QUANTS, bimo only; "" = auto) picks Bimo's size.
+    `llm_action` ("download" | "delete") only downloads / deletes that model
+    file instead (bimo needs an explicit size)."""
     conf = conf if conf is not None else load_conf()
     avail = availability(conf)
     if not avail["can_apply"]:
@@ -313,12 +317,17 @@ def write_request(ref: str, run_at: int, requested_by: str, from_version: str,
         raise UpdateError(f"invalid local model: {llm_model!r}")
     if llm_quant and (llm_quant not in LLM_QUANTS or llm_model != "bimo"):
         raise UpdateError(f"invalid model size: {llm_quant!r}")
+    if llm_action and (llm_action not in LLM_ACTIONS or not (
+            llm_model == "test" or (llm_model == "bimo" and llm_quant))):
+        raise UpdateError(f"invalid model action: {llm_action!r}")
     req = {"ref": ref, "run_at": int(run_at), "requested_at": int(time.time()),
            "requested_by": (requested_by or "")[:64], "from_version": from_version[:40]}
     if llm_model:
         req["llm_model"] = llm_model
     if llm_quant:
         req["llm_quant"] = llm_quant
+    if llm_action:
+        req["llm_action"] = llm_action
     rp = request_path(conf)
     tmp = f"{rp}.tmp{os.getpid()}"
     with open(tmp, "w") as f:

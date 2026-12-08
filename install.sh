@@ -104,6 +104,11 @@ Reasoner / local model options (all, web, llm):
   --llm-ctx N           context length (default: largest of 32768/16384/8192 that fits)
   --llm-build B         prebuilt (default) | source (CUDA build; needs nvcc) |
                         cuda-toolkit (apt-install the CUDA toolkit, then build)
+  --llm-fetch-only      with --llm-model (and --llm-quant for bimo): ONLY download +
+                        verify that model into the existing model server's models
+                        dir. Nothing else changes; no service is restarted
+  --llm-delete-model    with --llm-model (and --llm-quant for bimo): delete that
+                        downloaded model (refused while the model server uses it)
   --with-claude         also install the Claude CLI when the reasoner is local
                         (needed for "fall back to Claude" or a Claude planner)
 
@@ -188,6 +193,7 @@ init_settings() {
   RES_RAM_MB=0; RES_DISK_MB=0; RES_CPUS=1; RES_GPU=""; RES_VRAM_MB=0; RES_NVCC=0; RES_NVIDIA_PCI=0
   LLM_CHANGED=0                         # something about the model server changed -> restart it
   LLM_BIN_MISSING=0
+  LLM_ACTION=""                         # "" | fetch (--llm-fetch-only) | delete (--llm-delete-model)
   REASONER_GIVEN=0                      # --reasoner / ARTEXNX_REASONER / --llm-url given explicitly
 }
 
@@ -217,6 +223,8 @@ parse_args() {
       --llm-ctx=*)     LLM_CTX="${1#*=}" ;;
       --llm-build)     LLM_BUILD="${2:?--llm-build needs a value}"; shift ;;
       --llm-build=*)   LLM_BUILD="${1#*=}" ;;
+      --llm-fetch-only)   LLM_ACTION="fetch" ;;
+      --llm-delete-model) LLM_ACTION="delete" ;;
       --web|--services|--web-only)    MODE="web" ;;
       --update|--upgrade)             WANT_UPDATE=1 ;;
       --yes|-y)                       ASSUME_YES=1 ;;
@@ -268,6 +276,13 @@ parse_args() {
   [[ -z "${LLM_PORT}" || "${LLM_PORT}" =~ ^[0-9]+$ ]] || die "--llm-port must be a number"
   [[ -n "${LLM_URL}" ]] && REASONER="local"
   [[ -n "${REASONER}" ]] && REASONER_GIVEN=1
+  if [[ -n "${LLM_ACTION}" ]]; then
+    case "${LLM_MODEL}" in
+      bimo) [[ -n "${LLM_QUANT}" ]] || die "--llm-fetch-only / --llm-delete-model with bimo need --llm-quant" ;;
+      test) ;;
+      *) die "--llm-fetch-only / --llm-delete-model need --llm-model bimo (with --llm-quant) or test" ;;
+    esac
+  fi
   return 0
 }
 
@@ -1388,12 +1403,62 @@ fetch_model() {   # $1 models dir — sets LLM_MODEL_PATH; downloads (resumable)
     avail="$(df -Pm "${mdir}" | awk 'NR==2{print $4}')"
     [[ "${avail:-0}" -gt $(( mb + 200 )) ]] || die "not enough disk in ${mdir} (${avail} MB free, ~${mb} MB needed)"
     say "Downloading the model ${name} (~${mb} MB, resumable: re-run the installer if it stops)"
+    _part_total "${url}" > "${part}.total" || rm -f -- "${part}.total"
+    chmod 0644 "${part}.total" 2>/dev/null || true
     curl -fL --retry 5 -C - -o "${part}" "${url}" </dev/null \
       || die "model download failed (re-run the same command to resume): ${url}"
-    _sha_ok "${part}" "${sha}" || { rm -f -- "${part}"; die "SHA-256 mismatch for ${name}; deleted the download"; }
+    chmod 0644 "${part}" 2>/dev/null || true
+    say "Verifying the SHA-256 of ${name}"
+    _sha_ok "${part}" "${sha}" || { rm -f -- "${part}" "${part}.total"; die "SHA-256 mismatch for ${name}; deleted the download"; }
   fi
   mv -f "${part}" "${LLM_MODEL_PATH}"; chmod 0644 "${LLM_MODEL_PATH}"
+  rm -f -- "${part}.total"
   LLM_CHANGED=1
+}
+
+_part_total() {   # $1 url — the download's size in bytes (for the WebUI progress bar); fails if unknown
+  local n
+  n="$(curl -fsIL --max-time 30 "$1" </dev/null | tr -d '\r' \
+       | awk 'tolower($1)=="content-length:"{v=$2} END{print v}')"
+  [[ "${n}" =~ ^[0-9]+$ && "${n}" -gt 0 ]] && echo "${n}"
+}
+
+_model_name() {   # file name of LLM_MODEL (bimo + LLM_QUANT | test) from the pins
+  case "${LLM_MODEL}" in
+    bimo) _bimo_file "${LLM_QUANT}" ;;
+    test) echo "${ARTEXNX_LLM_TEST_FILE}" ;;
+  esac
+}
+
+llm_model_action() {   # --llm-fetch-only / --llm-delete-model: touch ONE model file, nothing else
+  local dir="${EXIST_LLM_DIR}" name active
+  [[ "${EXIST_LLM}" -eq 1 && -n "${dir}" ]] \
+    || die "no local model server on this host (artexnx-llm.service); install one first"
+  [[ "${dir}" == /?*/?* && -d "${dir}/models" ]] \
+    || die "refusing an unsafe model server directory: '${dir}'"
+  load_pins
+  case "${LLM_MODEL}" in
+    bimo) _bimo_available "${LLM_QUANT}" \
+            || die "the ${ARTEXNX_LLM_MODEL_NAME} ${LLM_QUANT} download is not configured (scripts/llm-pins.conf)" ;;
+    test) _test_available || die "the test model download is not configured (scripts/llm-pins.conf)" ;;
+  esac
+  name="$(_model_name)"
+  [[ -n "${name}" && "${name}" != */* && "${name}" != .* ]] || die "invalid model file name in the pins: '${name}'"
+  active="$(basename "$(_unit_flag -m)")"
+  if [[ "${DRYRUN}" -eq 1 ]]; then
+    echo "(dry run) would ${LLM_ACTION} ${dir}/models/${name}"; return 0
+  fi
+  case "${LLM_ACTION}" in
+    fetch)
+      say "Downloading only (the model server is not changed or restarted)"
+      fetch_model "${dir}/models"
+      say "Model ready: ${LLM_MODEL_PATH}" ;;
+    delete)
+      [[ "${name}" != "${active}" ]] \
+        || die "${name} is the model the server runs now; switch to another model first"
+      rm -f -- "${dir}/models/${name}" "${dir}/models/${name}.part" "${dir}/models/${name}.part.total"
+      say "Deleted ${dir}/models/${name} (and any partial download)" ;;
+  esac
 }
 
 write_llm_service() {   # writes artexnx-llm.service; sets LLM_CHANGED when it differs
@@ -1633,6 +1698,10 @@ main() {
   fi
   # 1) quick read-only checks  2) ALL questions  3) the plan + one "Proceed?"  4) run
   detect_existing
+  if [[ -n "${LLM_ACTION}" ]]; then   # one model file only: no questions, no plan, no restarts
+    llm_model_action
+    return 0
+  fi
   detect_resources
   select_mode
   resolve_settings
