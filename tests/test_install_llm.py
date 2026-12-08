@@ -196,6 +196,19 @@ class DryRunPlans(unittest.TestCase):
         self.assertNotEqual(self._dry("--reasoner", "gpt").returncode, 0)
         self.assertNotEqual(self._dry("--llm-quant", "Q2").returncode, 0)
 
+    def test_quant_implies_bimo(self):
+        r = self._dry("--all", "--reasoner", "local", "--llm-quant", "Q4_K_M")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Bimo-7B-CyberAgent Q4_K_M", r.stdout)
+        r = self._dry("--all", "--reasoner", "local", "--llm-test-model", "--llm-quant", "Q8_0")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("bimo only", r.stderr)
+
+    def test_unhosted_quant_refused_up_front(self):
+        r = self._dry("--all", "--reasoner", "local", "--llm-quant", "Q4_0")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("Q4_0 download is not configured yet", r.stderr)
+
 
 class ShippedPins(unittest.TestCase):
     """The pins that ARE filled in must be well-formed (tag, asset, 64-hex SHA, pinned URL)."""
@@ -252,6 +265,32 @@ class QuantFit(unittest.TestCase):
         self.assertEqual(lines[1], "12000 Q5_K_M 32768 fit")
         self.assertEqual(lines[2], "16000 Q8_0 32768 fit")
         self.assertEqual(lines[3], "vram Q4_K_M 16384")
+
+    def test_explicit_quant_shrinks_context_and_q4_0_is_never_auto(self):
+        script = textwrap.dedent("""\
+            source <(sed '$d' "$INSTALL"); init_settings; SRC="$ROOT"; load_pins
+            ARTEXNX_LLM_GGUF_BASE_URL=https://example.test
+            for q in Q4_0 Q4_K_M Q5_K_M Q8_0; do
+              printf -v "ARTEXNX_LLM_GGUF_FILE_$q" '%s' "f-$q.gguf"
+              printf -v "ARTEXNX_LLM_GGUF_SHA256_$q" '%s' abc
+            done
+            ARTEXNX_LLM_GGUF_MB_Q4_0=4100; ARTEXNX_LLM_GGUF_MB_Q4_K_M=4700
+            ARTEXNX_LLM_GGUF_MB_Q5_K_M=5450; ARTEXNX_LLM_GGUF_MB_Q8_0=8100
+            ARTEXNX_LLM_KV_KIB_PER_TOKEN=56; RES_GPU=""
+            RES_RAM_MB=13000; LLM_QUANT=Q8_0; LLM_CTX=""
+            choose_fit && r=fit || r=nofit; echo "$LLM_QUANT $LLM_CTX $r"
+            RES_RAM_MB=8700; LLM_QUANT=Q4_0; LLM_CTX=""
+            choose_fit && r=fit || r=nofit; echo "$LLM_QUANT $LLM_CTX $r"
+            RES_RAM_MB=8700; LLM_QUANT=""; LLM_CTX=""
+            choose_fit && r=fit || r=nofit; echo "$LLM_QUANT $LLM_CTX $r"
+        """)
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                           env={**os.environ, "INSTALL": INSTALL, "ROOT": ROOT}, timeout=60, check=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.split("\n")[:3], [
+            "Q8_0 16384 fit",          # explicit size: largest context that fits
+            "Q4_0 8192 fit",
+            "Q4_K_M 8192 nofit"])      # auto never falls to Q4_0
 
 
 if __name__ == "__main__":

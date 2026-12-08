@@ -62,6 +62,14 @@ LLM_MODEL_FLAGS = {
     "test": ["--reasoner", "local", "--llm-model", "test"],
     "bimo": ["--reasoner", "local", "--llm-model", "bimo"],
 }
+# ...and, with llm_model "bimo", its size. "" = auto (largest that fits the host).
+LLM_QUANT_FLAGS = {
+    "": [],
+    "Q4_0": ["--llm-quant", "Q4_0"],
+    "Q4_K_M": ["--llm-quant", "Q4_K_M"],
+    "Q5_K_M": ["--llm-quant", "Q5_K_M"],
+    "Q8_0": ["--llm-quant", "Q8_0"],
+}
 
 
 def valid_ref(ref) -> bool:
@@ -157,7 +165,13 @@ def read_request(path: str) -> dict | None:
     llm_model = data.get("llm_model") or ""
     if not isinstance(llm_model, str) or llm_model not in LLM_MODEL_FLAGS:
         raise ValueError("invalid llm_model in request")
-    return {"ref": ref, "run_at": run_at, "requested_by": who, "llm_model": llm_model}
+    llm_quant = data.get("llm_quant") or ""
+    if not isinstance(llm_quant, str) or llm_quant not in LLM_QUANT_FLAGS:
+        raise ValueError("invalid llm_quant in request")
+    if llm_quant and llm_model != "bimo":
+        raise ValueError("llm_quant needs llm_model bimo")
+    return {"ref": ref, "run_at": run_at, "requested_by": who, "llm_model": llm_model,
+            "llm_quant": llm_quant}
 
 
 # --------------------------------------------------------------------------- #
@@ -210,9 +224,11 @@ def read_version(path: str) -> str:
         return "unknown"
 
 
-def run_install(src: str, repo: str, ref: str, log_file: str, llm_model: str = "") -> int:
+def run_install(src: str, repo: str, ref: str, log_file: str, llm_model: str = "",
+                llm_quant: str = "") -> int:
     cmd = ["bash", os.path.join(src, "install.sh"), "--update", "--yes",
-           "--source", src, "--ref", ref, "--repo", repo, *LLM_MODEL_FLAGS[llm_model]]
+           "--source", src, "--ref", ref, "--repo", repo, *LLM_MODEL_FLAGS[llm_model],
+           *(LLM_QUANT_FLAGS[llm_quant] if llm_model == "bimo" else [])]
     fd = os.open(log_file, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "a") as lf:
         lf.write(f"[{now_iso()}] $ {' '.join(cmd)}\n")
@@ -272,7 +288,8 @@ def main() -> int:
                  started_at=int(time.time()), finished_at=0, message="", log_file=log_file)
     log(log_file, f"update starting: {repo}@{ref} (installed {from_v}) "
                   f"requested_by={req['requested_by'] or '-'}"
-                  + (f" llm_model={req['llm_model']}" if req["llm_model"] else ""))
+                  + (f" llm_model={req['llm_model']}" if req["llm_model"] else "")
+                  + (f" llm_quant={req['llm_quant']}" if req["llm_quant"] else ""))
 
     work = tempfile.mkdtemp(prefix="artexnx-update.")   # root-only, 0700
     try:
@@ -292,11 +309,12 @@ def main() -> int:
                          message="download validated (--no-install; nothing changed)")
             return 0
         log(log_file, f"downloaded {repo}@{ref} ({new_v}); running install.sh --update")
-        rc = run_install(src, repo, ref, log_file, req["llm_model"])
+        rc = run_install(src, repo, ref, log_file, req["llm_model"], req["llm_quant"])
         installed = read_version(os.path.join(prefix, "VERSION"))
         if rc == 0:
+            model = " ".join(x for x in (req["llm_model"], req["llm_quant"]) if x)
             msg = f"updated {from_v} -> {installed}; services restarted" + (
-                f"; local model: {req['llm_model']}" if req["llm_model"] else "")
+                f"; local model: {model}" if model else "")
             log(log_file, msg)
             write_status(status_file, state="success", phase="", to_version=installed,
                          message=msg, finished_at=int(time.time()))

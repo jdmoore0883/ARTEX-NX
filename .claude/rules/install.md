@@ -47,7 +47,10 @@ paths:
   units. `start_services` must never restart `artexnx-update.service` (it is
   what runs install.sh during a WebUI update). uninstall.sh removes it all.
   A request may carry `llm_model` (only `test`|`bimo`, validated as a str in
-  `read_request`); the updater appends FIXED flags from `LLM_MODEL_FLAGS`. Never
+  `read_request`) and, with `bimo`, `llm_quant` (Q4_0|Q4_K_M|Q5_K_M|Q8_0); the
+  updater appends FIXED flags from `LLM_MODEL_FLAGS` / `LLM_QUANT_FLAGS`.
+  `--llm-quant` implies `--llm-model bimo`. `choose_fit`'s auto order is
+  mirrored in webui/app.py `_LLM_FIT_AUTO`: change both together. Never
   pass request content to install.sh any other way: the request dir is
   writable by the unprivileged WebUI user.
 - The old `install-allinone.sh` + `tool-agent/install.sh` are deprecated forwarders.

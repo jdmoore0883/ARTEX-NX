@@ -161,7 +161,9 @@ With the local model, the installer adds an `artexnx-llm` service. It runs as
 its own locked-down system user, listens on `127.0.0.1:8798`, and needs a bearer
 token from `<prefix>/llm/api-key`. The installer:
 - picks the largest quantization and context that fit your RAM (or NVIDIA VRAM):
-  Q4_K_M, Q5_K_M or Q8_0, at 8k/16k/32k context;
+  Q4_K_M, Q5_K_M or Q8_0, at 8k/16k/32k context. `--llm-quant Q` fixes the size
+  instead (Q4_0 too, once pinned; never picked automatically). An installed
+  size can also be switched in **Settings → Reasoner → Bimo size**;
 - downloads and SHA-256-verifies the model. The download is resumable: re-run the
   installer if it stops;
 - installs llama.cpp. With an NVIDIA GPU and the CUDA toolkit it offers a
@@ -178,6 +180,7 @@ sudo ./install.sh --all --reasoner local                    # Bimo-7B, sized for
 sudo ./install.sh --all --reasoner local --llm-test-model   # tiny TEST model (small boxes)
 sudo ./install.sh --all --reasoner local --llm-model-file ~/models/my.gguf
 sudo ./install.sh --update --reasoner local                 # switch an existing install
+sudo ./install.sh --update --llm-quant Q4_K_M               # switch Bimo's size (faster on CPU)
 ```
 
 > **Status:** every download is pinned (exact version + SHA-256) in

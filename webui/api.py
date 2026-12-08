@@ -1284,22 +1284,28 @@ def update_reasoner():
 @op("GET", "/settings/reasoner/models", "Local models installable from the WebUI",
     "Settings")
 def get_llm_models():
-    """Each model, whether its download is configured yet, the installed one, and
-    whether the root updater can apply a change here."""
+    """Each model, whether its download is configured yet, the installed one (and
+    Bimo size), Bimo's sizes with whether each fits this host, and whether the
+    root updater can apply a change here."""
     return ok(M.svc_llm_models())
 
 
 @op("POST", "/settings/reasoner/model", "Install / switch the local model on this host",
     "Settings", ui=["settings_llm_model"], json_body=obj({
         "model": {"type": "string", "enum": ["bimo", "test"]},
+        "quant": {"type": "string", "enum": ["", "auto", "Q4_0", "Q4_K_M", "Q5_K_M", "Q8_0"],
+                  "description": "Bimo size (bimo only); empty/auto = the largest that "
+                  "fits this host"},
         "force": {**BOOL, "description": "Interrupt running/queued tasks (the services "
                   "restart)"}}, ["model"]))
 def request_llm_model():
     """Asks the root updater to re-run the installer (installed branch) with
-    `--reasoner local --llm-model <model>`. 409 while tasks run unless force, or
-    when that download is not configured yet; 503 without the updater."""
+    `--reasoner local --llm-model <model>` (and `--llm-quant <quant>` for bimo).
+    409 while tasks run unless force, or when that download is not configured
+    yet; 503 without the updater."""
     d = body()
-    return ok(M.svc_llm_model_request(d.get("model", ""), force=bool(d.get("force"))))
+    return ok(M.svc_llm_model_request(d.get("model", ""), force=bool(d.get("force")),
+                                      quant=str(d.get("quant") or "")))
 
 
 _APPROVAL_SCHEMA = {"type": "string", "enum": ["off", "llm", "all"],

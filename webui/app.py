@@ -1231,14 +1231,98 @@ def _pinned(v: str) -> bool:
     return bool(v) and not v.startswith("__REPLACE_ME_")
 
 
+# Bimo sizes the WebUI offers (updater.LLM_QUANTS), and install.sh choose_fit's
+# auto order: Q4_0 is never auto-picked. Keep in sync with install.sh.
+_LLM_QUANT_NOTES = {"Q8_0": "best quality, slowest",
+                    "Q5_K_M": "balanced",
+                    "Q4_K_M": "faster, a little less accurate",
+                    "Q4_0": "fastest on CPU, lowest quality (dev / low-end boxes)"}
+_LLM_FIT_AUTO = (("Q8_0", 32768), ("Q5_K_M", 32768), ("Q4_K_M", 32768),
+                 ("Q5_K_M", 16384), ("Q4_K_M", 16384), ("Q4_K_M", 8192))
+LLM_UNIT = "/etc/systemd/system/artexnx-llm.service"
+
+
+_HOST_MEM: dict = {}
+
+
+def _llm_mem_budget_mb() -> int:
+    """Memory the model may use on this host, as install.sh _mem_budget_mb:
+    NVIDIA VRAM - 500 MB, else RAM - 2500 MB. Cached for the process."""
+    if "budget" not in _HOST_MEM:
+        ram = vram = 0
+        try:
+            with open("/proc/meminfo") as f:
+                for line in f:
+                    if line.startswith("MemTotal:"):
+                        ram = int(line.split()[1]) // 1024
+                        break
+        except (OSError, ValueError, IndexError):
+            pass
+        import shutil as _sh
+        import subprocess as _sp
+        if _sh.which("nvidia-smi"):
+            try:
+                out = _sp.run(["nvidia-smi", "--query-gpu=memory.total",
+                               "--format=csv,noheader,nounits"], capture_output=True,
+                              text=True, timeout=5, stdin=_sp.DEVNULL, check=False).stdout
+                vram = int("".join(c for c in out.split("\n")[0] if c.isdigit()) or 0)
+            except (OSError, _sp.SubprocessError, ValueError):
+                vram = 0
+        _HOST_MEM["budget"] = vram - 500 if vram > 0 else ram - 2500
+    return _HOST_MEM["budget"]
+
+
+def _llm_installed_quant(pins: dict) -> str:
+    """The Bimo size the model server runs now: the artexnx-llm unit's `-m` file
+    matched against the pinned file names ("" if unknown / not Bimo)."""
+    try:
+        with open(LLM_UNIT) as f:
+            line = next((x for x in f if x.startswith("ExecStart=")), "")
+    except OSError:
+        return ""
+    words = line.split()
+    path = words[words.index("-m") + 1] if "-m" in words[:-1] else ""
+    name = os.path.basename(path)
+    return next((q for q in _LLM_QUANT_NOTES
+                 if name and pins.get(f"ARTEXNX_LLM_GGUF_FILE_{q}") == name), "")
+
+
+def _llm_quants(pins: dict) -> tuple[list, str]:
+    """Each Bimo size: download configured?, size, the largest context that fits
+    this host (0 = none). Plus the size Auto would pick here."""
+    base_ok = _pinned(pins.get("ARTEXNX_LLM_GGUF_BASE_URL", ""))
+    try:
+        kv = int(pins.get("ARTEXNX_LLM_KV_KIB_PER_TOKEN") or 56)
+    except ValueError:
+        kv = 56
+    budget = _llm_mem_budget_mb()
+
+    def mb(q: str) -> int:
+        try:
+            return int(pins.get(f"ARTEXNX_LLM_GGUF_MB_{q}") or 0)
+        except ValueError:
+            return 0
+
+    def fits(q: str, c: int) -> bool:
+        return mb(q) + c * kv // 1024 + 1500 <= budget
+
+    out = []
+    for q, note in _LLM_QUANT_NOTES.items():
+        ok = (base_ok and _pinned(pins.get(f"ARTEXNX_LLM_GGUF_FILE_{q}", "")) and
+              _pinned(pins.get(f"ARTEXNX_LLM_GGUF_SHA256_{q}", "")))
+        ctx = next((c for c in (32768, 16384, 8192) if fits(q, c)), 0) if ok else 0
+        out.append({"id": q, "available": ok, "mb": mb(q), "fits_ctx": ctx, "note": note})
+    avail = {x["id"] for x in out if x["available"]}
+    auto = next((q for q, c in _LLM_FIT_AUTO if q in avail and fits(q, c)), "")
+    return out, auto
+
+
 def svc_llm_models() -> dict:
     """Which local models can be installed from the WebUI (via the root updater),
-    whether each download is configured yet, and the installed one."""
+    whether each download is configured yet, the installed one, and Bimo's sizes."""
     pins = _llm_pins()
-    bimo_ok = _pinned(pins.get("ARTEXNX_LLM_GGUF_BASE_URL", "")) and any(
-        _pinned(pins.get(f"ARTEXNX_LLM_GGUF_FILE_{q}", "")) and
-        _pinned(pins.get(f"ARTEXNX_LLM_GGUF_SHA256_{q}", ""))
-        for q in ("Q4_K_M", "Q5_K_M", "Q8_0"))
+    quants, auto_quant = _llm_quants(pins)
+    bimo_ok = any(q["available"] for q in quants if q["id"] != "Q4_0")
     test_ok = (_pinned(pins.get("ARTEXNX_LLM_TEST_URL", "")) and
                _pinned(pins.get("ARTEXNX_LLM_TEST_SHA256", "")))
     llama_ok = _pinned(pins.get("ARTEXNX_LLAMACPP_TAG", ""))
@@ -1251,6 +1335,9 @@ def svc_llm_models() -> dict:
     avail = updater.availability()
     return {
         "installed": installed,          # bimo | test | file | "" (none on this host)
+        "installed_quant": _llm_installed_quant(pins) if installed == "bimo" else "",
+        "quants": quants,                # Bimo sizes; fits_ctx 0 = too big for this host
+        "auto_quant": auto_quant,        # what "auto" picks here ("" = nothing fits)
         "models": [
             {"id": "bimo", "name": pins.get("ARTEXNX_LLM_MODEL_NAME", "Bimo-7B-CyberAgent"),
              "available": bimo_ok, "note": "sized to this host's RAM/VRAM"},
@@ -1263,18 +1350,32 @@ def svc_llm_models() -> dict:
     }
 
 
-def svc_llm_model_request(model: str, force: bool = False, user: str = "") -> dict:
+def svc_llm_model_request(model: str, force: bool = False, user: str = "",
+                          quant: str = "") -> dict:
     """Install / switch the local model on THIS host. The WebUI is unprivileged:
     it asks the root updater to re-run the installer for the installed branch
-    with a fixed, whitelisted flag (--reasoner local --llm-model test|bimo).
+    with fixed, whitelisted flags (--reasoner local --llm-model test|bimo, and
+    for bimo --llm-quant <size>; no size = the largest that fits this host).
     That restarts the services, so running/queued tasks block it unless force."""
     model = (model or "").strip().lower()
+    quant = (quant or "").strip().upper()
+    if quant == "AUTO":
+        quant = ""
     info = svc_llm_models()
     m = next((x for x in info["models"] if x["id"] == model), None)
     if not m:
         raise ServiceError("Choose bimo or test.")
+    if quant and model != "bimo":
+        raise ServiceError("The model size applies to Bimo only.")
+    q = next((x for x in info["quants"] if x["id"] == quant), None)
+    if quant and not q:
+        raise ServiceError("Choose a size: auto, " +
+                           ", ".join(x["id"] for x in info["quants"]) + ".")
     if not m["available"]:
         raise ServiceError(f"The {m['name']} download is not configured yet "
+                           "(scripts/llm-pins.conf).", 409)
+    if q and not q["available"]:
+        raise ServiceError(f"The {m['name']} {quant} download is not configured yet "
                            "(scripts/llm-pins.conf).", 409)
     if not info["can_apply"]:
         raise ServiceError(f"The updater is not available here: {info['reason']}", 503)
@@ -1287,15 +1388,15 @@ def svc_llm_model_request(model: str, force: bool = False, user: str = "") -> di
     try:
         req = updater.write_request(updater.installed_ref(), int(_time.time()),
                                     user or _display_user(), RUNNING_VERSION,
-                                    llm_model=model)
+                                    llm_model=model, llm_quant=quant)
     except (updater.UpdateError, OSError) as e:
         LOG.error("local model request failed — %s", logkit.kv(
-            model=model, error=str(e), hint="re-run install.sh to (re)install the updater"),
-            exc_info=True)
+            model=model, quant=quant or "auto", error=str(e),
+            hint="re-run install.sh to (re)install the updater"), exc_info=True)
         raise ServiceError(f"Could not request the model install: {e}", 503)
     LOG.warning("local model install requested — %s", logkit.kv(
-        model=model, user=req["requested_by"], forced=bool(force)))
-    return {**req, "model": model}
+        model=model, quant=quant or "auto", user=req["requested_by"], forced=bool(force)))
+    return {**req, "model": model, "quant": quant}
 
 
 def svc_set_log_level(level: str) -> None:
@@ -1933,6 +2034,12 @@ TIP = {
                   "for the installed branch, downloads and verifies the model, sets "
                   "the reasoner to local and restarts the services. The test model "
                   "is only for checking that everything works on small boxes."),
+    "llm_quant": ("Bimo size (quantization). Smaller files run faster, mostly on CPU, "
+                  "and use less memory, at some cost in accuracy. Auto picks the largest "
+                  "that fits this host's RAM/VRAM, at the largest context that fits. "
+                  "Q4_0 is never picked automatically. Earlier downloads stay in the "
+                  "models folder, so switching back needs no new download. Ignored for "
+                  "the test model."),
     "llm_unavailable": ("If the local model server is down or busy: Pause keeps the "
                         "task resumable and sends nothing elsewhere. Fall back retries "
                         "that call on Claude and logs it, so its prompt leaves your "
@@ -5971,6 +6078,8 @@ def _llm_model_form() -> str:
     esc = _html_escape
     cur = {"bimo": "Bimo-7B", "test": "test model", "file": "your own GGUF"}.get(
         info["installed"], "none on this host")
+    if info["installed_quant"]:
+        cur += f" {info['installed_quant']}"
     any_ok = any(m["available"] for m in info["models"])
     # With nothing installable, still SHOW the first option's label (a select whose
     # options are all disabled renders blank) and disable the button instead.
@@ -5979,6 +6088,17 @@ def _llm_model_form() -> str:
         f"{'' if m['available'] else 'disabled'}{' selected' if not any_ok and i == 0 else ''}>"
         f"{esc(m['name'])}{'' if m['available'] else ' (download not configured yet)'}</option>"
         for i, m in enumerate(info["models"]))
+    def qlabel(q: dict) -> str:
+        if not q["available"]:
+            return f"{q['id']} (download not configured yet)"
+        fit = (f"fits, {q['fits_ctx'] // 1024}k context" if q["fits_ctx"]
+               else "too big for this host")
+        return f"{q['id']} · {q['mb'] / 1000:.1f} GB · {q['note']} · {fit}"
+    auto = (f"Auto: largest that fits ({info['auto_quant']})" if info["auto_quant"]
+            else "Auto: largest that fits (nothing fits comfortably)")
+    qopts = f"<option value=''>{esc(auto)}</option>" + "".join(
+        f"<option value='{q['id']}' {'' if q['available'] else 'disabled'}>"
+        f"{esc(qlabel(q))}</option>" for q in info["quants"])
     disabled = "" if info["can_apply"] and any_ok else "disabled"
     why = ("" if info["can_apply"] else
            f"<div class='muted'>Not available here: {esc(info['reason'])}</div>")
@@ -5993,6 +6113,9 @@ def _llm_model_form() -> str:
           <span class="hint" title="{TIP['llm_model']}">?</span>
           <span class="muted">(installed: <b>{esc(cur)}</b>)</span></label>
           <select name="model">{opts}</select></div>
+        <div><label>Bimo size
+          <span class="hint" title="{TIP['llm_quant']}">?</span></label>
+          <select name="quant">{qopts}</select></div>
         <label style="display:inline"><input type="checkbox" name="force" value="1"
           style="width:auto"> interrupt running tasks</label>
         <button class="btn ghost sm" {disabled}>Install / switch</button>
@@ -6491,7 +6614,10 @@ def task_approval(tid, aid):
 def settings_llm_model():
     try:
         svc_llm_model_request(request.form.get("model", ""),
-                              force=request.form.get("force") == "1")
+                              force=request.form.get("force") == "1",
+                              # the size select is ignored for the test model
+                              quant=(request.form.get("quant", "")
+                                     if request.form.get("model") == "bimo" else ""))
     except ServiceError as e:
         flash(str(e)); return redirect(url_for("settings"))
     flash("Local model install requested. The updater re-runs the installer now and "

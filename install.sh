@@ -98,7 +98,9 @@ Reasoner / local model options (all, web, llm):
   --llm-model M         bimo (default) | test; on an existing install this switches model
   --llm-test-model      same as --llm-model test: the tiny TEST model (small boxes)
   --llm-model-file F    use this GGUF file (copied into place) instead of downloading
-  --llm-quant Q         Q4_K_M | Q5_K_M | Q8_0 (default: largest that fits RAM/VRAM)
+  --llm-quant Q         Bimo size: Q4_0 | Q4_K_M | Q5_K_M | Q8_0 (default: largest
+                        that fits RAM/VRAM; Q4_0 only when asked for). Implies
+                        --llm-model bimo; on an existing install this switches size
   --llm-ctx N           context length (default: largest of 32768/16384/8192 that fits)
   --llm-build B         prebuilt (default) | source (CUDA build; needs nvcc) |
                         cuda-toolkit (apt-install the CUDA toolkit, then build)
@@ -255,7 +257,12 @@ parse_args() {
   done
   case "${REASONER}" in ""|claude|local) ;; *) die "--reasoner must be claude or local" ;; esac
   case "${LLM_MODEL}" in ""|bimo|test|file) ;; *) die "--llm-model must be bimo or test (or use --llm-model-file)" ;; esac
-  case "${LLM_QUANT}" in ""|Q4_K_M|Q5_K_M|Q8_0) ;; *) die "--llm-quant must be Q4_K_M, Q5_K_M or Q8_0" ;; esac
+  case "${LLM_QUANT}" in ""|Q4_0|Q4_K_M|Q5_K_M|Q8_0) ;; *) die "--llm-quant must be Q4_0, Q4_K_M, Q5_K_M or Q8_0" ;; esac
+  # A size only means something for Bimo: imply it, so `--update --llm-quant X`
+  # switches the size instead of being ignored (an update otherwise keeps the model).
+  if [[ -n "${LLM_QUANT}" ]]; then
+    case "${LLM_MODEL}" in ""|bimo) LLM_MODEL="bimo" ;; *) die "--llm-quant applies to --llm-model bimo only" ;; esac
+  fi
   case "${LLM_BUILD}" in ""|prebuilt|source|cuda-toolkit) ;; *) die "--llm-build must be prebuilt, source or cuda-toolkit" ;; esac
   [[ -z "${LLM_CTX}" || "${LLM_CTX}" =~ ^[0-9]+$ ]] || die "--llm-ctx must be a number"
   [[ -z "${LLM_PORT}" || "${LLM_PORT}" =~ ^[0-9]+$ ]] || die "--llm-port must be a number"
@@ -615,12 +622,16 @@ _mem_budget_mb() {   # memory the model may use: VRAM on an NVIDIA GPU, else RAM
 }
 
 choose_fit() {   # sets LLM_QUANT/LLM_CTX for Bimo (unless given); returns 1 if nothing fits
-  local budget kv cand q c need
+  local budget kv cand q c need cands
   budget="$(_mem_budget_mb)"
   kv="${ARTEXNX_LLM_KV_KIB_PER_TOKEN:-56}"
-  for cand in Q8_0:32768 Q5_K_M:32768 Q4_K_M:32768 Q5_K_M:16384 Q4_K_M:16384 Q4_K_M:8192; do
+  # Auto: the largest that fits (Q4_0 is never auto-picked: lower quality, for
+  # slow dev boxes). An explicit size: that size at the largest context that fits.
+  # Keep in sync with webui/app.py _LLM_FIT_AUTO.
+  cands="Q8_0:32768 Q5_K_M:32768 Q4_K_M:32768 Q5_K_M:16384 Q4_K_M:16384 Q4_K_M:8192"
+  [[ -n "${LLM_QUANT}" ]] && cands="${LLM_QUANT}:32768 ${LLM_QUANT}:16384 ${LLM_QUANT}:8192"
+  for cand in ${cands}; do
     q="${cand%%:*}"; c="${cand##*:}"
-    [[ -n "${LLM_QUANT}" && "${q}" != "${LLM_QUANT}" ]] && continue
     [[ -n "${LLM_CTX}" && "${c}" != "${LLM_CTX}" ]] && continue
     _bimo_available "${q}" || continue
     need=$(( $(_bimo_mb "${q}") + c * kv / 1024 + 1500 ))
@@ -718,7 +729,8 @@ resolve_llm_local() {   # model, size and llama.cpp build for a server on THIS h
   # Update: keep the running server's settings unless a flag changes them.
   if [[ "${EXIST_LLM}" -eq 1 ]]; then
     : "${LLM_PORT:=$(_unit_flag --port)}"
-    : "${LLM_CTX:=$(_unit_flag -c)}"
+    # A model/size switch re-sizes the context unless --llm-ctx says otherwise.
+    [[ -z "${LLM_MODEL}" ]] && : "${LLM_CTX:=$(_unit_flag -c)}"
     if [[ -z "${LLM_MODEL}" ]]; then
       LLM_MODEL="keep"; LLM_MODEL_PATH="$(_unit_flag -m)"
     fi
@@ -758,7 +770,9 @@ resolve_llm_local() {   # model, size and llama.cpp build for a server on THIS h
     fi
   fi
   case "${LLM_MODEL}" in
-    bimo) _bimo_available || die "${ARTEXNX_LLM_MODEL_NAME} download is not configured yet (scripts/llm-pins.conf); use --llm-model-file or --llm-test-model" ;;
+    bimo) _bimo_available || die "${ARTEXNX_LLM_MODEL_NAME} download is not configured yet (scripts/llm-pins.conf); use --llm-model-file or --llm-test-model"
+          [[ -z "${LLM_QUANT}" ]] || _bimo_available "${LLM_QUANT}" \
+            || die "the ${ARTEXNX_LLM_MODEL_NAME} ${LLM_QUANT} download is not configured yet (scripts/llm-pins.conf); pick another --llm-quant" ;;
     test) _test_available || die "the test model download is not configured yet (scripts/llm-pins.conf); use --llm-model-file" ;;
     file) [[ -f "${LLM_MODEL_FILE}" ]] || die "--llm-model-file: no such file: ${LLM_MODEL_FILE}" ;;
   esac

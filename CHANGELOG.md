@@ -4,6 +4,27 @@ All notable changes to ARTEX-NX. The version lives in the top-level `VERSION`
 file and is read at runtime by `harness/version.py`. **Bump it on every change**
 (semantic versioning: MAJOR.MINOR.PATCH).
 
+## 0.51.0 — 2026-12-07
+
+- **Pick the Bimo size in Settings.** Settings → Reasoner has a **Bimo size**
+  select next to the local model: Auto (the largest that fits this host, as
+  before) or a fixed size (Q8_0, Q5_K_M, Q4_K_M, Q4_0). Each option shows its
+  download size and whether it fits this host's RAM/VRAM (and at which
+  context). The installed size shows next to the model. Q4_0 is listed but
+  disabled until its download is pinned in `scripts/llm-pins.conf`, and it is
+  never picked automatically. The API has the same: `GET
+  /settings/reasoner/models` returns `quants`, `auto_quant` and
+  `installed_quant`, and `POST /settings/reasoner/model` takes `quant`.
+- **Updater.** A request may carry `llm_quant`, validated against a fixed set
+  and only with `llm_model: bimo`. The root updater maps it to a fixed
+  `--llm-quant` flag.
+- **install.sh.** `--llm-quant` accepts Q4_0 and implies `--llm-model bimo`.
+  **Fix:** on `--update`, `--llm-quant` alone used to be silently ignored.
+  An explicit size now tries 32k, 16k and then 8k context. Before, Q8_0 was only
+  tried at 32k. A model or size switch on an update re-sizes the context
+  unless `--llm-ctx` is given. A size whose download is not pinned is refused
+  up front.
+
 ## 0.50.0 — 2026-12-07
 
 - **Retest from the WebUI.** The finding details (popup and full page) have a

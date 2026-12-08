@@ -294,12 +294,15 @@ def read_request(conf: dict | None = None) -> dict:
 
 
 LLM_MODELS = ("test", "bimo")
+LLM_QUANTS = ("Q4_0", "Q4_K_M", "Q5_K_M", "Q8_0")   # Bimo sizes; "" = auto
 
 
 def write_request(ref: str, run_at: int, requested_by: str, from_version: str,
-                  conf: dict | None = None, llm_model: str = "") -> dict:
+                  conf: dict | None = None, llm_model: str = "",
+                  llm_quant: str = "") -> dict:
     """Atomically write the request file (replaces any pending request).
-    `llm_model` ("test" | "bimo") also installs/switches the local model."""
+    `llm_model` ("test" | "bimo") also installs/switches the local model;
+    `llm_quant` (one of LLM_QUANTS, bimo only; "" = auto) picks Bimo's size."""
     conf = conf if conf is not None else load_conf()
     avail = availability(conf)
     if not avail["can_apply"]:
@@ -308,10 +311,14 @@ def write_request(ref: str, run_at: int, requested_by: str, from_version: str,
         raise UpdateError(f"invalid branch name: {ref!r}")
     if llm_model and llm_model not in LLM_MODELS:
         raise UpdateError(f"invalid local model: {llm_model!r}")
+    if llm_quant and (llm_quant not in LLM_QUANTS or llm_model != "bimo"):
+        raise UpdateError(f"invalid model size: {llm_quant!r}")
     req = {"ref": ref, "run_at": int(run_at), "requested_at": int(time.time()),
            "requested_by": (requested_by or "")[:64], "from_version": from_version[:40]}
     if llm_model:
         req["llm_model"] = llm_model
+    if llm_quant:
+        req["llm_quant"] = llm_quant
     rp = request_path(conf)
     tmp = f"{rp}.tmp{os.getpid()}"
     with open(tmp, "w") as f:
